@@ -1,0 +1,23 @@
+[package]
+name = "hivedex-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hivedexd"
+path = "src/main.rs"
+
+[dependencies]
+hivedex-protocol.workspace = true
+hivedex-engine.workspace = true
+hivedex-hive-rpc.workspace = true
+hivedex-api.workspace = true
+axum.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true

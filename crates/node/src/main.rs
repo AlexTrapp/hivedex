@@ -1,0 +1,188 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use clap::Parser;
+use hivedex_api::{build_router, AppState};
+use hivedex_engine::Engine;
+use hivedex_hive_rpc::HiveRpcClient;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tracing::{error, info, warn};
+
+#[derive(Parser, Debug)]
+#[command(name = "hivedexd", about = "HiveDEX deterministic Hive L2 indexer & public RPC")]
+struct Cli {
+    /// Directory storing the redb state database.
+    #[arg(long, env = "HIVEDEX_DATA_DIR", default_value = "./data")]
+    data_dir: PathBuf,
+
+    /// Hive L1 genesis block to start indexing from.
+    /// When set to 0 on a fresh DB, initializes to current Hive L1 LIB.
+    #[arg(long, env = "HIVEDEX_GENESIS_BLOCK", default_value_t = 0)]
+    genesis_block: u64,
+
+    /// HTTP listen address for the public API.
+    #[arg(long, env = "HIVEDEX_BIND", default_value = "0.0.0.0:8080")]
+    bind: String,
+
+    /// Comma-separated Hive L1 JSON-RPC node URLs (defaults to built-in failover list).
+    #[arg(long, env = "HIVEDEX_HIVE_RPC", value_delimiter = ',')]
+    hive_rpc: Vec<String>,
+
+    /// Number of Hive blocks to fetch per batch during catch-up (1..=1000).
+    #[arg(long, env = "HIVEDEX_BATCH_SIZE", default_value_t = 50)]
+    batch_size: u32,
+
+    /// Live tail polling interval in milliseconds.
+    #[arg(long, env = "HIVEDEX_POLL_MS", default_value_t = 2000)]
+    poll_ms: u64,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "hivedexd=info,hivedex_api=info,hivedex_hive_rpc=info".into()),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let rpc = Arc::new(HiveRpcClient::new(cli.hive_rpc.clone()));
+
+    let db_path = cli.data_dir.join("hivedex.redb");
+    let genesis = if cli.genesis_block == 0 && !db_path.exists() {
+        let dgp = rpc.get_dynamic_global_properties().await?;
+        info!(
+            lib = dgp.last_irreversible_block_num,
+            "genesis_block=0 on fresh DB; initializing to current Hive L1 LIB"
+        );
+        dgp.last_irreversible_block_num
+    } else {
+        cli.genesis_block
+    };
+
+    let engine = Arc::new(Engine::open(&db_path, genesis)?);
+    let chain_lib = Arc::new(AtomicU64::new(engine.synced_block()?));
+
+    let st_init = engine.status()?;
+    info!(
+        genesis_block = st_init.genesis_block,
+        synced_block = st_init.synced_block,
+        state_root = %st_init.state_root,
+        bind = %cli.bind,
+        "starting hivedexd"
+    );
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    // Background Hive L1 block sync loop
+    let sync_engine = Arc::clone(&engine);
+    let sync_rpc = Arc::clone(&rpc);
+    let sync_lib = Arc::clone(&chain_lib);
+    let batch_size = cli.batch_size.clamp(1, 1000);
+    let poll_dur = Duration::from_millis(cli.poll_ms.max(500));
+
+    let sync_handle = tokio::spawn(async move {
+        let mut logged_block: u64 = 0;
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            match sync_rpc.get_dynamic_global_properties().await {
+                Ok(dgp) => {
+                    let lib = dgp.last_irreversible_block_num;
+                    sync_lib.store(lib, Ordering::Relaxed);
+                    let synced = match sync_engine.synced_block() {
+                        Ok(b) => b,
+                        Err(e) => {
+                            error!(error = %e, "failed reading synced_block");
+                            tokio::time::sleep(poll_dur).await;
+                            continue;
+                        }
+                    };
+                    if synced < lib {
+                        let start = synced + 1;
+                        let remaining = (lib - synced).min(batch_size as u64) as u32;
+                        match sync_rpc.get_block_range(start, remaining).await {
+                            Ok(blocks) => {
+                                let engine_ref = Arc::clone(&sync_engine);
+                                let res = tokio::task::spawn_blocking(move || {
+                                    let mut last_summary = None;
+                                    for blk in &blocks {
+                                        last_summary = Some(engine_ref.apply_block(blk)?);
+                                    }
+                                    Ok::<_, hivedex_engine::EngineError>(last_summary)
+                                })
+                                .await;
+
+                                match res {
+                                    Ok(Ok(Some(sum))) => {
+                                        if sum.ops_applied > 0
+                                            || sum.block_num.saturating_sub(logged_block) >= 20
+                                            || sum.block_num == lib
+                                        {
+                                            logged_block = sum.block_num;
+                                            info!(
+                                                block = sum.block_num,
+                                                lib,
+                                                ops = sum.ops_applied,
+                                                root = &sum.state_root[..16],
+                                                "synced"
+                                            );
+                                        }
+                                        // Keep catching up without sleeping if still behind
+                                        if sum.block_num < lib {
+                                            continue;
+                                        }
+                                    }
+                                    Ok(Ok(None)) => {}
+                                    Ok(Err(e)) => {
+                                        error!(error = %e, "engine apply_block error");
+                                    }
+                                    Err(e) => {
+                                        error!(error = %e, "sync worker join error");
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                warn!(start, remaining, error = %e, "get_block_range failed");
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "get_dynamic_global_properties failed");
+                }
+            }
+
+            tokio::select! {
+                _ = tokio::time::sleep(poll_dur) => {}
+                _ = shutdown_rx.changed() => { break; }
+            }
+        }
+        info!("sync loop exited cleanly");
+    });
+
+    let app = build_router(AppState {
+        engine: Arc::clone(&engine),
+        chain_lib: Arc::clone(&chain_lib),
+    });
+
+    let listener = TcpListener::bind(&cli.bind).await?;
+    info!(addr = %cli.bind, "HTTP RPC listening");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("shutdown signal received");
+            let _ = shutdown_tx.send(true);
+        })
+        .await?;
+
+    let _ = sync_handle.await;
+    Ok(())
+}

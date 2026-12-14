@@ -1,0 +1,34 @@
+services:
+  hivedexd:
+    build: .
+    container_name: hivedexd
+    restart: unless-stopped
+    environment:
+      HIVEDEX_DATA_DIR: /data
+      HIVEDEX_BIND: 0.0.0.0:8080
+      HIVEDEX_GENESIS_BLOCK: ${HIVEDEX_GENESIS_BLOCK:-0}
+      HIVEDEX_BATCH_SIZE: ${HIVEDEX_BATCH_SIZE:-50}
+      HIVEDEX_POLL_MS: ${HIVEDEX_POLL_MS:-2000}
+    volumes:
+      - hivedex_data:/data
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: hivedex-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - hivedexd
+
+volumes:
+  hivedex_data:
+  caddy_data:
+  caddy_config:

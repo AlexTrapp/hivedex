@@ -1,0 +1,199 @@
+use hivedex_protocol::{u128_str, L1Asset, TokenMetadata, TokenMode};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenRecord {
+    pub symbol: String,
+    pub issuer: String,
+    pub precision: u8,
+    #[serde(with = "u128_str")]
+    pub max_supply: u128,
+    #[serde(with = "u128_str")]
+    pub supply: u128,
+    pub mintable: bool,
+    pub mode: TokenMode,
+    pub created_block: u64,
+    pub metadata: TokenMetadata,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReservationRecord {
+    pub symbol: String,
+    pub reserver: String,
+    pub paid_to: String,
+    #[serde(with = "u128_str")]
+    pub paid_hive_raw: u128,
+    pub reserved_block: u64,
+    pub expires_block: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolRecord {
+    pub pool_id: String,
+    pub token_a: String,
+    pub token_b: String,
+    #[serde(with = "u128_str")]
+    pub reserve_a: u128,
+    #[serde(with = "u128_str")]
+    pub reserve_b: u128,
+    #[serde(with = "u128_str")]
+    pub total_lp_shares: u128,
+    pub total_fee_bps: u16,
+    #[serde(with = "u128_str")]
+    pub cumulative_vol_a: u128,
+    #[serde(with = "u128_str")]
+    pub cumulative_vol_b: u128,
+    #[serde(with = "u128_str")]
+    pub cumulative_lp_fees_a: u128,
+    #[serde(with = "u128_str")]
+    pub cumulative_lp_fees_b: u128,
+    pub created_block: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderStatus {
+    Open,
+    Filled,
+    Cancelled,
+    Expired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderRecord {
+    pub order_id: u64,
+    pub seller: String,
+    pub token: String,
+    #[serde(with = "u128_str")]
+    pub sell_total: u128,
+    #[serde(with = "u128_str")]
+    pub sell_available: u128,
+    #[serde(with = "u128_str")]
+    pub sell_claimed: u128,
+    pub want_asset: L1Asset,
+    #[serde(with = "u128_str")]
+    pub want_total: u128,
+    #[serde(with = "u128_str")]
+    pub min_fill_l1: u128,
+    pub created_block: u64,
+    pub expiry_block: u64,
+    pub status: OrderStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimStatus {
+    Active,
+    Filled,
+    Expired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimRecord {
+    pub claim_id: u64,
+    pub order_id: u64,
+    pub buyer: String,
+    pub seller: String,
+    pub token: String,
+    #[serde(with = "u128_str")]
+    pub token_amount: u128,
+    pub want_asset: L1Asset,
+    #[serde(with = "u128_str")]
+    pub expected_l1_amount: u128,
+    pub fee_to: Option<String>,
+    pub created_block: u64,
+    pub expires_block: u64,
+    pub status: ClaimStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultRecord {
+    pub symbol: String,
+    pub backing_asset: L1Asset,
+    pub vault_account: String,
+    pub withdraw_fee_bps: u16,
+    #[serde(with = "u128_str")]
+    pub tracked_l1_balance: u128,
+    #[serde(with = "u128_str")]
+    pub pending_withdrawals_total: u128,
+    pub pending_withdrawals_count: u64,
+    pub fulfilled_count: u64,
+    pub total_payout_blocks: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WithdrawalStatus {
+    Pending,
+    Fulfilled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WithdrawalRecord {
+    pub burn_id: u64,
+    pub symbol: String,
+    pub account: String,
+    pub backing_asset: L1Asset,
+    #[serde(with = "u128_str")]
+    pub gross_amount: u128,
+    #[serde(with = "u128_str")]
+    pub fee_amount: u128,
+    #[serde(with = "u128_str")]
+    pub net_l1_amount: u128,
+    pub memo: Option<String>,
+    pub created_block: u64,
+    pub fulfilled_block: Option<u64>,
+    pub status: WithdrawalStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexerRecord {
+    pub account: String,
+    pub rpc_url: String,
+    pub last_heartbeat_block: u64,
+    pub last_state_root: String,
+    /// Sorted epoch numbers (`block_num / EPOCH_BLOCKS`) in the rolling 7-day window.
+    pub heartbeat_epochs: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewardEpochState {
+    pub epoch: u64,
+    pub epoch_start_block: u64,
+    pub epoch_end_block: u64,
+    pub recipient: String,
+    #[serde(with = "u128_str")]
+    pub total_hive_distributed: u128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventRecord {
+    pub event_id: u64,
+    pub block_num: u64,
+    pub tx_id: String,
+    pub op_index: u32,
+    pub kind: String,
+    pub actor: String,
+    pub details: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TxOpResult {
+    pub block_num: u64,
+    pub op_index: u32,
+    pub op_kind: String,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub event_ids: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeStatusSnapshot {
+    pub protocol_id: String,
+    pub version: String,
+    pub genesis_block: u64,
+    pub synced_block: u64,
+    pub state_root: String,
+    pub checkpoint_root: String,
+    pub op_count: u64,
+}

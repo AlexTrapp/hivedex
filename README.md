@@ -1,0 +1,32 @@
+# HiveDEX
+
+A minimal, auditable, **zero-admin-key** Layer-2 token, AMM liquidity pool, and native Hive L1 HIVE/HBD orderbook protocol written in Rust.
+
+- **Single binary (`hivedexd`):** Hive L1 block indexer + embedded ACID DB (`redb`) + public HTTP API (`axum`). No MongoDB, no Postgres.
+- **No mutable contracts / no pause switch:** All rules are deterministic compiled Rust using `U256` integer math.
+- **Verifiable consensus:** Rolling Blake3 `state_root` every block + full-state `checkpoint_root` every 1,000 blocks.
+- **Zero-custody L1 HIVE/HBD trading:** Native claim-lock orderbook settles directly on Hive L1 `transfer` ops.
+- **Sybil-proof Indexer Rewards:** `50.000 HIVE` token creation fees route directly on L1 to verified Hive witness indexers posting valid `state_root` heartbeats.
+- **Sustainable LP + Frontend Split:** AMM pools (`10` / `50` / `100` bps) split fees 50/50 between LPs and `fee_to` (or 100% to LPs when unreferred).
+
+See [SPEC.md](./SPEC.md) for the complete protocol specification.
+
+## Quickstart (Run Your Own Node in 60 Seconds)
+
+```bash
+cp Caddyfile.example Caddyfile
+# Edit Caddyfile with your domain for automatic HTTPS (or leave :80 for HTTP)
+HIVEDEX_GENESIS_BLOCK=<GENESIS_BLOCK> docker compose up -d --build
+curl http://localhost/v1/status
+```
+
+## Development
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+## License
+
+Dual-licensed under [MIT](./LICENSE-MIT) or [Apache-2.0](./LICENSE-APACHE).

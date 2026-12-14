@@ -1,0 +1,171 @@
+export const HIVEDEX_PROTOCOL_ID = 'hivedex';
+export const HIVEDEX_RESERVE_HIVE_RAW = '50000'; // 50.000 HIVE
+export const HIVEDEX_CLAIM_BURN_RAW = '1'; // 0.001 HIVE or HBD
+export const HIVEDEX_ALLOWED_FEE_TIERS = [10, 50, 100] as const;
+
+export type FeeTierBps = (typeof HIVEDEX_ALLOWED_FEE_TIERS)[number];
+export type L1Asset = 'HIVE' | 'HBD';
+export type TokenMode = 'standard' | 'l1_backed';
+
+export interface TokenMetadata {
+  name: string;
+  icon_url: string;
+  website: string;
+  description: string;
+}
+
+export interface TokenRecord {
+  symbol: string;
+  issuer: string;
+  precision: number;
+  max_supply: string;
+  supply: string;
+  mintable: boolean;
+  mode: TokenMode;
+  created_block: number;
+  metadata: TokenMetadata;
+}
+
+export interface PoolRecord {
+  pool_id: string;
+  token_a: string;
+  token_b: string;
+  reserve_a: string;
+  reserve_b: string;
+  total_lp_shares: string;
+  total_fee_bps: FeeTierBps;
+  cumulative_vol_a: string;
+  cumulative_vol_b: string;
+  cumulative_lp_fees_a: string;
+  cumulative_lp_fees_b: string;
+  created_block: number;
+}
+
+export interface QuoteHop {
+  pool_id: string;
+  token_in: string;
+  token_out: string;
+  amount_in: string;
+  amount_out: string;
+  total_fee: string;
+  referrer_fee: string;
+  lp_fee: string;
+  total_fee_bps: number;
+}
+
+export interface SwapQuote {
+  token_in: string;
+  token_out: string;
+  amount_in: string;
+  amount_out: string;
+  referrer_fee: string;
+  route: string[];
+  hops: QuoteHop[];
+}
+
+export interface OrderRecord {
+  order_id: number;
+  seller: string;
+  token: string;
+  sell_total: string;
+  sell_available: string;
+  sell_claimed: string;
+  want_asset: L1Asset;
+  want_total: string;
+  min_fill_l1: string;
+  created_block: number;
+  expiry_block: number;
+  status: 'open' | 'filled' | 'cancelled' | 'expired';
+}
+
+export interface ClaimRecord {
+  claim_id: number;
+  order_id: number;
+  buyer: string;
+  seller: string;
+  token: string;
+  token_amount: string;
+  want_asset: L1Asset;
+  expected_l1_amount: string;
+  fee_to: string | null;
+  created_block: number;
+  expires_block: number;
+  status: 'active' | 'filled' | 'expired';
+}
+
+export interface VaultRecord {
+  symbol: string;
+  backing_asset: L1Asset;
+  vault_account: string;
+  withdraw_fee_bps: number;
+  tracked_l1_balance: string;
+  pending_withdrawals_total: string;
+  pending_withdrawals_count: number;
+  fulfilled_count: number;
+  total_payout_blocks: number;
+}
+
+export interface VaultSummary {
+  vault: VaultRecord;
+  l2_supply: string;
+  solvent: boolean;
+  avg_payout_blocks: number | null;
+}
+
+export interface IndexerNodeInfo {
+  account: string;
+  rpc_url: string;
+  last_heartbeat_block: number;
+  last_state_root: string;
+  uptime_7d_epochs: number;
+  eligible_for_rewards: boolean;
+}
+
+export interface RewardRecipientInfo {
+  epoch: number;
+  epoch_start_block: number;
+  epoch_end_block: number;
+  recipient: string;
+  reserve_fee_hive_raw: string;
+  total_hive_distributed: string;
+}
+
+export interface NodeStatus {
+  protocol_id: string;
+  version: string;
+  genesis_block: number;
+  synced_block: number;
+  chain_lib: number;
+  blocks_behind: number;
+  state_root: string;
+  checkpoint_root: string;
+  op_count: number;
+}
+
+export interface AccountBalances {
+  account: string;
+  balances: Record<string, string>;
+  lp_shares: Record<string, string>;
+}
+
+export type HiveCustomJsonTuple = [
+  'custom_json',
+  {
+    id: string;
+    required_auths: string[];
+    required_posting_auths: string[];
+    json: string;
+  },
+];
+
+export type HiveTransferTuple = [
+  'transfer',
+  {
+    from: string;
+    to: string;
+    amount: string;
+    memo: string;
+  },
+];
+
+export type HiveOpTuple = HiveCustomJsonTuple | HiveTransferTuple;
