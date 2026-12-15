@@ -117,8 +117,58 @@ services:
         max-size: "25m"
         max-file: "3"
 
+  # Dedicated TWAP Buyback & 75/10/15 Distribution Worker for `@hive-swap-fees` -> `SWAP`.
+  # Start with: docker compose --profile mm --profile buyback up -d
+  buyback-bot:
+    build: .
+    image: hivedex-mm-bot:latest
+    entrypoint: ["/usr/local/bin/hivedex-mm"]
+    container_name: hivedex-buyback-bot
+    profiles: ["buyback"]
+    restart: unless-stopped
+    environment:
+      HIVEDEX_RPC_URL: http://hivedexd:8080
+      HIVE_API_NODES: ${HIVE_API_NODES:-https://api.hive.blog,https://api.deathwing.me,https://api.openhive.network}
+      MM_ACCOUNT: ${BUYBACK_ACCOUNT:-hive-swap-fees}
+      MM_ACTIVE_KEY: ${BUYBACK_ACTIVE_KEY:-}
+      MM_CURVE_ENABLED: "false"
+      MM_BUYBACK_TOKEN: ${MM_BUYBACK_TOKEN:-SWAP}
+      MM_BUYBACK_INTERVAL_SECS: ${MM_BUYBACK_INTERVAL_SECS:-300}
+      MM_BUYBACK_PCT_BPS: ${MM_BUYBACK_PCT_BPS:-100}
+      MM_BUYBACK_MIN_HIVE: ${MM_BUYBACK_MIN_HIVE:-1.000}
+      MM_BUYBACK_MAX_PREMIUM_BPS: ${MM_BUYBACK_MAX_PREMIUM_BPS:-500}
+      MM_BUYBACK_BURN_BPS: ${MM_BUYBACK_BURN_BPS:-7500}
+      MM_BUYBACK_STAKER_BPS: ${MM_BUYBACK_STAKER_BPS:-1000}
+      MM_BUYBACK_NODE_BPS: ${MM_BUYBACK_NODE_BPS:-1500}
+      MM_DRY_RUN: ${BUYBACK_DRY_RUN:-false}
+      MM_PORT: 8091
+      MM_STATE_DIR: /mm-state
+    ports:
+      - "127.0.0.1:8091:8091"
+    volumes:
+      - buyback_bot_state:/mm-state
+    depends_on:
+      - hivedexd
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8091/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    mem_limit: 64m
+    pids_limit: 64
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "25m"
+        max-file: "3"
+
 volumes:
   hivedex_data:
   caddy_data:
   caddy_config:
   mm_bot_state:
+  buyback_bot_state:
