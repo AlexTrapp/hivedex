@@ -2,7 +2,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use thiserror::Error;
 
-use crate::constants::{ALLOWED_FEE_TIERS, MAX_MEMO_BYTES};
+use crate::constants::{
+    ALLOWED_FEE_TIERS, MAX_MEMO_BYTES, MAX_META_DESCRIPTION_BYTES, MAX_META_NAME_BYTES,
+    MAX_META_URL_BYTES, RESERVED_SYMBOLS,
+};
 
 /// Bounded error variants that never echo raw untrusted attacker payloads into persisted storage.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -29,7 +32,15 @@ pub enum ProtocolError {
     ZeroAmount,
 }
 
-/// Serde helpers to serialize/deserialize `u128` as exact base-10 strings in JSON.
+fn is_canonical_u128_str(s: &str) -> bool {
+    if s.is_empty() || s.len() > 39 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    // Reject non-canonical leading zeros (e.g. "000100"), allowing "0" itself.
+    !(s.len() > 1 && s.as_bytes()[0] == b'0')
+}
+
+/// Serde helpers to serialize/deserialize `u128` as exact canonical base-10 strings in JSON.
 pub mod u128_str {
     use super::*;
 
@@ -39,8 +50,10 @@ pub mod u128_str {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
         let s = String::deserialize(d)?;
-        if s.is_empty() || s.len() > 39 || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(serde::de::Error::custom("expected base-10 unsigned integer string"));
+        if !is_canonical_u128_str(&s) {
+            return Err(serde::de::Error::custom(
+                "expected canonical base-10 unsigned integer string",
+            ));
         }
         s.parse::<u128>().map_err(serde::de::Error::custom)
     }
@@ -61,8 +74,10 @@ pub mod opt_u128_str {
         match opt {
             None => Ok(None),
             Some(s) => {
-                if s.is_empty() || s.len() > 39 || !s.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(serde::de::Error::custom("expected base-10 unsigned integer string"));
+                if !is_canonical_u128_str(&s) {
+                    return Err(serde::de::Error::custom(
+                        "expected canonical base-10 unsigned integer string",
+                    ));
                 }
                 s.parse::<u128>().map(Some).map_err(serde::de::Error::custom)
             }
@@ -70,7 +85,7 @@ pub mod opt_u128_str {
     }
 }
 
-/// Validated Hive L1 account name (3..=16 lowercase chars, Hive segment rules).
+/// Validated Hive L1 account name (3..=16 lowercase chars, Hive segment rules, no `--`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct AccountName(String);
 
@@ -80,7 +95,7 @@ impl AccountName {
             return Err(ProtocolError::InvalidAccount);
         }
         for seg in raw.split('.') {
-            if seg.len() < 3 {
+            if seg.len() < 3 || seg.contains("--") {
                 return Err(ProtocolError::InvalidAccount);
             }
             let bytes = seg.as_bytes();
@@ -120,7 +135,7 @@ impl<'de> Deserialize<'de> for AccountName {
     }
 }
 
-/// Validated uppercase token symbol (`^[A-Z][A-Z0-9]{1,9}$`, length 2..=10).
+/// Validated uppercase token symbol (`^[A-Z][A-Z0-9]{1,9}$`, length 2..=10, excluding reserved L1 symbols).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct Symbol(String);
 
@@ -137,6 +152,9 @@ impl Symbol {
             .iter()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
         {
+            return Err(ProtocolError::InvalidSymbol);
+        }
+        if RESERVED_SYMBOLS.contains(&raw) {
             return Err(ProtocolError::InvalidSymbol);
         }
         Ok(Self(raw.to_string()))
@@ -290,6 +308,37 @@ pub enum TokenMode {
     L1Backed,
 }
 
+fn has_unsafe_text_chars(s: &str) -> bool {
+    s.chars().any(|c| {
+        // Reject ASCII/Unicode control characters (including \n, \r, \t, NUL) and Unicode bidi-spoofing controls.
+        c.is_control()
+            || matches!(
+                c,
+                '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+            )
+    })
+}
+
+fn validate_optional_url(url: &str, allow_ipfs: bool) -> Result<(), ProtocolError> {
+    if url.is_empty() {
+        return Ok(());
+    }
+    if url.len() > MAX_META_URL_BYTES
+        || url.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || has_unsafe_text_chars(url)
+    {
+        return Err(ProtocolError::InvalidPayload("invalid metadata URL"));
+    }
+    let ok_scheme = url.starts_with("https://") || (allow_ipfs && url.starts_with("ipfs://"));
+    if !ok_scheme {
+        return Err(ProtocolError::InvalidPayload(
+            "metadata URL must start with https:// (or ipfs:// for icon/metadata)",
+        ));
+    }
+    Ok(())
+}
+
+/// Bounded, XSS-safe display metadata shared by tokens and future NFT collections.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenMetadata {
     #[serde(default)]
@@ -300,25 +349,38 @@ pub struct TokenMetadata {
     pub website: String,
     #[serde(default)]
     pub description: String,
+    /// Optional off-chain JSON metadata URI (`https://` or `ipfs://`) for extended attributes/NFT traits.
+    #[serde(default)]
+    pub metadata_uri: String,
 }
 
 impl TokenMetadata {
     pub fn validate(&self) -> Result<(), ProtocolError> {
-        if self.name.len() > 64
-            || self.icon_url.len() > 256
-            || self.website.len() > 256
-            || self.description.len() > 512
-        {
-            return Err(ProtocolError::InvalidPayload("token metadata exceeds max length"));
+        if self.name.len() > MAX_META_NAME_BYTES || has_unsafe_text_chars(&self.name) {
+            return Err(ProtocolError::InvalidPayload(
+                "token name exceeds 64 bytes or contains unsafe control characters",
+            ));
         }
+        if self.description.len() > MAX_META_DESCRIPTION_BYTES
+            || has_unsafe_text_chars(&self.description)
+        {
+            return Err(ProtocolError::InvalidPayload(
+                "token description exceeds 280 bytes or contains unsafe control characters",
+            ));
+        }
+        validate_optional_url(&self.icon_url, true)?;
+        validate_optional_url(&self.website, false)?;
+        validate_optional_url(&self.metadata_uri, true)?;
         Ok(())
     }
 }
 
 pub fn validate_opt_memo(memo: &Option<String>) -> Result<(), ProtocolError> {
     if let Some(m) = memo {
-        if m.len() > MAX_MEMO_BYTES {
-            return Err(ProtocolError::InvalidPayload("memo exceeds 256 bytes"));
+        if m.len() > MAX_MEMO_BYTES || has_unsafe_text_chars(m) {
+            return Err(ProtocolError::InvalidPayload(
+                "memo exceeds 256 bytes or contains unsafe control characters",
+            ));
         }
     }
     Ok(())

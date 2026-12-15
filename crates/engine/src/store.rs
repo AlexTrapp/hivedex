@@ -6,6 +6,28 @@ pub const TOKENS: TableDefinition<&str, &[u8]> = TableDefinition::new("tokens");
 pub const RESERVE_BURNS: TableDefinition<&str, u64> = TableDefinition::new("reserve_burns");
 pub const RESERVATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("reservations");
 pub const BALANCES: TableDefinition<&str, u128> = TableDefinition::new("balances");
+/// Owned staked balance (excluding delegated_out and pending_unstake): `"{account}:{symbol}" -> u128`.
+pub const STAKED_BALANCES: TableDefinition<&str, u128> = TableDefinition::new("staked_balances");
+/// Exact delegation edge: `"{from}:{to}:{symbol}" -> u128`.
+pub const DELEGATIONS: TableDefinition<&str, u128> = TableDefinition::new("delegations");
+/// Aggregate delegated-out total: `"{account}:{symbol}" -> u128`.
+pub const DELEGATED_OUT: TableDefinition<&str, u128> = TableDefinition::new("delegated_out");
+/// Aggregate delegated-in weight: `"{account}:{symbol}" -> u128`.
+pub const DELEGATED_IN: TableDefinition<&str, u128> = TableDefinition::new("delegated_in");
+/// Aggregate pending unstake + undelegate total: `"{account}:{symbol}" -> u128`.
+pub const PENDING_UNSTAKE_TOTALS: TableDefinition<&str, u128> =
+    TableDefinition::new("pending_unstake_totals");
+/// Pending/completed/cancelled unstake & undelegate records keyed by `unstake_id`.
+pub const UNSTAKES: TableDefinition<u64, &[u8]> = TableDefinition::new("unstakes");
+/// Secondary unlock index `(unlock_block, unstake_id) -> ()` for O(K) per-block release hooks.
+pub const PENDING_UNSTAKES_BY_UNLOCK: TableDefinition<(u64, u64), ()> =
+    TableDefinition::new("pending_unstakes_by_unlock");
+/// Per `(account, symbol)` pending unstake/undelegate entry count (capped at 10).
+pub const ACCOUNT_PENDING_UNSTAKES: TableDefinition<&str, u64> =
+    TableDefinition::new("account_pending_unstakes");
+/// Secondary index `(symbol, account) -> ()` for O(k) `GET /v1/stakers/{symbol}` snapshots.
+pub const STAKERS_BY_SYMBOL: TableDefinition<(&str, &str), ()> =
+    TableDefinition::new("stakers_by_symbol");
 pub const POOLS: TableDefinition<&str, &[u8]> = TableDefinition::new("pools");
 pub const LP_SHARES: TableDefinition<&str, u128> = TableDefinition::new("lp_shares");
 /// Secondary index `"{account}:{pool_id}" -> shares` for O(k) `/v1/balances/{account}` lookup.
@@ -38,6 +60,10 @@ pub const TX_RESULTS_BY_BLOCK: TableDefinition<(u64, &str), ()> =
 
 pub fn balance_key(account: &str, symbol: &str) -> String {
     format!("{account}:{symbol}")
+}
+
+pub fn delegation_key(from: &str, to: &str, symbol: &str) -> String {
+    format!("{from}:{to}:{symbol}")
 }
 
 pub fn lp_key(pool_id: &str, account: &str) -> String {

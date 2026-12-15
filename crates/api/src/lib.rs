@@ -34,6 +34,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/state-root/{block}", get(get_state_root_at))
         .route("/v1/tokens", get(list_tokens))
         .route("/v1/tokens/{symbol}", get(get_token))
+        .route("/v1/stakers/{symbol}", get(list_stakers))
         .route("/v1/balances/{account}", get(get_balances))
         .route("/v1/pools", get(list_pools))
         .route("/v1/pools/{pool_id}", get(get_pool))
@@ -202,30 +203,72 @@ async fn get_token(State(st): State<AppState>, Path(symbol): Path<String>) -> Re
     }
 }
 
+async fn list_stakers(
+    State(st): State<AppState>,
+    Path(symbol): Path<String>,
+    Query(q): Query<PageQuery>,
+) -> Response {
+    let sym = symbol.to_ascii_uppercase();
+    let sym_resp = sym.clone();
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0);
+    match run_engine("list_stakers", Arc::clone(&st.engine), move |e| {
+        e.list_symbol_stakers(&sym, limit, offset)
+    })
+    .await
+    {
+        Ok(stakers) => Json(json!({ "ok": true, "symbol": sym_resp, "stakers": stakers })).into_response(),
+        Err(resp) => resp,
+    }
+}
+
 async fn get_balances(State(st): State<AppState>, Path(account): Path<String>) -> Response {
     let acct = account.to_ascii_lowercase();
     let acct_clone = acct.clone();
     match run_engine("get_balances", Arc::clone(&st.engine), move |e| {
         let balances = e.list_account_balances(&acct_clone)?;
+        let staked = e.list_account_staked(&acct_clone)?;
+        let delegated_out = e.list_account_delegated_out(&acct_clone)?;
+        let delegated_in = e.list_account_delegated_in(&acct_clone)?;
+        let pending_unstake = e.list_account_pending_unstake_totals(&acct_clone)?;
+        let pending_unstakes = e.list_account_pending_unstakes(&acct_clone, 50)?;
         let lp_shares = e.list_account_lp_shares(&acct_clone)?;
-        Ok((balances, lp_shares))
+        Ok((
+            balances,
+            staked,
+            delegated_out,
+            delegated_in,
+            pending_unstake,
+            pending_unstakes,
+            lp_shares,
+        ))
     })
     .await
     {
-        Ok((balances_raw, lp_raw)) => {
-            let balances = balances_raw
-                .into_iter()
-                .map(|(k, v)| (k, v.to_string()))
-                .collect::<BTreeMap<_, _>>();
-            let lp_shares = lp_raw
-                .into_iter()
-                .map(|(k, v)| (k, v.to_string()))
-                .collect::<BTreeMap<_, _>>();
+        Ok((
+            balances_raw,
+            staked_raw,
+            del_out_raw,
+            del_in_raw,
+            pu_raw,
+            pending_unstakes,
+            lp_raw,
+        )) => {
+            let to_str_map = |m: BTreeMap<String, u128>| {
+                m.into_iter()
+                    .map(|(k, v)| (k, v.to_string()))
+                    .collect::<BTreeMap<_, _>>()
+            };
             Json(json!({
                 "ok": true,
                 "account": acct,
-                "balances": balances,
-                "lp_shares": lp_shares,
+                "balances": to_str_map(balances_raw),
+                "staked": to_str_map(staked_raw),
+                "delegated_out": to_str_map(del_out_raw),
+                "delegated_in": to_str_map(del_in_raw),
+                "pending_unstake": to_str_map(pu_raw),
+                "pending_unstakes": pending_unstakes,
+                "lp_shares": to_str_map(lp_raw),
             }))
             .into_response()
         }
@@ -536,7 +579,7 @@ mod tests {
                         id: PROTOCOL_ID.into(),
                         required_auths: vec!["alice".into()],
                         required_posting_auths: vec![],
-                        json: r#"{"op":"token.create","symbol":"AAA","precision":3,"max_supply":"10000000","mintable":true,"mode":"standard"}"#.into(),
+                        json: r#"{"op":"token.create","symbol":"AAA","precision":3,"max_supply":"10000000","mintable":true,"mode":"standard","unstake_cooldown_blocks":1200}"#.into(),
                     }),
                     HiveOperation::CustomJson(CustomJsonOp {
                         id: PROTOCOL_ID.into(),
@@ -576,6 +619,12 @@ mod tests {
                         required_posting_auths: vec![],
                         json: r#"{"op":"pool.create","token_a":"AAA","token_b":"BBB","amount_a":"100000","amount_b":"200000","total_fee_bps":50}"#.into(),
                     }),
+                    HiveOperation::CustomJson(CustomJsonOp {
+                        id: PROTOCOL_ID.into(),
+                        required_auths: vec!["alice".into()],
+                        required_posting_auths: vec![],
+                        json: r#"{"op":"token.stake","symbol":"AAA","amount":"50000"}"#.into(),
+                    }),
                 ],
             }],
         };
@@ -603,7 +652,13 @@ mod tests {
 
         let (st, v) = get_json(&app, "/v1/balances/alice").await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(v["balances"]["AAA"], "400000");
+        assert_eq!(v["balances"]["AAA"], "350000");
+        assert_eq!(v["staked"]["AAA"], "50000");
+
+        let (st, v) = get_json(&app, "/v1/stakers/AAA").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["stakers"][0]["account"], "alice");
+        assert_eq!(v["stakers"][0]["effective_stake"], "50000");
 
         let (st, v) = get_json(&app, "/v1/quote?from=AAA&to=BBB&amount=10000&fee_to=hive-swap-fees").await;
         assert_eq!(st, StatusCode::OK);
@@ -619,6 +674,6 @@ mod tests {
 
         let (st, v) = get_json(&app, "/v1/tx/tx_init").await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(v["results"].as_array().unwrap().len(), 9);
+        assert_eq!(v["results"].as_array().unwrap().len(), 10);
     }
 }

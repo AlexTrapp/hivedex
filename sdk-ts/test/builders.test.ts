@@ -10,10 +10,17 @@ import {
   buildPoolRemoveLiquidity,
   buildPoolSwap,
   buildTokenBurn,
+  buildTokenCancelUnstake,
+  buildTokenDelegate,
   buildTokenIssue,
   buildTokenRenounceMint,
   buildTokenReserveAndCreate,
+  buildTokenSetMeta,
+  buildTokenStake,
   buildTokenTransfer,
+  buildTokenTransferIssuer,
+  buildTokenUndelegate,
+  buildTokenUnstake,
   buildVaultPegIn,
   computeRequiredClaimBurn,
   formatRawAmount,
@@ -53,6 +60,30 @@ test('all Keychain op builders emit canonical hardened HiveDEX v1 payloads', () 
   assert.equal(createOp[1].id, 'hivedex');
   assert.deepEqual(createOp[1].required_auths, ['alice']);
   assert.deepEqual(createOp[1].required_posting_auths, []);
+
+  // Rejects reserved native Hive symbols and bricked non-mintable 0-initial-supply tokens
+  assert.throws(() =>
+    buildTokenReserveAndCreate({
+      sender: 'alice',
+      rewardRecipient: 'null',
+      symbol: 'HIVE',
+      precision: 3,
+      maxSupplyRaw: '1000000',
+      mintable: true,
+      mode: 'standard',
+    }),
+  );
+  assert.throws(() =>
+    buildTokenReserveAndCreate({
+      sender: 'alice',
+      rewardRecipient: 'null',
+      symbol: 'BRICK',
+      precision: 3,
+      maxSupplyRaw: '1000000',
+      mintable: false,
+      mode: 'standard',
+    }),
+  );
 
   // Rejects l1_backed hijack where vaultAccount != sender or vaultAccount == null
   assert.throws(() =>
@@ -133,6 +164,17 @@ test('all Keychain op builders emit canonical hardened HiveDEX v1 payloads', () 
   const others = [
     buildTokenIssue({ issuer: 'alice', symbol: 'PIZZA', to: 'bob', amountRaw: '1000' }),
     buildTokenRenounceMint({ issuer: 'alice', symbol: 'PIZZA' }),
+    buildTokenTransferIssuer({ issuer: 'alice', symbol: 'PIZZA', newIssuer: 'bob' }),
+    buildTokenSetMeta({
+      issuer: 'alice',
+      symbol: 'PIZZA',
+      metadata: { name: 'Pizza', icon_url: 'ipfs://QmTest', website: 'https://hive.pizza', description: 'Yum', metadata_uri: '' },
+    }),
+    buildTokenStake({ sender: 'alice', symbol: 'PIZZA', amountRaw: '1000' }),
+    buildTokenUnstake({ sender: 'alice', symbol: 'PIZZA', amountRaw: '500' }),
+    buildTokenCancelUnstake({ sender: 'alice', unstakeId: 1 }),
+    buildTokenDelegate({ sender: 'alice', symbol: 'PIZZA', to: 'bob', amountRaw: '250' }),
+    buildTokenUndelegate({ sender: 'alice', symbol: 'PIZZA', from: 'bob', amountRaw: '250' }),
     buildTokenTransfer({ sender: 'alice', symbol: 'PIZZA', to: 'bob', amountRaw: '500' }),
     buildTokenBurn({ sender: 'bob', symbol: 'WHIVE', amountRaw: '1000', memo: 'bob' }),
     buildPoolCreate({ sender: 'alice', tokenA: 'PIZZA', tokenB: 'WHIVE', amountARaw: '100000', amountBRaw: '100000', totalFeeBps: 50 }),
@@ -142,5 +184,5 @@ test('all Keychain op builders emit canonical hardened HiveDEX v1 payloads', () 
     buildOrderCancel({ seller: 'alice', orderId: 1 }),
     buildVaultPegIn({ sender: 'alice', vaultAccount: 'hivevault', amountL1Raw: '100000', asset: 'HIVE' }),
   ];
-  assert.equal(others.length, 10);
+  assert.equal(others.length, 17);
 });

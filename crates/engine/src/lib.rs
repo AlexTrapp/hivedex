@@ -656,7 +656,7 @@ mod tests {
         .unwrap();
         assert!(!e.get_tx_results("too_long").unwrap().unwrap()[0].ok);
 
-        // Create MAX_OPEN_ORDERS_PER_ACCOUNT (50) orders expiring at block 1_005, then 51st must fail
+        // Create MAX_OPEN_ORDERS_PER_ACCOUNT (50) orders expiring at block 1_062, then 51st must fail
         let mut order_ops = Vec::new();
         for _ in 0..=MAX_OPEN_ORDERS_PER_ACCOUNT {
             order_ops.push(cj(
@@ -668,7 +668,7 @@ mod tests {
                     "want_asset": "HIVE",
                     "want_amount": "5000",
                     "min_fill_l1": "1000",
-                    "expiry_block": 1_005
+                    "expiry_block": 1_062
                 }),
             ));
         }
@@ -692,8 +692,8 @@ mod tests {
             1_000_000 - (MAX_OPEN_ORDERS_PER_ACCOUNT as u128) * 100
         );
 
-        // Advance to block 1_006 (past expiry_block=1_005) -> all 50 orders expire via indexed scan and refund Alice!
-        for bn in 1_003..=1_006 {
+        // Advance to block 1_063 (past expiry_block=1_062) -> all 50 orders expire via indexed scan and refund Alice!
+        for bn in 1_003..=1_063 {
             e.apply_block(&mk_block(bn, "w1", vec![])).unwrap();
         }
         assert_eq!(e.get_balance("alice", "TOK").unwrap(), 1_000_000);
@@ -728,7 +728,7 @@ mod tests {
         let mut ops = reserve_pair("alice", "null", "MEME");
         ops.push(cj(
             "alice",
-            serde_json::json!({"op":"token.create","symbol":"MEME","precision":3,"max_supply":"100000","mintable":false,"mode":"standard"}),
+            serde_json::json!({"op":"token.create","symbol":"MEME","precision":3,"max_supply":"100000","initial_supply":"1000","mintable":false,"mode":"standard"}),
         ));
         e.apply_block(&mk_block(
             100,
@@ -801,7 +801,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             e.list_account_balances("alice").unwrap(),
-            std::collections::BTreeMap::from([("COIN".to_string(), 500u128)])
+            std::collections::BTreeMap::from([
+                ("COIN".to_string(), 500u128),
+                ("MEME".to_string(), 1_000u128),
+            ])
         );
         assert_eq!(
             e.list_account_balances("alice2").unwrap(),
@@ -887,7 +890,7 @@ mod tests {
         ops.push(cj("alice", serde_json::json!({"op":"token.issue","symbol":"AAA","to":"alice","amount":"100000"})));
         ops.push(cj("alice", serde_json::json!({
             "op":"order.create","token":"AAA","sell_amount":"10000",
-            "want_asset":"HIVE","want_amount":"50000","min_fill_l1":"5000","expiry_block":340
+            "want_asset":"HIVE","want_amount":"50000","min_fill_l1":"5000","expiry_block":360
         })));
         e.apply_block(&mk_block(
             300,
@@ -899,11 +902,15 @@ mod tests {
         ))
         .unwrap();
 
+        for bn in 301..=319 {
+            e.apply_block(&mk_block(bn, "w1", vec![])).unwrap();
+        }
+
         // 1. Underpaid claim burn (1 raw instead of 25 raw for 25_000 L1) -> rejected
         // 2. Dust-stranding partial claim (48_000 leaves 2_000 < min_fill_l1=5_000) -> rejected
-        // 3. Valid claim (25_000 with burn=25) -> accepted, AND expires_block clamped to order.expiry_block (340, not 301+60=361)!
+        // 3. Valid claim (25_000 with burn=25) -> accepted, AND expires_block clamped to order.expiry_block (360, not 320+60=380)!
         e.apply_block(&mk_block(
-            301,
+            320,
             "w1",
             vec![HiveTransaction {
                 tx_id: "claims".into(),
@@ -922,7 +929,7 @@ mod tests {
 
         let claims = e.list_active_claims(None, None, 50).unwrap();
         assert_eq!(claims.len(), 1);
-        assert_eq!(claims[0].expires_block, 340, "claim expiry must be clamped to order expiry");
+        assert_eq!(claims[0].expires_block, 360, "claim expiry must be clamped to order expiry");
     }
 
     #[test]
@@ -958,5 +965,152 @@ mod tests {
         assert!(!res[0].ok, "reserve without matching reserve-burn must fail");
         assert!(!res[1].ok, "non-witness heartbeat must fail");
         assert!(e.list_indexers().unwrap().is_empty());
+    }
+
+    #[test]
+    fn staking_delegation_cooldown_cancel_and_supply_conservation() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open(dir.path().join("db.redb"), 1_000).unwrap();
+
+        let mut ops = reserve_pair("alice", "null", "STAKE");
+        ops.push(cj(
+            "alice",
+            serde_json::json!({
+                "op": "token.create",
+                "symbol": "STAKE",
+                "precision": 3,
+                "max_supply": "1000000",
+                "initial_supply": "100000",
+                "mintable": false,
+                "mode": "standard",
+                "unstake_cooldown_blocks": MIN_UNSTAKE_COOLDOWN_BLOCKS
+            }),
+        ));
+        // Alice stakes 60_000 to herself and 10_000 directly to bob; delegates 20_000 to bob
+        ops.push(cj("alice", serde_json::json!({"op":"token.stake","symbol":"STAKE","amount":"60000"})));
+        ops.push(cj("alice", serde_json::json!({"op":"token.stake","symbol":"STAKE","amount":"10000","to":"bob"})));
+        ops.push(cj("alice", serde_json::json!({"op":"token.delegate","symbol":"STAKE","to":"bob","amount":"20000"})));
+        e.apply_block(&mk_block(
+            1_000,
+            "w1",
+            vec![HiveTransaction {
+                tx_id: "st_init".into(),
+                operations: ops,
+            }],
+        ))
+        .unwrap();
+
+        assert_eq!(e.get_balance("alice", "STAKE").unwrap(), 30_000);
+        assert_eq!(e.get_staked_balance("alice", "STAKE").unwrap(), 40_000);
+        assert_eq!(e.get_staked_balance("bob", "STAKE").unwrap(), 10_000);
+        assert_eq!(e.list_account_delegated_out("alice").unwrap()["STAKE"], 20_000);
+        assert_eq!(e.list_account_delegated_in("bob").unwrap()["STAKE"], 20_000);
+
+        // Stakers snapshot shows bob effective_stake = 10_000 own + 20_000 delegated_in = 30_000!
+        let stakers = e.list_symbol_stakers("STAKE", 50, 0).unwrap();
+        let bob_s = stakers.iter().find(|s| s.account == "bob").unwrap();
+        assert_eq!(bob_s.effective_stake, 30_000);
+
+        // Bob tries to unstake 15_000 (more than his 10_000 own stake) -> MUST FAIL (cannot steal delegated_in!)
+        // Alice starts unstake #1 (10_000), unstake #2 (5_000), cancels #2 immediately, and undelegates 20_000 from bob (#3)
+        // Alice tries to cancel undelegate #3 -> MUST FAIL (cannot bypass undelegate cooldown!)
+        e.apply_block(&mk_block(
+            1_001,
+            "w1",
+            vec![HiveTransaction {
+                tx_id: "st_ops".into(),
+                operations: vec![
+                    cj("bob", serde_json::json!({"op":"token.unstake","symbol":"STAKE","amount":"15000"})),
+                    cj("alice", serde_json::json!({"op":"token.unstake","symbol":"STAKE","amount":"10000"})),
+                    cj("alice", serde_json::json!({"op":"token.unstake","symbol":"STAKE","amount":"5000"})),
+                    cj("alice", serde_json::json!({"op":"token.cancel_unstake","unstake_id":2})),
+                    cj("alice", serde_json::json!({"op":"token.undelegate","symbol":"STAKE","from":"bob","amount":"20000"})),
+                    cj("alice", serde_json::json!({"op":"token.cancel_unstake","unstake_id":3})),
+                ],
+            }],
+        ))
+        .unwrap();
+        let r = e.get_tx_results("st_ops").unwrap().unwrap();
+        assert!(!r[0].ok, "bob cannot unstake delegated_in tokens");
+        assert!(r[1].ok);
+        assert!(r[2].ok);
+        assert!(r[3].ok, "alice can cancel pending unstake");
+        assert!(r[4].ok, "alice can undelegate from bob");
+        assert!(!r[5].ok, "alice cannot cancel undelegate cooldown");
+
+        // Bob immediately loses delegated_in weight on undelegate
+        assert!(e.list_account_delegated_in("bob").unwrap().is_empty());
+        assert_eq!(e.get_staked_balance("alice", "STAKE").unwrap(), 30_000);
+        assert_eq!(e.list_account_pending_unstake_totals("alice").unwrap()["STAKE"], 30_000); // 10k unstake + 20k undelegate
+
+        // Advance to unlock block (1_001 + 1_200 = 2_201)
+        for bn in 1_002..=2_201 {
+            e.apply_block(&mk_block(bn, "w1", vec![])).unwrap();
+        }
+        // Unstake #1 (10_000) returned to alice liquid -> 30_000 + 10_000 = 40_000
+        // Undelegate #3 (20_000) returned to alice staked -> 30_000 + 20_000 = 50_000
+        // Bob still has 10_000 staked -> total = 40_000 + 50_000 + 10_000 = 100_000 == supply!
+        assert_eq!(e.get_balance("alice", "STAKE").unwrap(), 40_000);
+        assert_eq!(e.get_staked_balance("alice", "STAKE").unwrap(), 50_000);
+        assert_eq!(e.get_staked_balance("bob", "STAKE").unwrap(), 10_000);
+        assert!(e.list_account_pending_unstake_totals("alice").unwrap().is_empty());
+    }
+
+    #[test]
+    fn edge_cases_bricked_token_transfer_issuer_null_transfer_and_order_bounds() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open(dir.path().join("db.redb"), 500).unwrap();
+
+        let mut ops = reserve_pair("alice", "null", "BRICK");
+        ops.push(cj(
+            "alice",
+            serde_json::json!({
+                "op":"token.create","symbol":"BRICK","precision":3,"max_supply":"100000","mintable":false,"mode":"standard"
+            }),
+        ));
+        ops.extend(reserve_pair("alice", "null", "GOOD"));
+        ops.push(cj(
+            "alice",
+            serde_json::json!({
+                "op":"token.create","symbol":"GOOD","precision":3,"max_supply":"100000","initial_supply":"10000","mintable":true,"mode":"standard"
+            }),
+        ));
+        // Transfer to @null must fail; tiny-TTL order (< 60 blocks) must fail; zero-token-output order must fail
+        ops.push(cj("alice", serde_json::json!({"op":"token.transfer","symbol":"GOOD","to":"null","amount":"100"})));
+        ops.push(cj("alice", serde_json::json!({"op":"order.create","token":"GOOD","sell_amount":"100","want_asset":"HIVE","want_amount":"5000","min_fill_l1":"1000","expiry_block":520})));
+        ops.push(cj("alice", serde_json::json!({"op":"order.create","token":"GOOD","sell_amount":"1","want_asset":"HIVE","want_amount":"100000","min_fill_l1":"1000","expiry_block":700})));
+        // Transfer issuer to bob -> bob can issue -> bob transfers issuer to @null -> mintable auto-locked and metadata locked!
+        ops.push(cj("alice", serde_json::json!({"op":"token.transfer_issuer","symbol":"GOOD","new_issuer":"bob"})));
+        ops.push(cj("bob", serde_json::json!({"op":"token.issue","symbol":"GOOD","to":"bob","amount":"500"})));
+        ops.push(cj("bob", serde_json::json!({"op":"token.transfer_issuer","symbol":"GOOD","new_issuer":"null"})));
+        ops.push(cj("bob", serde_json::json!({"op":"token.issue","symbol":"GOOD","to":"bob","amount":"500"})));
+        e.apply_block(&mk_block(
+            500,
+            "w1",
+            vec![HiveTransaction {
+                tx_id: "edges".into(),
+                operations: ops,
+            }],
+        ))
+        .unwrap();
+
+        assert!(e.get_token("BRICK").unwrap().is_none(), "non-mintable 0-initial-supply token must be rejected");
+        let good = e.get_token("GOOD").unwrap().unwrap();
+        assert_eq!(good.issuer, "null");
+        assert!(!good.mintable);
+        assert_eq!(good.supply, 10_500);
+        let res = e.get_tx_results("edges").unwrap().unwrap();
+        // ops: 0,1 reserve BRICK; 2 create BRICK (fail); 3,4 reserve GOOD; 5 create GOOD;
+        // 6 transfer->null (fail); 7 tiny TTL order (fail); 8 zero-output order (fail);
+        // 9 transfer_issuer->bob (ok); 10 bob issue (ok); 11 transfer_issuer->null (ok); 12 bob issue after null (fail)
+        assert!(!res[2].ok);
+        assert!(res[5].ok);
+        assert!(!res[6].ok);
+        assert!(!res[7].ok);
+        assert!(!res[8].ok);
+        assert!(res[9].ok);
+        assert!(res[10].ok);
+        assert!(res[11].ok);
+        assert!(!res[12].ok);
     }
 }

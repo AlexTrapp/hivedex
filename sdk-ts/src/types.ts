@@ -5,6 +5,9 @@ export const HIVEDEX_RESERVE_REWARD_HIVE_RAW = '25000'; // 25.000 HIVE paid to e
 export const HIVEDEX_MIN_CLAIM_BURN_RAW = '10'; // 0.010 HIVE or HBD minimum
 export const HIVEDEX_CLAIM_BURN_BPS = 10; // 0.10% of l1_amount
 export const HIVEDEX_ALLOWED_FEE_TIERS = [10, 50, 100] as const;
+export const HIVEDEX_RESERVED_SYMBOLS = ['HIVE', 'HBD', 'VESTS', 'HP', 'STEEM', 'SBD'] as const;
+export const HIVEDEX_MIN_UNSTAKE_COOLDOWN_BLOCKS = 1200; // ~1 hour
+export const HIVEDEX_MAX_UNSTAKE_COOLDOWN_BLOCKS = 806400; // ~28 days
 
 export type FeeTierBps = (typeof HIVEDEX_ALLOWED_FEE_TIERS)[number];
 export type L1Asset = 'HIVE' | 'HBD';
@@ -15,6 +18,7 @@ export interface TokenMetadata {
   icon_url: string;
   website: string;
   description: string;
+  metadata_uri?: string;
 }
 
 export interface TokenRecord {
@@ -25,9 +29,30 @@ export interface TokenRecord {
   supply: string;
   mintable: boolean;
   mode: TokenMode;
+  unstake_cooldown_blocks?: number;
   created_block: number;
   last_meta_block?: number;
   metadata: TokenMetadata;
+}
+
+export interface UnstakeRecord {
+  unstake_id: number;
+  kind: 'unstake' | 'undelegate';
+  account: string;
+  symbol: string;
+  amount: string;
+  created_block: number;
+  unlock_block: number;
+  status: 'pending' | 'completed' | 'cancelled';
+}
+
+export interface StakerSummary {
+  account: string;
+  staked: string;
+  delegated_in: string;
+  delegated_out: string;
+  effective_stake: string;
+  pending_unstake: string;
 }
 
 export interface PoolRecord {
@@ -153,6 +178,11 @@ export interface NodeStatus {
 export interface AccountBalances {
   account: string;
   balances: Record<string, string>;
+  staked?: Record<string, string>;
+  delegated_out?: Record<string, string>;
+  delegated_in?: Record<string, string>;
+  pending_unstake?: Record<string, string>;
+  pending_unstakes?: UnstakeRecord[];
   lp_shares: Record<string, string>;
 }
 

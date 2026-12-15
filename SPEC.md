@@ -23,12 +23,13 @@
 
 ## 2. Numeric Types & Validation
 
-- **Amounts:** Unsigned `u128` raw base units, serialized as base-10 strings in JSON (`"1000000"`).
+- **Amounts:** Unsigned `u128` raw base units, serialized as canonical base-10 strings in JSON (`"1000000"`, no leading zeros except `"0"`).
 - **Intermediate math:** `U256` (`ruint`), zero floating-point arithmetic anywhere in consensus.
-- **Token symbols:** `^[A-Z][A-Z0-9]{1,9}$` (2–10 uppercase ASCII alphanumeric chars starting with a letter).
+- **Token symbols:** `^[A-Z][A-Z0-9]{1,9}$` (2–10 uppercase ASCII alphanumeric chars starting with a letter). Native L1 symbols (`HIVE`, `HBD`, `VESTS`, `HP`, `STEEM`, `SBD`) are permanently reserved.
 - **Token precision:** `0..=8` decimals; `max_supply` in `1..=10^27` raw units.
 - **Hive L1 assets:** `HIVE` and `HBD` always have precision `3` (`1.000 HIVE` = `1_000` raw units).
-- **Hive account names:** 3–16 lowercase chars (`a-z`, `0-9`, `-`, `.`) matching Hive L1 account rules.
+- **Hive account names:** 3–16 lowercase chars (`a-z`, `0-9`, `-`, `.`, no `--`) matching Hive L1 account rules.
+- **Token metadata (shared with future NFT collections):** `name <= 64B`, `description <= 280B` (no control or Unicode bidi-spoofing chars), `icon_url <= 256B` (`https://` or `ipfs://`), `website <= 256B` (`https://`), `metadata_uri <= 256B` (`https://` or `ipfs://`).
 
 ## 3. Operations & Native L1 Triggers
 
@@ -37,13 +38,21 @@
   1. **Burn half:** Send `25.000 HIVE` (`25_000` raw) to `@null` with memo `hivedex:reserve-burn:<SYMBOL>`.
   2. **Reward half:** Send `25.000 HIVE` (`25_000` raw) to the current epoch's deterministic **Indexer Reward Recipient** (or previous epoch's recipient within the 20-block epoch-rollover grace window, or `@null` during bootstrap) with memo `hivedex:reserve:<SYMBOL>`.
   Reserves `<SYMBOL>` for `from` for `1_000` blocks. All 3 ops (`reserve-burn`, `reserve`, `token.create`) can be batched in a single Hive L1 transaction.
-- **`token.create` (`custom_json`):** Consumes sender's active reservation for `symbol`. Immutable fields: `precision`, `max_supply`, `mintable`, `mode` (`"standard"` | `"l1_backed"`).
-  - If `mode == "l1_backed"`: requires `backing_asset` (`"HIVE"` | `"HBD"`), `vault_account == sender` (and `!= "null"`), `withdraw_fee_bps` (`0..=100`); forces `precision = 3`, `mintable = false`, `max_supply = MAX_SUPPLY_CAP`.
+- **`token.create` (`custom_json`):** Consumes sender's active reservation for `symbol`. Immutable fields: `precision`, `max_supply`, `mintable`, `mode` (`"standard"` | `"l1_backed"`), optional `initial_supply` (minted to creator; required `> 0` if `mode == "standard" && !mintable`), optional `unstake_cooldown_blocks` (`0` = staking disabled, or `1_200..=806_400` = 1h–28d).
+  - If `mode == "l1_backed"`: requires `backing_asset` (`"HIVE"` | `"HBD"`), `vault_account == sender` (and `!= "null"`), `withdraw_fee_bps` (`0..=100`); forces `precision = 3`, `mintable = false`, `max_supply = MAX_SUPPLY_CAP`, `initial_supply = 0`, `unstake_cooldown_blocks = 0`.
 - **`token.issue` (`custom_json`):** Issuer mints `amount` to `to` (`mode == "standard"`, `mintable == true`, `supply + amount <= max_supply`).
 - **`token.renounce_mint` (`custom_json`):** Irreversibly sets `mintable = false` (rejects if already `false`).
-- **`token.transfer` (`custom_json`):** Moves `amount` of `symbol` from `sender` to `to` (optional `memo <= 256` bytes).
+- **`token.transfer_issuer` (`custom_json`):** Issuer transfers issuer role to `new_issuer` (setting `new_issuer = "null"` permanently locks both minting and metadata).
+- **`token.transfer` (`custom_json`):** Moves `amount` of `symbol` from `sender` to `to` (`to != sender && to != "null"`, optional `memo <= 256` bytes).
 - **`token.burn` (`custom_json`):** Burns `amount` of `symbol` from `sender` (optional `memo <= 256` bytes). For `l1_backed` tokens, requires `amount >= 1.000` (`1_000` raw), waives fee if `sender == vault_account` (otherwise deducts `withdraw_fee_bps` credited to `vault_account` on L2), and enqueues an indexed `WithdrawalRecord`.
-- **`token.set_meta` (`custom_json`):** Issuer updates bounded display metadata (`name`, `icon_url`, `website`, `description`), subject to a `100`-block cooldown between updates.
+- **`token.set_meta` (`custom_json`):** Issuer updates bounded XSS-safe metadata (`name`, `icon_url`, `website`, `description`, `metadata_uri`), subject to a `100`-block cooldown between updates.
+- **Native Token Staking & Delegation (`unstake_cooldown_blocks > 0`, zero protocol inflation):**
+  - **`token.stake`:** Instant lock from sender's liquid balance to staked balance (optional `to != "null"` stakes directly to another account).
+  - **`token.unstake`:** Moves owned staked balance into an O(K) indexed cooldown queue (max `10` pending unstakes/undelegates per `(account, symbol)`); auto-releases to liquid balance at `block_num + unstake_cooldown_blocks`.
+  - **`token.cancel_unstake`:** Immediately cancels a pending `unstake` (not `undelegate`) and returns tokens to staked balance.
+  - **`token.delegate`:** Lends effective stake weight to `to` (`to != sender && to != "null"`) without transferring ownership (`to` cannot unstake or re-delegate it).
+  - **`token.undelegate`:** Immediately removes delegated weight from `from` and places tokens in the owner's cooldown queue before returning to staked balance.
+  - **Snapshot RPC:** `GET /v1/stakers/{symbol}` returns indexed effective stake (`staked + delegated_in`) for off-chain curation/governance rewards.
 
 ### 3.2 AMM Liquidity Pools (`x * y = k`)
 Canonical pool ID: `<token_a>:<token_b>:<total_fee_bps>` where `token_a < token_b` lexicographically (one pool per unordered pair per fee tier, preventing 100 bps fee-tier squatting).
@@ -64,7 +73,7 @@ Allowed `total_fee_bps` tiers: `10` (0.10%), `50` (0.50%), `100` (1.00%).
   - If any hop fails or `final_out < min_out`, the entire op reverts with zero balance change and zero fee.
 
 ### 3.3 Native L1 HIVE / HBD Orderbook (Zero-Custody Claim-Lock)
-- **`order.create` (`custom_json`):** Seller locks `sell_amount` of L2 `token`, asking for `want_asset` (`"HIVE"` | `"HBD"`), `want_amount` (raw L1 units), `min_fill_l1` (`>= 1_000`, default `1_000` = `1.000`), `expiry_block` (max TTL `864_000` blocks ≈ 30 days; max `50` simultaneous open orders per account).
+- **`order.create` (`custom_json`):** Seller locks `sell_amount` of L2 `token`, asking for `want_asset` (`"HIVE"` | `"HBD"`), `want_amount` (raw L1 units), `min_fill_l1` (`>= 1_000`, default `1_000` = `1.000`, must yield `>= 1` output token), `expiry_block` (TTL `60..=864_000` blocks; max `50` simultaneous open orders per account).
 - **`order.cancel` (`custom_json`):** Unlocks all unclaimed tokens remaining on `order_id` and marks order closed.
 - **Claim Lock (L1 `transfer` to `@null`):** Burn `max(0.010, ceil(l1_amount * 10 / 10_000))` (at least `0.010` or `0.10%` of `l1_amount`) in `order.want_asset` to `@null` with memo `hivedex:claim:<order_id>:<l1_amount>[:<fee_to>]`. Requires `>= 30` blocks before `order.expiry_block` and forbids partial claims that strand dust `< min_fill_l1`. Reserves `token_amount = floor(l1_amount * sell_total / want_total)` exclusively for `from` until `expires_block = min(block_num + 60, order.expiry_block)`.
 - **Order Fill (L1 `transfer` to `order.seller`):** Buyer sends exact `<l1_amount>` in `order.want_asset` directly to `order.seller` with memo `hivedex:fill:<claim_id>` on or before `claim.expires_block`. Atomically releases `token_amount` to `buyer` (if `fee_to` is set and `!= buyer && != seller`, credits `25 bps` of `token_amount` to `fee_to`).

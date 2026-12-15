@@ -18,6 +18,12 @@ pub enum ProtocolOp {
         max_supply: u128,
         mintable: bool,
         mode: TokenMode,
+        /// Optional initial supply minted directly to creator on creation (prevents bricking fixed-supply tokens).
+        #[serde(default, with = "opt_u128_str")]
+        initial_supply: Option<u128>,
+        /// Immutable unstake/undelegate cooldown in blocks (`0` = staking disabled; or `1_200..=806_400`).
+        #[serde(default)]
+        unstake_cooldown_blocks: Option<u64>,
         #[serde(default)]
         backing_asset: Option<L1Asset>,
         #[serde(default)]
@@ -38,6 +44,12 @@ pub enum ProtocolOp {
     },
     #[serde(rename = "token.renounce_mint")]
     TokenRenounceMint { symbol: Symbol },
+    /// Transfer issuer role to another Hive account (or `@null` to permanently freeze minting & metadata).
+    #[serde(rename = "token.transfer_issuer")]
+    TokenTransferIssuer {
+        symbol: Symbol,
+        new_issuer: AccountName,
+    },
     #[serde(rename = "token.transfer")]
     TokenTransfer {
         symbol: Symbol,
@@ -59,6 +71,41 @@ pub enum ProtocolOp {
     TokenSetMeta {
         symbol: Symbol,
         metadata: TokenMetadata,
+    },
+    /// Lock liquid tokens into staked balance (instant; optional `to` stakes directly to another account).
+    #[serde(rename = "token.stake")]
+    TokenStake {
+        symbol: Symbol,
+        #[serde(with = "u128_str")]
+        amount: u128,
+        #[serde(default)]
+        to: Option<AccountName>,
+    },
+    /// Begin cooldown unstaking from owned staked balance back to liquid balance.
+    #[serde(rename = "token.unstake")]
+    TokenUnstake {
+        symbol: Symbol,
+        #[serde(with = "u128_str")]
+        amount: u128,
+    },
+    /// Cancel a pending unstake before `unlock_block` and return tokens immediately to staked balance.
+    #[serde(rename = "token.cancel_unstake")]
+    TokenCancelUnstake { unstake_id: u64 },
+    /// Delegate owned staked balance weight to another Hive account without transferring ownership.
+    #[serde(rename = "token.delegate")]
+    TokenDelegate {
+        symbol: Symbol,
+        to: AccountName,
+        #[serde(with = "u128_str")]
+        amount: u128,
+    },
+    /// Remove delegated stake from `from` (enters the token's unstake cooldown before returning to owner's stake).
+    #[serde(rename = "token.undelegate")]
+    TokenUndelegate {
+        symbol: Symbol,
+        from: AccountName,
+        #[serde(with = "u128_str")]
+        amount: u128,
     },
     #[serde(rename = "pool.create")]
     PoolCreate {

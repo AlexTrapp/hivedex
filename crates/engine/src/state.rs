@@ -12,10 +12,56 @@ pub struct TokenRecord {
     pub supply: u128,
     pub mintable: bool,
     pub mode: TokenMode,
+    /// Immutable unstake/undelegate cooldown in Hive blocks (`0` = staking disabled).
+    #[serde(default)]
+    pub unstake_cooldown_blocks: u64,
     pub created_block: u64,
     #[serde(default)]
     pub last_meta_block: u64,
     pub metadata: TokenMetadata,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnstakeKind {
+    Unstake,
+    Undelegate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnstakeStatus {
+    Pending,
+    Completed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnstakeRecord {
+    pub unstake_id: u64,
+    pub kind: UnstakeKind,
+    pub account: String,
+    pub symbol: String,
+    #[serde(with = "u128_str")]
+    pub amount: u128,
+    pub created_block: u64,
+    pub unlock_block: u64,
+    pub status: UnstakeStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StakerSummary {
+    pub account: String,
+    #[serde(with = "u128_str")]
+    pub staked: u128,
+    #[serde(with = "u128_str")]
+    pub delegated_in: u128,
+    #[serde(with = "u128_str")]
+    pub delegated_out: u128,
+    #[serde(with = "u128_str")]
+    pub effective_stake: u128,
+    #[serde(with = "u128_str")]
+    pub pending_unstake: u128,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

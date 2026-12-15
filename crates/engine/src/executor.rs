@@ -99,6 +99,17 @@ pub struct BlockSummary {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct OpMutations {
     balances: BTreeMap<String, u128>,
+    staked_balances: BTreeMap<String, u128>,
+    delegations: BTreeMap<String, u128>,
+    delegated_out: BTreeMap<String, u128>,
+    delegated_in: BTreeMap<String, u128>,
+    pending_unstake_totals: BTreeMap<String, u128>,
+    unstakes: BTreeMap<u64, UnstakeRecord>,
+    pending_unstakes_unlock_add: BTreeSet<(u64, u64)>,
+    pending_unstakes_unlock_del: BTreeSet<(u64, u64)>,
+    account_pending_unstakes: BTreeMap<String, u64>,
+    stakers_by_symbol_add: BTreeSet<(String, String)>,
+    stakers_by_symbol_del: BTreeSet<(String, String)>,
     lp_shares: BTreeMap<String, u128>,
     lp_shares_by_account: BTreeMap<String, u128>,
     tokens: BTreeMap<String, TokenRecord>,
@@ -123,12 +134,24 @@ struct OpMutations {
     next_order_id: Option<u64>,
     next_claim_id: Option<u64>,
     next_burn_id: Option<u64>,
+    next_unstake_id: Option<u64>,
     events: Vec<(String, String, serde_json::Value)>,
 }
 
 impl OpMutations {
     fn is_empty(&self) -> bool {
         self.balances.is_empty()
+            && self.staked_balances.is_empty()
+            && self.delegations.is_empty()
+            && self.delegated_out.is_empty()
+            && self.delegated_in.is_empty()
+            && self.pending_unstake_totals.is_empty()
+            && self.unstakes.is_empty()
+            && self.pending_unstakes_unlock_add.is_empty()
+            && self.pending_unstakes_unlock_del.is_empty()
+            && self.account_pending_unstakes.is_empty()
+            && self.stakers_by_symbol_add.is_empty()
+            && self.stakers_by_symbol_del.is_empty()
             && self.lp_shares.is_empty()
             && self.lp_shares_by_account.is_empty()
             && self.tokens.is_empty()
@@ -153,6 +176,7 @@ impl OpMutations {
             && self.next_order_id.is_none()
             && self.next_claim_id.is_none()
             && self.next_burn_id.is_none()
+            && self.next_unstake_id.is_none()
             && self.events.is_empty()
     }
 
@@ -315,10 +339,21 @@ impl Engine {
         Ok(res)
     }
 
-    /// O(k) B-tree prefix range scan for a single account's token balances.
-    pub fn list_account_balances(&self, account: &str) -> Result<BTreeMap<String, u128>, EngineError> {
+    pub fn get_staked_balance(&self, account: &str, symbol: &str) -> Result<u128, EngineError> {
         let r = self.db.begin_read()?;
-        let t = r.open_table(BALANCES)?;
+        let t = r.open_table(STAKED_BALANCES)?;
+        let key = balance_key(account, symbol);
+        let res = t.get(key.as_str())?.map(|v| v.value()).unwrap_or(0);
+        Ok(res)
+    }
+
+    fn scan_account_u128_table(
+        &self,
+        def: redb::TableDefinition<&str, u128>,
+        account: &str,
+    ) -> Result<BTreeMap<String, u128>, EngineError> {
+        let r = self.db.begin_read()?;
+        let t = r.open_table(def)?;
         let prefix = format!("{account}:");
         let mut out = BTreeMap::new();
         for entry in t.range(prefix.as_str()..)? {
@@ -336,28 +371,109 @@ impl Engine {
         Ok(out)
     }
 
+    /// O(k) B-tree prefix range scan for a single account's token balances.
+    pub fn list_account_balances(&self, account: &str) -> Result<BTreeMap<String, u128>, EngineError> {
+        self.scan_account_u128_table(BALANCES, account)
+    }
+
+    pub fn list_account_staked(&self, account: &str) -> Result<BTreeMap<String, u128>, EngineError> {
+        self.scan_account_u128_table(STAKED_BALANCES, account)
+    }
+
+    pub fn list_account_delegated_out(
+        &self,
+        account: &str,
+    ) -> Result<BTreeMap<String, u128>, EngineError> {
+        self.scan_account_u128_table(DELEGATED_OUT, account)
+    }
+
+    pub fn list_account_delegated_in(
+        &self,
+        account: &str,
+    ) -> Result<BTreeMap<String, u128>, EngineError> {
+        self.scan_account_u128_table(DELEGATED_IN, account)
+    }
+
+    pub fn list_account_pending_unstake_totals(
+        &self,
+        account: &str,
+    ) -> Result<BTreeMap<String, u128>, EngineError> {
+        self.scan_account_u128_table(PENDING_UNSTAKE_TOTALS, account)
+    }
+
+    pub fn list_account_pending_unstakes(
+        &self,
+        account: &str,
+        limit: usize,
+    ) -> Result<Vec<UnstakeRecord>, EngineError> {
+        let cap = limit.clamp(1, 200);
+        let r = self.db.begin_read()?;
+        let idx = r.open_table(PENDING_UNSTAKES_BY_UNLOCK)?;
+        let ut = r.open_table(UNSTAKES)?;
+        let mut out = Vec::new();
+        for entry in idx.iter()? {
+            let (k, _) = entry?;
+            let (_, uid) = k.value();
+            let Some(v) = ut.get(uid)? else { continue };
+            let rec: UnstakeRecord =
+                serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
+            if rec.account == account {
+                out.push(rec);
+                if out.len() >= cap {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// O(k) indexed staker/governance snapshot for a given token symbol.
+    pub fn list_symbol_stakers(
+        &self,
+        symbol: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<StakerSummary>, EngineError> {
+        let cap = limit.clamp(1, 500);
+        let r = self.db.begin_read()?;
+        let idx = r.open_table(STAKERS_BY_SYMBOL)?;
+        let st_tbl = r.open_table(STAKED_BALANCES)?;
+        let din_tbl = r.open_table(DELEGATED_IN)?;
+        let dout_tbl = r.open_table(DELEGATED_OUT)?;
+        let pu_tbl = r.open_table(PENDING_UNSTAKE_TOTALS)?;
+        let mut out = Vec::new();
+        for entry in idx.range((symbol, "")..=(symbol, "\u{10ffff}"))?.skip(offset) {
+            let (k, _) = entry?;
+            let (_, acct) = k.value();
+            let bk = balance_key(acct, symbol);
+            let staked = st_tbl.get(bk.as_str())?.map(|v| v.value()).unwrap_or(0);
+            let delegated_in = din_tbl.get(bk.as_str())?.map(|v| v.value()).unwrap_or(0);
+            let delegated_out = dout_tbl.get(bk.as_str())?.map(|v| v.value()).unwrap_or(0);
+            let pending_unstake = pu_tbl.get(bk.as_str())?.map(|v| v.value()).unwrap_or(0);
+            let effective_stake = staked.saturating_add(delegated_in);
+            if effective_stake > 0 || delegated_out > 0 || pending_unstake > 0 {
+                out.push(StakerSummary {
+                    account: acct.to_string(),
+                    staked,
+                    delegated_in,
+                    delegated_out,
+                    effective_stake,
+                    pending_unstake,
+                });
+                if out.len() >= cap {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// O(k) B-tree prefix range scan for a single account's LP shares.
     pub fn list_account_lp_shares(
         &self,
         account: &str,
     ) -> Result<BTreeMap<String, u128>, EngineError> {
-        let r = self.db.begin_read()?;
-        let t = r.open_table(LP_SHARES_BY_ACCOUNT)?;
-        let prefix = format!("{account}:");
-        let mut out = BTreeMap::new();
-        for entry in t.range(prefix.as_str()..)? {
-            let (k, v) = entry?;
-            let Some(pool_id) = k.value().strip_prefix(&prefix) else {
-                break;
-            };
-            if v.value() > 0 {
-                out.insert(pool_id.to_string(), v.value());
-            }
-            if out.len() >= 500 {
-                break;
-            }
-        }
-        Ok(out)
+        self.scan_account_u128_table(LP_SHARES_BY_ACCOUNT, account)
     }
 
     pub fn list_pools(&self) -> Result<Vec<PoolRecord>, EngineError> {
@@ -848,6 +964,15 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
         let _ = w.open_table(RESERVE_BURNS)?;
         let _ = w.open_table(RESERVATIONS)?;
         let _ = w.open_table(BALANCES)?;
+        let _ = w.open_table(STAKED_BALANCES)?;
+        let _ = w.open_table(DELEGATIONS)?;
+        let _ = w.open_table(DELEGATED_OUT)?;
+        let _ = w.open_table(DELEGATED_IN)?;
+        let _ = w.open_table(PENDING_UNSTAKE_TOTALS)?;
+        let _ = w.open_table(UNSTAKES)?;
+        let _ = w.open_table(PENDING_UNSTAKES_BY_UNLOCK)?;
+        let _ = w.open_table(ACCOUNT_PENDING_UNSTAKES)?;
+        let _ = w.open_table(STAKERS_BY_SYMBOL)?;
         let _ = w.open_table(POOLS)?;
         let _ = w.open_table(LP_SHARES)?;
         let _ = w.open_table(LP_SHARES_BY_ACCOUNT)?;
@@ -903,6 +1028,7 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
             meta.insert("next_order_id", 1u64.to_be_bytes().as_slice())?;
             meta.insert("next_claim_id", 1u64.to_be_bytes().as_slice())?;
             meta.insert("next_burn_id", 1u64.to_be_bytes().as_slice())?;
+            meta.insert("next_unstake_id", 1u64.to_be_bytes().as_slice())?;
             meta.insert("next_event_id", 1u64.to_be_bytes().as_slice())?;
 
             let epoch = cli_genesis / EPOCH_BLOCKS;
@@ -1083,6 +1209,7 @@ fn run_block_start_hooks(
             .collect();
 
         for (exp_blk, oid) in expired_orders {
+            processed_expiries += 1;
             m.open_orders_expiry_del.insert((exp_blk, oid));
             let mut order = match order_cache.remove(&oid) {
                 Some(o) => o,
@@ -1113,6 +1240,69 @@ fn run_block_start_hooks(
     // Flush any remaining orders modified by claim expirations above.
     for (oid, order) in order_cache {
         m.orders.insert(oid, order);
+    }
+
+    // C2. O(K) indexed pending unstake & undelegate cooldown releases (sharing per-block budget).
+    let unstake_budget = MAX_EXPIRIES_PER_BLOCK.saturating_sub(processed_expiries);
+    if unstake_budget > 0 {
+        let idx = w.open_table(PENDING_UNSTAKES_BY_UNLOCK)?;
+        let ut = w.open_table(UNSTAKES)?;
+        let ready: Vec<(u64, u64)> = idx
+            .range(..=(bn, u64::MAX))?
+            .take(unstake_budget)
+            .filter_map(|e| e.ok().map(|(k, _)| k.value()))
+            .collect();
+
+        for (unlock_blk, uid) in ready {
+            m.pending_unstakes_unlock_del.insert((unlock_blk, uid));
+            let Some(uv) = ut.get(uid)? else { continue };
+            let mut rec: UnstakeRecord =
+                serde_json::from_slice(uv.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
+            if rec.status != UnstakeStatus::Pending {
+                continue;
+            }
+            rec.status = UnstakeStatus::Completed;
+            let bk = balance_key(&rec.account, &rec.symbol);
+            let cur_pu = staged_pending_unstake_total(w, &m, &rec.account, &rec.symbol)?;
+            m.pending_unstake_totals
+                .insert(bk.clone(), cur_pu.saturating_sub(rec.amount));
+            let cur_cnt = staged_pending_unstake_count(w, &m, &rec.account, &rec.symbol)?;
+            m.account_pending_unstakes
+                .insert(bk.clone(), cur_cnt.saturating_sub(1));
+
+            match rec.kind {
+                UnstakeKind::Unstake => {
+                    let cur_liq = staged_balance(w, &m, &rec.account, &rec.symbol)?;
+                    m.balances
+                        .insert(bk, cur_liq.saturating_add(rec.amount));
+                    m.events.push((
+                        "token.unstake_completed".into(),
+                        rec.account.clone(),
+                        serde_json::json!({
+                            "unstake_id": rec.unstake_id,
+                            "symbol": rec.symbol,
+                            "amount": rec.amount.to_string(),
+                        }),
+                    ));
+                }
+                UnstakeKind::Undelegate => {
+                    let cur_st = staged_staked(w, &m, &rec.account, &rec.symbol)?;
+                    m.staked_balances
+                        .insert(bk, cur_st.saturating_add(rec.amount));
+                    m.events.push((
+                        "token.undelegate_completed".into(),
+                        rec.account.clone(),
+                        serde_json::json!({
+                            "unstake_id": rec.unstake_id,
+                            "symbol": rec.symbol,
+                            "amount": rec.amount.to_string(),
+                        }),
+                    ));
+                }
+            }
+            sync_staker_index(w, &mut m, &rec.symbol, &rec.account)?;
+            m.unstakes.insert(uid, rec);
+        }
     }
 
     // D. Epoch boundary: deterministically select the Indexer Reward Recipient using 21-block entropy
@@ -1220,6 +1410,8 @@ fn execute_protocol_op(
             max_supply,
             mintable,
             mode,
+            initial_supply,
+            unstake_cooldown_blocks,
             backing_asset,
             vault_account,
             withdraw_fee_bps,
@@ -1245,56 +1437,90 @@ fn execute_protocol_op(
                 return Err(EngineError::Rejected("precision exceeds max 8".into()));
             }
 
-            let (final_precision, final_mintable, final_max_supply) = match mode {
-                TokenMode::Standard => (*precision, *mintable, *max_supply),
-                TokenMode::L1Backed => {
-                    let asset = backing_asset.ok_or_else(|| {
-                        EngineError::Rejected("l1_backed requires backing_asset".into())
-                    })?;
-                    let vault_acct = vault_account.as_ref().ok_or_else(|| {
-                        EngineError::Rejected("l1_backed requires vault_account".into())
-                    })?;
-                    // CRITICAL FIX (C-2): vault_account MUST be the authenticated sender and never @null!
-                    if vault_acct.as_str() != sender || sender == NULL_ACCOUNT {
-                        return Err(EngineError::Rejected(
-                            "l1_backed vault_account must match sender and cannot be @null".into(),
-                        ));
+            let (final_precision, final_mintable, final_max_supply, final_initial_supply, final_cooldown) =
+                match mode {
+                    TokenMode::Standard => {
+                        let init_sup = initial_supply.unwrap_or(0);
+                        if init_sup > *max_supply {
+                            return Err(EngineError::Rejected(
+                                "initial_supply exceeds max_supply".into(),
+                            ));
+                        }
+                        if !*mintable && init_sup == 0 {
+                            return Err(EngineError::Rejected(
+                                "non-mintable standard token requires initial_supply > 0".into(),
+                            ));
+                        }
+                        let cd = unstake_cooldown_blocks.unwrap_or(0);
+                        if cd != 0
+                            && !(MIN_UNSTAKE_COOLDOWN_BLOCKS..=MAX_UNSTAKE_COOLDOWN_BLOCKS)
+                                .contains(&cd)
+                        {
+                            return Err(EngineError::Rejected(
+                                "unstake_cooldown_blocks must be 0 or 1200..=806400".into(),
+                            ));
+                        }
+                        (*precision, *mintable, *max_supply, init_sup, cd)
                     }
-                    let wfee = withdraw_fee_bps.unwrap_or(0);
-                    if wfee > MAX_VAULT_WITHDRAW_FEE_BPS {
-                        return Err(EngineError::Rejected("withdraw_fee_bps exceeds 100".into()));
+                    TokenMode::L1Backed => {
+                        if initial_supply.unwrap_or(0) > 0 {
+                            return Err(EngineError::Rejected(
+                                "l1_backed token cannot have initial_supply".into(),
+                            ));
+                        }
+                        if unstake_cooldown_blocks.unwrap_or(0) > 0 {
+                            return Err(EngineError::Rejected(
+                                "l1_backed vault tokens cannot enable staking".into(),
+                            ));
+                        }
+                        let asset = backing_asset.ok_or_else(|| {
+                            EngineError::Rejected("l1_backed requires backing_asset".into())
+                        })?;
+                        let vault_acct = vault_account.as_ref().ok_or_else(|| {
+                            EngineError::Rejected("l1_backed requires vault_account".into())
+                        })?;
+                        // CRITICAL FIX (C-2): vault_account MUST be the authenticated sender and never @null!
+                        if vault_acct.as_str() != sender || sender == NULL_ACCOUNT {
+                            return Err(EngineError::Rejected(
+                                "l1_backed vault_account must match sender and cannot be @null".into(),
+                            ));
+                        }
+                        let wfee = withdraw_fee_bps.unwrap_or(0);
+                        if wfee > MAX_VAULT_WITHDRAW_FEE_BPS {
+                            return Err(EngineError::Rejected("withdraw_fee_bps exceeds 100".into()));
+                        }
+                        let vak = vault_account_key(vault_acct.as_str(), asset.as_str());
+                        if read_vault_symbol_by_account_w(w, &vak)?.is_some() {
+                            return Err(EngineError::Rejected(
+                                "vault_account already bound for this asset".into(),
+                            ));
+                        }
+                        m.vaults.insert(
+                            sym.to_string(),
+                            VaultRecord {
+                                symbol: sym.to_string(),
+                                backing_asset: asset,
+                                vault_account: vault_acct.as_str().to_string(),
+                                withdraw_fee_bps: wfee,
+                                tracked_l1_balance: 0,
+                                pending_withdrawals_total: 0,
+                                pending_withdrawals_count: 0,
+                                fulfilled_count: 0,
+                                total_payout_blocks: 0,
+                            },
+                        );
+                        m.vault_account_links.insert(vak, sym.to_string());
+                        // Force MAX_SUPPLY_CAP on l1_backed tokens so valid L1 deposits can never hit a cap.
+                        (HIVE_L1_PRECISION, false, MAX_SUPPLY_CAP, 0, 0)
                     }
-                    let vak = vault_account_key(vault_acct.as_str(), asset.as_str());
-                    if read_vault_symbol_by_account_w(w, &vak)?.is_some() {
-                        return Err(EngineError::Rejected(
-                            "vault_account already bound for this asset".into(),
-                        ));
-                    }
-                    m.vaults.insert(
-                        sym.to_string(),
-                        VaultRecord {
-                            symbol: sym.to_string(),
-                            backing_asset: asset,
-                            vault_account: vault_acct.as_str().to_string(),
-                            withdraw_fee_bps: wfee,
-                            tracked_l1_balance: 0,
-                            pending_withdrawals_total: 0,
-                            pending_withdrawals_count: 0,
-                            fulfilled_count: 0,
-                            total_payout_blocks: 0,
-                        },
-                    );
-                    m.vault_account_links.insert(vak, sym.to_string());
-                    // Force MAX_SUPPLY_CAP on l1_backed tokens so valid L1 deposits can never hit a cap.
-                    (HIVE_L1_PRECISION, false, MAX_SUPPLY_CAP)
-                }
-            };
+                };
 
             let meta = metadata.clone().unwrap_or(TokenMetadata {
                 name: sym.to_string(),
                 icon_url: String::new(),
                 website: String::new(),
                 description: String::new(),
+                metadata_uri: String::new(),
             });
             m.tokens.insert(
                 sym.to_string(),
@@ -1303,19 +1529,29 @@ fn execute_protocol_op(
                     issuer: sender.to_string(),
                     precision: final_precision,
                     max_supply: final_max_supply,
-                    supply: 0,
+                    supply: final_initial_supply,
                     mintable: final_mintable,
                     mode: *mode,
+                    unstake_cooldown_blocks: final_cooldown,
                     created_block: block_num,
                     last_meta_block: 0,
                     metadata: meta,
                 },
             );
+            if final_initial_supply > 0 {
+                m.balances
+                    .insert(balance_key(sender, sym), final_initial_supply);
+            }
             m.reservations_del.insert(sym.to_string());
             m.events.push((
                 "token.created".into(),
                 sender.to_string(),
-                serde_json::json!({ "symbol": sym, "mode": mode }),
+                serde_json::json!({
+                    "symbol": sym,
+                    "mode": mode,
+                    "initial_supply": final_initial_supply.to_string(),
+                    "unstake_cooldown_blocks": final_cooldown,
+                }),
             ));
         }
 
@@ -1380,6 +1616,30 @@ fn execute_protocol_op(
             ));
         }
 
+        ProtocolOp::TokenTransferIssuer { symbol, new_issuer } => {
+            let mut tok = read_token_w(w, symbol.as_str())?
+                .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
+            if tok.issuer != sender {
+                return Err(EngineError::Rejected("only issuer can transfer issuer role".into()));
+            }
+            if new_issuer.as_str() == sender {
+                return Err(EngineError::Rejected("new_issuer matches current issuer".into()));
+            }
+            tok.issuer = new_issuer.as_str().to_string();
+            if new_issuer.as_str() == NULL_ACCOUNT {
+                tok.mintable = false;
+            }
+            m.tokens.insert(tok.symbol.clone(), tok);
+            m.events.push((
+                "token.issuer_transferred".into(),
+                sender.to_string(),
+                serde_json::json!({
+                    "symbol": symbol.as_str(),
+                    "new_issuer": new_issuer.as_str(),
+                }),
+            ));
+        }
+
         ProtocolOp::TokenTransfer {
             symbol,
             to,
@@ -1391,6 +1651,11 @@ fn execute_protocol_op(
             }
             if to.as_str() == sender {
                 return Err(EngineError::Rejected("cannot transfer to self".into()));
+            }
+            if to.as_str() == NULL_ACCOUNT {
+                return Err(EngineError::Rejected(
+                    "use token.burn instead of transferring to @null".into(),
+                ));
             }
             if read_token_w(w, symbol.as_str())?.is_none() {
                 return Err(EngineError::Rejected("token not found".into()));
@@ -1540,6 +1805,258 @@ fn execute_protocol_op(
                 "token.meta_updated".into(),
                 sender.to_string(),
                 serde_json::json!({ "symbol": symbol.as_str() }),
+            ));
+        }
+
+        ProtocolOp::TokenStake { symbol, amount, to } => {
+            if *amount == 0 {
+                return Err(EngineError::Rejected("amount must be > 0".into()));
+            }
+            let sym = symbol.as_str();
+            let tok = read_token_w(w, sym)?
+                .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
+            if tok.unstake_cooldown_blocks == 0 {
+                return Err(EngineError::Rejected("staking is not enabled for this token".into()));
+            }
+            let recipient = to.as_ref().map(|a| a.as_str()).unwrap_or(sender);
+            if recipient == NULL_ACCOUNT {
+                return Err(EngineError::Rejected("cannot stake to @null".into()));
+            }
+            let from_bal = staged_balance(w, &m, sender, sym)?;
+            if from_bal < *amount {
+                return Err(EngineError::Rejected("insufficient liquid balance".into()));
+            }
+            m.balances.insert(balance_key(sender, sym), from_bal - *amount);
+            let cur_st = staged_staked(w, &m, recipient, sym)?
+                .checked_add(*amount)
+                .ok_or(ProtocolError::Overflow)?;
+            m.staked_balances.insert(balance_key(recipient, sym), cur_st);
+            sync_staker_index(w, &mut m, sym, recipient)?;
+            m.events.push((
+                "token.staked".into(),
+                sender.to_string(),
+                serde_json::json!({
+                    "symbol": sym,
+                    "to": recipient,
+                    "amount": amount.to_string(),
+                }),
+            ));
+        }
+
+        ProtocolOp::TokenUnstake { symbol, amount } => {
+            if *amount == 0 {
+                return Err(EngineError::Rejected("amount must be > 0".into()));
+            }
+            let sym = symbol.as_str();
+            let tok = read_token_w(w, sym)?
+                .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
+            if tok.unstake_cooldown_blocks == 0 {
+                return Err(EngineError::Rejected("staking is not enabled for this token".into()));
+            }
+            let cur_st = staged_staked(w, &m, sender, sym)?;
+            if cur_st < *amount {
+                return Err(EngineError::Rejected("insufficient staked balance".into()));
+            }
+            let cur_cnt = staged_pending_unstake_count(w, &m, sender, sym)?;
+            if cur_cnt >= MAX_PENDING_UNSTAKES_PER_ACCOUNT_TOKEN {
+                return Err(EngineError::Rejected(
+                    "max 10 concurrent pending unstakes per token reached".into(),
+                ));
+            }
+            let bk = balance_key(sender, sym);
+            let unstake_id = read_meta_u64_w(w, "next_unstake_id")?;
+            let unlock_block = block_num.saturating_add(tok.unstake_cooldown_blocks);
+            m.next_unstake_id = Some(unstake_id + 1);
+            m.staked_balances.insert(bk.clone(), cur_st - *amount);
+            let cur_pu = staged_pending_unstake_total(w, &m, sender, sym)?
+                .checked_add(*amount)
+                .ok_or(ProtocolError::Overflow)?;
+            m.pending_unstake_totals.insert(bk.clone(), cur_pu);
+            m.account_pending_unstakes.insert(bk, cur_cnt + 1);
+            m.pending_unstakes_unlock_add.insert((unlock_block, unstake_id));
+            m.unstakes.insert(
+                unstake_id,
+                UnstakeRecord {
+                    unstake_id,
+                    kind: UnstakeKind::Unstake,
+                    account: sender.to_string(),
+                    symbol: sym.to_string(),
+                    amount: *amount,
+                    created_block: block_num,
+                    unlock_block,
+                    status: UnstakeStatus::Pending,
+                },
+            );
+            sync_staker_index(w, &mut m, sym, sender)?;
+            m.events.push((
+                "token.unstake_started".into(),
+                sender.to_string(),
+                serde_json::json!({
+                    "unstake_id": unstake_id,
+                    "symbol": sym,
+                    "amount": amount.to_string(),
+                    "unlock_block": unlock_block,
+                }),
+            ));
+        }
+
+        ProtocolOp::TokenCancelUnstake { unstake_id } => {
+            let mut rec = read_unstake_w(w, *unstake_id)?
+                .ok_or_else(|| EngineError::Rejected("unstake record not found".into()))?;
+            if rec.account != sender {
+                return Err(EngineError::Rejected("only owner can cancel unstake".into()));
+            }
+            if rec.status != UnstakeStatus::Pending {
+                return Err(EngineError::Rejected("unstake is not pending".into()));
+            }
+            if rec.kind != UnstakeKind::Unstake {
+                return Err(EngineError::Rejected(
+                    "undelegate cooldown cannot be cancelled".into(),
+                ));
+            }
+            rec.status = UnstakeStatus::Cancelled;
+            let bk = balance_key(sender, &rec.symbol);
+            let cur_st = staged_staked(w, &m, sender, &rec.symbol)?
+                .checked_add(rec.amount)
+                .ok_or(ProtocolError::Overflow)?;
+            m.staked_balances.insert(bk.clone(), cur_st);
+            let cur_pu = staged_pending_unstake_total(w, &m, sender, &rec.symbol)?;
+            m.pending_unstake_totals
+                .insert(bk.clone(), cur_pu.saturating_sub(rec.amount));
+            let cur_cnt = staged_pending_unstake_count(w, &m, sender, &rec.symbol)?;
+            m.account_pending_unstakes
+                .insert(bk, cur_cnt.saturating_sub(1));
+            m.pending_unstakes_unlock_del
+                .insert((rec.unlock_block, *unstake_id));
+            let sym_clone = rec.symbol.clone();
+            let amt_str = rec.amount.to_string();
+            m.unstakes.insert(*unstake_id, rec);
+            sync_staker_index(w, &mut m, &sym_clone, sender)?;
+            m.events.push((
+                "token.unstake_cancelled".into(),
+                sender.to_string(),
+                serde_json::json!({
+                    "unstake_id": unstake_id,
+                    "symbol": sym_clone,
+                    "amount": amt_str,
+                }),
+            ));
+        }
+
+        ProtocolOp::TokenDelegate { symbol, to, amount } => {
+            if *amount == 0 {
+                return Err(EngineError::Rejected("amount must be > 0".into()));
+            }
+            let sym = symbol.as_str();
+            let to_acct = to.as_str();
+            if to_acct == sender || to_acct == NULL_ACCOUNT {
+                return Err(EngineError::Rejected("invalid delegation recipient".into()));
+            }
+            let tok = read_token_w(w, sym)?
+                .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
+            if tok.unstake_cooldown_blocks == 0 {
+                return Err(EngineError::Rejected("staking is not enabled for this token".into()));
+            }
+            let cur_st = staged_staked(w, &m, sender, sym)?;
+            if cur_st < *amount {
+                return Err(EngineError::Rejected("insufficient staked balance to delegate".into()));
+            }
+            m.staked_balances
+                .insert(balance_key(sender, sym), cur_st - *amount);
+            let cur_edge = staged_delegation(w, &m, sender, to_acct, sym)?
+                .checked_add(*amount)
+                .ok_or(ProtocolError::Overflow)?;
+            m.delegations
+                .insert(delegation_key(sender, to_acct, sym), cur_edge);
+            let cur_out = staged_delegated_out(w, &m, sender, sym)?
+                .checked_add(*amount)
+                .ok_or(ProtocolError::Overflow)?;
+            m.delegated_out.insert(balance_key(sender, sym), cur_out);
+            let cur_in = staged_delegated_in(w, &m, to_acct, sym)?
+                .checked_add(*amount)
+                .ok_or(ProtocolError::Overflow)?;
+            m.delegated_in.insert(balance_key(to_acct, sym), cur_in);
+            sync_staker_index(w, &mut m, sym, sender)?;
+            sync_staker_index(w, &mut m, sym, to_acct)?;
+            m.events.push((
+                "token.delegated".into(),
+                sender.to_string(),
+                serde_json::json!({
+                    "symbol": sym,
+                    "to": to_acct,
+                    "amount": amount.to_string(),
+                }),
+            ));
+        }
+
+        ProtocolOp::TokenUndelegate {
+            symbol,
+            from,
+            amount,
+        } => {
+            if *amount == 0 {
+                return Err(EngineError::Rejected("amount must be > 0".into()));
+            }
+            let sym = symbol.as_str();
+            let from_acct = from.as_str();
+            let tok = read_token_w(w, sym)?
+                .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
+            if tok.unstake_cooldown_blocks == 0 {
+                return Err(EngineError::Rejected("staking is not enabled for this token".into()));
+            }
+            let cur_edge = staged_delegation(w, &m, sender, from_acct, sym)?;
+            if cur_edge < *amount {
+                return Err(EngineError::Rejected("insufficient delegated amount".into()));
+            }
+            let cur_cnt = staged_pending_unstake_count(w, &m, sender, sym)?;
+            if cur_cnt >= MAX_PENDING_UNSTAKES_PER_ACCOUNT_TOKEN {
+                return Err(EngineError::Rejected(
+                    "max 10 concurrent pending unstakes/undelegates per token reached".into(),
+                ));
+            }
+            let bk_sender = balance_key(sender, sym);
+            let unstake_id = read_meta_u64_w(w, "next_unstake_id")?;
+            let unlock_block = block_num.saturating_add(tok.unstake_cooldown_blocks);
+            m.next_unstake_id = Some(unstake_id + 1);
+            m.delegations
+                .insert(delegation_key(sender, from_acct, sym), cur_edge - *amount);
+            let cur_out = staged_delegated_out(w, &m, sender, sym)?;
+            m.delegated_out
+                .insert(bk_sender.clone(), cur_out.saturating_sub(*amount));
+            let cur_in = staged_delegated_in(w, &m, from_acct, sym)?;
+            m.delegated_in
+                .insert(balance_key(from_acct, sym), cur_in.saturating_sub(*amount));
+            let cur_pu = staged_pending_unstake_total(w, &m, sender, sym)?
+                .checked_add(*amount)
+                .ok_or(ProtocolError::Overflow)?;
+            m.pending_unstake_totals.insert(bk_sender.clone(), cur_pu);
+            m.account_pending_unstakes.insert(bk_sender, cur_cnt + 1);
+            m.pending_unstakes_unlock_add.insert((unlock_block, unstake_id));
+            m.unstakes.insert(
+                unstake_id,
+                UnstakeRecord {
+                    unstake_id,
+                    kind: UnstakeKind::Undelegate,
+                    account: sender.to_string(),
+                    symbol: sym.to_string(),
+                    amount: *amount,
+                    created_block: block_num,
+                    unlock_block,
+                    status: UnstakeStatus::Pending,
+                },
+            );
+            sync_staker_index(w, &mut m, sym, sender)?;
+            sync_staker_index(w, &mut m, sym, from_acct)?;
+            m.events.push((
+                "token.undelegate_started".into(),
+                sender.to_string(),
+                serde_json::json!({
+                    "unstake_id": unstake_id,
+                    "symbol": sym,
+                    "from": from_acct,
+                    "amount": amount.to_string(),
+                    "unlock_block": unlock_block,
+                }),
             ));
         }
 
@@ -1849,15 +2366,23 @@ fn execute_protocol_op(
             if *sell_amount == 0 || *want_amount == 0 {
                 return Err(EngineError::Rejected("amounts must be > 0".into()));
             }
-            if *expiry_block <= block_num
+            if *expiry_block < block_num.saturating_add(MIN_ORDER_TTL_BLOCKS)
                 || expiry_block.saturating_sub(block_num) > MAX_ORDER_TTL_BLOCKS
             {
-                return Err(EngineError::Rejected("expiry_block out of valid TTL range".into()));
+                return Err(EngineError::Rejected(
+                    "expiry_block out of valid TTL range (60..=864000 blocks)".into(),
+                ));
             }
             let min_fill = min_fill_l1.unwrap_or(DEFAULT_MIN_FILL_L1);
             if min_fill < DEFAULT_MIN_FILL_L1 || min_fill > *want_amount {
                 return Err(EngineError::Rejected(
                     "min_fill_l1 must be >= 1.000 and <= want_amount".into(),
+                ));
+            }
+            // Guarantee the order is actually fillable at min_fill_l1 (non-zero token output).
+            if compute_order_token_amount(min_fill, *sell_amount, *want_amount).is_err() {
+                return Err(EngineError::Rejected(
+                    "order ratio yields zero tokens at min_fill_l1".into(),
                 ));
             }
             let open_cnt = staged_open_order_count(w, &m, sender)?;
@@ -2472,6 +2997,91 @@ fn apply_mutations(
             }
         }
     }
+    if !m.staked_balances.is_empty() {
+        let mut t = w.open_table(STAKED_BALANCES)?;
+        for (k, v) in &m.staked_balances {
+            if *v == 0 {
+                t.remove(k.as_str())?;
+            } else {
+                t.insert(k.as_str(), *v)?;
+            }
+        }
+    }
+    if !m.delegations.is_empty() {
+        let mut t = w.open_table(DELEGATIONS)?;
+        for (k, v) in &m.delegations {
+            if *v == 0 {
+                t.remove(k.as_str())?;
+            } else {
+                t.insert(k.as_str(), *v)?;
+            }
+        }
+    }
+    if !m.delegated_out.is_empty() {
+        let mut t = w.open_table(DELEGATED_OUT)?;
+        for (k, v) in &m.delegated_out {
+            if *v == 0 {
+                t.remove(k.as_str())?;
+            } else {
+                t.insert(k.as_str(), *v)?;
+            }
+        }
+    }
+    if !m.delegated_in.is_empty() {
+        let mut t = w.open_table(DELEGATED_IN)?;
+        for (k, v) in &m.delegated_in {
+            if *v == 0 {
+                t.remove(k.as_str())?;
+            } else {
+                t.insert(k.as_str(), *v)?;
+            }
+        }
+    }
+    if !m.pending_unstake_totals.is_empty() {
+        let mut t = w.open_table(PENDING_UNSTAKE_TOTALS)?;
+        for (k, v) in &m.pending_unstake_totals {
+            if *v == 0 {
+                t.remove(k.as_str())?;
+            } else {
+                t.insert(k.as_str(), *v)?;
+            }
+        }
+    }
+    if !m.unstakes.is_empty() {
+        let mut t = w.open_table(UNSTAKES)?;
+        for (k, v) in &m.unstakes {
+            let b = serde_json::to_vec(v).map_err(|e| EngineError::Storage(e.to_string()))?;
+            t.insert(*k, b.as_slice())?;
+        }
+    }
+    if !m.pending_unstakes_unlock_add.is_empty() || !m.pending_unstakes_unlock_del.is_empty() {
+        let mut t = w.open_table(PENDING_UNSTAKES_BY_UNLOCK)?;
+        for k in &m.pending_unstakes_unlock_del {
+            t.remove(*k)?;
+        }
+        for k in &m.pending_unstakes_unlock_add {
+            t.insert(*k, ())?;
+        }
+    }
+    if !m.account_pending_unstakes.is_empty() {
+        let mut t = w.open_table(ACCOUNT_PENDING_UNSTAKES)?;
+        for (k, v) in &m.account_pending_unstakes {
+            if *v == 0 {
+                t.remove(k.as_str())?;
+            } else {
+                t.insert(k.as_str(), *v)?;
+            }
+        }
+    }
+    if !m.stakers_by_symbol_add.is_empty() || !m.stakers_by_symbol_del.is_empty() {
+        let mut t = w.open_table(STAKERS_BY_SYMBOL)?;
+        for (sym, acct) in &m.stakers_by_symbol_del {
+            t.remove((sym.as_str(), acct.as_str()))?;
+        }
+        for (sym, acct) in &m.stakers_by_symbol_add {
+            t.insert((sym.as_str(), acct.as_str()), ())?;
+        }
+    }
     if !m.lp_shares.is_empty() {
         let mut t = w.open_table(LP_SHARES)?;
         for (k, v) in &m.lp_shares {
@@ -2601,6 +3211,7 @@ fn apply_mutations(
         || m.next_order_id.is_some()
         || m.next_claim_id.is_some()
         || m.next_burn_id.is_some()
+        || m.next_unstake_id.is_some()
     {
         let mut meta = w.open_table(META)?;
         if let Some(rs) = &m.reward_state {
@@ -2615,6 +3226,9 @@ fn apply_mutations(
         }
         if let Some(v) = m.next_burn_id {
             meta.insert("next_burn_id", v.to_be_bytes().as_slice())?;
+        }
+        if let Some(v) = m.next_unstake_id {
+            meta.insert("next_unstake_id", v.to_be_bytes().as_slice())?;
         }
     }
 
@@ -2708,6 +3322,13 @@ fn compute_checkpoint_root(w: &WriteTransaction) -> Result<blake3::Hash, EngineE
     hash_str_u64_table!(b"RESERVE_BURNS", RESERVE_BURNS);
     hash_str_bytes_table!(b"RESERVATIONS", RESERVATIONS);
     hash_str_u128_table!(b"BALANCES", BALANCES);
+    hash_str_u128_table!(b"STAKED_BALANCES", STAKED_BALANCES);
+    hash_str_u128_table!(b"DELEGATIONS", DELEGATIONS);
+    hash_str_u128_table!(b"DELEGATED_OUT", DELEGATED_OUT);
+    hash_str_u128_table!(b"DELEGATED_IN", DELEGATED_IN);
+    hash_str_u128_table!(b"PENDING_UNSTAKE_TOTALS", PENDING_UNSTAKE_TOTALS);
+    hash_u64_bytes_table!(b"UNSTAKES", UNSTAKES);
+    hash_str_u64_table!(b"ACCOUNT_PENDING_UNSTAKES", ACCOUNT_PENDING_UNSTAKES);
     hash_str_bytes_table!(b"POOLS", POOLS);
     hash_str_u128_table!(b"LP_SHARES", LP_SHARES);
     hash_u64_bytes_table!(b"ORDERS", ORDERS);
@@ -2726,6 +3347,7 @@ fn compute_checkpoint_root(w: &WriteTransaction) -> Result<blake3::Hash, EngineE
             "next_order_id",
             "next_claim_id",
             "next_burn_id",
+            "next_unstake_id",
         ] {
             if let Some(v) = meta.get(key)? {
                 hash_framed(&mut h, key.as_bytes());
@@ -2752,6 +3374,132 @@ fn staged_balance(
         return Ok(v);
     }
     read_balance_w(w, account, symbol)
+}
+
+fn staged_staked(
+    w: &WriteTransaction,
+    m: &OpMutations,
+    account: &str,
+    symbol: &str,
+) -> Result<u128, EngineError> {
+    let k = balance_key(account, symbol);
+    if let Some(&v) = m.staked_balances.get(&k) {
+        return Ok(v);
+    }
+    let t = w.open_table(STAKED_BALANCES)?;
+    let res = t.get(k.as_str())?.map(|v| v.value()).unwrap_or(0);
+    Ok(res)
+}
+
+fn staged_delegation(
+    w: &WriteTransaction,
+    m: &OpMutations,
+    from: &str,
+    to: &str,
+    symbol: &str,
+) -> Result<u128, EngineError> {
+    let k = delegation_key(from, to, symbol);
+    if let Some(&v) = m.delegations.get(&k) {
+        return Ok(v);
+    }
+    let t = w.open_table(DELEGATIONS)?;
+    let res = t.get(k.as_str())?.map(|v| v.value()).unwrap_or(0);
+    Ok(res)
+}
+
+fn staged_delegated_out(
+    w: &WriteTransaction,
+    m: &OpMutations,
+    account: &str,
+    symbol: &str,
+) -> Result<u128, EngineError> {
+    let k = balance_key(account, symbol);
+    if let Some(&v) = m.delegated_out.get(&k) {
+        return Ok(v);
+    }
+    let t = w.open_table(DELEGATED_OUT)?;
+    let res = t.get(k.as_str())?.map(|v| v.value()).unwrap_or(0);
+    Ok(res)
+}
+
+fn staged_delegated_in(
+    w: &WriteTransaction,
+    m: &OpMutations,
+    account: &str,
+    symbol: &str,
+) -> Result<u128, EngineError> {
+    let k = balance_key(account, symbol);
+    if let Some(&v) = m.delegated_in.get(&k) {
+        return Ok(v);
+    }
+    let t = w.open_table(DELEGATED_IN)?;
+    let res = t.get(k.as_str())?.map(|v| v.value()).unwrap_or(0);
+    Ok(res)
+}
+
+fn staged_pending_unstake_total(
+    w: &WriteTransaction,
+    m: &OpMutations,
+    account: &str,
+    symbol: &str,
+) -> Result<u128, EngineError> {
+    let k = balance_key(account, symbol);
+    if let Some(&v) = m.pending_unstake_totals.get(&k) {
+        return Ok(v);
+    }
+    let t = w.open_table(PENDING_UNSTAKE_TOTALS)?;
+    let res = t.get(k.as_str())?.map(|v| v.value()).unwrap_or(0);
+    Ok(res)
+}
+
+fn staged_pending_unstake_count(
+    w: &WriteTransaction,
+    m: &OpMutations,
+    account: &str,
+    symbol: &str,
+) -> Result<u64, EngineError> {
+    let k = balance_key(account, symbol);
+    if let Some(&v) = m.account_pending_unstakes.get(&k) {
+        return Ok(v);
+    }
+    let t = w.open_table(ACCOUNT_PENDING_UNSTAKES)?;
+    let res = t.get(k.as_str())?.map(|v| v.value()).unwrap_or(0);
+    Ok(res)
+}
+
+fn sync_staker_index(
+    w: &WriteTransaction,
+    m: &mut OpMutations,
+    symbol: &str,
+    account: &str,
+) -> Result<(), EngineError> {
+    let st = staged_staked(w, m, account, symbol)?;
+    let din = staged_delegated_in(w, m, account, symbol)?;
+    let dout = staged_delegated_out(w, m, account, symbol)?;
+    let pu = staged_pending_unstake_total(w, m, account, symbol)?;
+    let key = (symbol.to_string(), account.to_string());
+    if st > 0 || din > 0 || dout > 0 || pu > 0 {
+        m.stakers_by_symbol_del.remove(&key);
+        m.stakers_by_symbol_add.insert(key);
+    } else {
+        m.stakers_by_symbol_add.remove(&key);
+        m.stakers_by_symbol_del.insert(key);
+    }
+    Ok(())
+}
+
+fn read_unstake_w(
+    w: &WriteTransaction,
+    unstake_id: u64,
+) -> Result<Option<UnstakeRecord>, EngineError> {
+    let t = w.open_table(UNSTAKES)?;
+    let res = match t.get(unstake_id)? {
+        Some(v) => Some(
+            serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?,
+        ),
+        None => None,
+    };
+    Ok(res)
 }
 
 fn staged_open_order_count(
@@ -2930,9 +3678,15 @@ fn op_kind_name(op: &ProtocolOp) -> &'static str {
         ProtocolOp::TokenCreate { .. } => "token.create",
         ProtocolOp::TokenIssue { .. } => "token.issue",
         ProtocolOp::TokenRenounceMint { .. } => "token.renounce_mint",
+        ProtocolOp::TokenTransferIssuer { .. } => "token.transfer_issuer",
         ProtocolOp::TokenTransfer { .. } => "token.transfer",
         ProtocolOp::TokenBurn { .. } => "token.burn",
         ProtocolOp::TokenSetMeta { .. } => "token.set_meta",
+        ProtocolOp::TokenStake { .. } => "token.stake",
+        ProtocolOp::TokenUnstake { .. } => "token.unstake",
+        ProtocolOp::TokenCancelUnstake { .. } => "token.cancel_unstake",
+        ProtocolOp::TokenDelegate { .. } => "token.delegate",
+        ProtocolOp::TokenUndelegate { .. } => "token.undelegate",
         ProtocolOp::PoolCreate { .. } => "pool.create",
         ProtocolOp::PoolAddLiquidity { .. } => "pool.add_liquidity",
         ProtocolOp::PoolRemoveLiquidity { .. } => "pool.remove_liquidity",

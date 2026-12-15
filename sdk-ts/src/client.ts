@@ -7,6 +7,7 @@ import {
   OrderRecord,
   PoolRecord,
   RewardRecipientInfo,
+  StakerSummary,
   SwapQuote,
   TokenRecord,
   VaultSummary,
@@ -81,6 +82,20 @@ export class HiveDexClient {
   async getTokens(): Promise<TokenRecord[]> {
     const res = await this.getJson<{ tokens: TokenRecord[] }>('/v1/tokens');
     return res.tokens;
+  }
+
+  async getStakers(
+    symbol: string,
+    params?: { limit?: number; offset?: number },
+  ): Promise<StakerSummary[]> {
+    const qs = new URLSearchParams();
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const res = await this.getJson<{ stakers: StakerSummary[] }>(
+      `/v1/stakers/${encodeURIComponent(symbol.toUpperCase())}${suffix}`,
+    );
+    return res.stakers;
   }
 
   async getBalances(account: string): Promise<AccountBalances> {

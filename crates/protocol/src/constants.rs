@@ -6,11 +6,19 @@ pub const PROTOCOL_VERSION: &str = "1.0.0";
 /// Hive's native burn account.
 pub const NULL_ACCOUNT: &str = "null";
 
+/// Native Hive/Steem L1 symbols permanently reserved so L2 tokens cannot impersonate them.
+pub const RESERVED_SYMBOLS: &[&str] = &["HIVE", "HBD", "VESTS", "HP", "STEEM", "SBD"];
+
 /// Maximum custom_json UTF-8 byte length accepted by the protocol.
 pub const MAX_PAYLOAD_BYTES: usize = 8_192;
 
 /// Maximum optional memo byte length on L2 ops.
 pub const MAX_MEMO_BYTES: usize = 256;
+
+/// Token metadata field UTF-8 byte caps (also shared by future NFT collection metadata).
+pub const MAX_META_NAME_BYTES: usize = 64;
+pub const MAX_META_DESCRIPTION_BYTES: usize = 280;
+pub const MAX_META_URL_BYTES: usize = 256;
 
 /// Token symbol reservation total fee: 50.000 HIVE split 50/50:
 /// - 25.000 HIVE provably burned to `@null` (`hivedex:reserve-burn:<SYM>`) to prevent zero-cost squatting
@@ -29,6 +37,13 @@ pub const HIVE_L1_PRECISION: u8 = 3;
 
 /// Maximum raw token supply (10^27) so any `u128 * u128` fits comfortably in `U256`.
 pub const MAX_SUPPLY_CAP: u128 = 1_000_000_000_000_000_000_000_000_000;
+
+/// Minimum and maximum unstake/undelegate cooldown window for stakeable tokens (1 hour to 28 days).
+pub const MIN_UNSTAKE_COOLDOWN_BLOCKS: u64 = 1_200;
+pub const MAX_UNSTAKE_COOLDOWN_BLOCKS: u64 = 806_400;
+
+/// Maximum concurrent pending unstake/undelegate entries per `(account, symbol)` to prevent queue spam.
+pub const MAX_PENDING_UNSTAKES_PER_ACCOUNT_TOKEN: u64 = 10;
 
 /// Maximum withdraw fee for `l1_backed` vault tokens (1.00% = 100 bps).
 pub const MAX_VAULT_WITHDRAW_FEE_BPS: u16 = 100;
@@ -55,13 +70,14 @@ pub const MAX_SWAP_HOPS: usize = 3;
 /// Minimum L1 order fill amount (1.000 HIVE or 1.000 HBD = 1_000 raw units).
 pub const DEFAULT_MIN_FILL_L1: u128 = 1_000;
 
-/// Maximum order TTL in Hive blocks (~30 days).
+/// Minimum and maximum order TTL in Hive blocks (~3 minutes to ~30 days).
+pub const MIN_ORDER_TTL_BLOCKS: u64 = 60;
 pub const MAX_ORDER_TTL_BLOCKS: u64 = 864_000;
 
 /// Maximum simultaneously open orders per Hive account (prevents orderbook spam / expiry bombs).
 pub const MAX_OPEN_ORDERS_PER_ACCOUNT: u64 = 50;
 
-/// Deterministic cap on order/claim expirations processed per block (prevents same-block OOM spikes).
+/// Deterministic cap on order/claim/unstake expirations processed per block (prevents same-block OOM spikes).
 pub const MAX_EXPIRIES_PER_BLOCK: usize = 500;
 
 /// Minimum anti-griefing L1 burn to claim an order: max(0.010 HIVE/HBD, 0.10% of l1_amount).

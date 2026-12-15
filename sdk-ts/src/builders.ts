@@ -1,10 +1,13 @@
 import {
   FeeTierBps,
   HIVEDEX_CLAIM_BURN_BPS,
+  HIVEDEX_MAX_UNSTAKE_COOLDOWN_BLOCKS,
   HIVEDEX_MIN_CLAIM_BURN_RAW,
+  HIVEDEX_MIN_UNSTAKE_COOLDOWN_BLOCKS,
   HIVEDEX_PROTOCOL_ID,
   HIVEDEX_RESERVE_BURN_HIVE_RAW,
   HIVEDEX_RESERVE_REWARD_HIVE_RAW,
+  HIVEDEX_RESERVED_SYMBOLS,
   HiveCustomJsonTuple,
   HiveOpTuple,
   HiveTransferTuple,
@@ -28,6 +31,9 @@ export function assertValidSymbol(symbol: string): string {
   const sym = symbol.trim().toUpperCase();
   if (!SYMBOL_RE.test(sym)) {
     throw new Error(`Invalid HiveDEX token symbol: "${symbol}"`);
+  }
+  if ((HIVEDEX_RESERVED_SYMBOLS as readonly string[]).includes(sym)) {
+    throw new Error(`Reserved native Hive symbol cannot be registered: "${sym}"`);
   }
   return sym;
 }
@@ -158,6 +164,8 @@ export function buildTokenReserveAndCreate(params: {
   symbol: string;
   precision: number;
   maxSupplyRaw: string;
+  initialSupplyRaw?: string;
+  unstakeCooldownBlocks?: number;
   mintable: boolean;
   mode: TokenMode;
   backingAsset?: L1Asset;
@@ -197,7 +205,25 @@ export function buildTokenReserveAndCreate(params: {
     mintable: params.mode === 'l1_backed' ? false : params.mintable,
     mode: params.mode,
   };
-  if (params.mode === 'l1_backed') {
+  if (params.mode === 'standard') {
+    const initSup = params.initialSupplyRaw ? parseU128(params.initialSupplyRaw, 'initialSupplyRaw') : BigInt(0);
+    if (initSup > maxSupply) {
+      throw new Error('initialSupplyRaw cannot exceed maxSupplyRaw');
+    }
+    if (!params.mintable && initSup === BigInt(0)) {
+      throw new Error('Non-mintable standard token requires initialSupplyRaw > 0');
+    }
+    if (initSup > BigInt(0)) {
+      payload.initial_supply = initSup.toString();
+    }
+    const cd = params.unstakeCooldownBlocks ?? 0;
+    if (cd !== 0 && (!Number.isInteger(cd) || cd < HIVEDEX_MIN_UNSTAKE_COOLDOWN_BLOCKS || cd > HIVEDEX_MAX_UNSTAKE_COOLDOWN_BLOCKS)) {
+      throw new Error(`unstakeCooldownBlocks must be 0 or ${HIVEDEX_MIN_UNSTAKE_COOLDOWN_BLOCKS}..=${HIVEDEX_MAX_UNSTAKE_COOLDOWN_BLOCKS}`);
+    }
+    if (cd > 0) {
+      payload.unstake_cooldown_blocks = cd;
+    }
+  } else {
     if (!params.backingAsset) {
       throw new Error('l1_backed token requires backingAsset');
     }
@@ -210,7 +236,13 @@ export function buildTokenReserveAndCreate(params: {
     payload.withdraw_fee_bps = params.withdrawFeeBps ?? 0;
   }
   if (params.metadata) {
-    payload.metadata = params.metadata;
+    payload.metadata = {
+      name: params.metadata.name,
+      icon_url: params.metadata.icon_url,
+      website: params.metadata.website,
+      description: params.metadata.description,
+      metadata_uri: params.metadata.metadata_uri ?? '',
+    };
   }
   return [reserveBurn, reserveReward, makeCustomJson(sender, payload)];
 }
@@ -238,6 +270,111 @@ export function buildTokenRenounceMint(params: {
   return makeCustomJson(params.issuer, {
     op: 'token.renounce_mint',
     symbol: assertValidSymbol(params.symbol),
+  });
+}
+
+export function buildTokenTransferIssuer(params: {
+  issuer: string;
+  symbol: string;
+  newIssuer: string;
+}): HiveCustomJsonTuple {
+  return makeCustomJson(params.issuer, {
+    op: 'token.transfer_issuer',
+    symbol: assertValidSymbol(params.symbol),
+    new_issuer: assertValidHiveAccount(params.newIssuer),
+  });
+}
+
+export function buildTokenSetMeta(params: {
+  issuer: string;
+  symbol: string;
+  metadata: TokenMetadata;
+}): HiveCustomJsonTuple {
+  return makeCustomJson(params.issuer, {
+    op: 'token.set_meta',
+    symbol: assertValidSymbol(params.symbol),
+    metadata: {
+      name: params.metadata.name,
+      icon_url: params.metadata.icon_url,
+      website: params.metadata.website,
+      description: params.metadata.description,
+      metadata_uri: params.metadata.metadata_uri ?? '',
+    },
+  });
+}
+
+export function buildTokenStake(params: {
+  sender: string;
+  symbol: string;
+  amountRaw: string;
+  to?: string;
+}): HiveCustomJsonTuple {
+  const amt = parseU128(params.amountRaw, 'amountRaw');
+  if (amt === BigInt(0)) throw new Error('amountRaw must be > 0');
+  return makeCustomJson(params.sender, {
+    op: 'token.stake',
+    symbol: assertValidSymbol(params.symbol),
+    amount: amt.toString(),
+    ...(params.to ? { to: assertValidHiveAccount(params.to) } : {}),
+  });
+}
+
+export function buildTokenUnstake(params: {
+  sender: string;
+  symbol: string;
+  amountRaw: string;
+}): HiveCustomJsonTuple {
+  const amt = parseU128(params.amountRaw, 'amountRaw');
+  if (amt === BigInt(0)) throw new Error('amountRaw must be > 0');
+  return makeCustomJson(params.sender, {
+    op: 'token.unstake',
+    symbol: assertValidSymbol(params.symbol),
+    amount: amt.toString(),
+  });
+}
+
+export function buildTokenCancelUnstake(params: {
+  sender: string;
+  unstakeId: number;
+}): HiveCustomJsonTuple {
+  if (!Number.isInteger(params.unstakeId) || params.unstakeId <= 0) {
+    throw new Error('unstakeId must be a positive integer');
+  }
+  return makeCustomJson(params.sender, {
+    op: 'token.cancel_unstake',
+    unstake_id: params.unstakeId,
+  });
+}
+
+export function buildTokenDelegate(params: {
+  sender: string;
+  symbol: string;
+  to: string;
+  amountRaw: string;
+}): HiveCustomJsonTuple {
+  const amt = parseU128(params.amountRaw, 'amountRaw');
+  if (amt === BigInt(0)) throw new Error('amountRaw must be > 0');
+  return makeCustomJson(params.sender, {
+    op: 'token.delegate',
+    symbol: assertValidSymbol(params.symbol),
+    to: assertValidHiveAccount(params.to),
+    amount: amt.toString(),
+  });
+}
+
+export function buildTokenUndelegate(params: {
+  sender: string;
+  symbol: string;
+  from: string;
+  amountRaw: string;
+}): HiveCustomJsonTuple {
+  const amt = parseU128(params.amountRaw, 'amountRaw');
+  if (amt === BigInt(0)) throw new Error('amountRaw must be > 0');
+  return makeCustomJson(params.sender, {
+    op: 'token.undelegate',
+    symbol: assertValidSymbol(params.symbol),
+    from: assertValidHiveAccount(params.from),
+    amount: amt.toString(),
   });
 }
 

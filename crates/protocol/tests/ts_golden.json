@@ -25,7 +25,7 @@
         "alice"
       ],
       "required_posting_auths": [],
-      "json": "{\"op\":\"token.create\",\"symbol\":\"PIZZA\",\"precision\":3,\"max_supply\":\"1000000000\",\"mintable\":true,\"mode\":\"standard\"}"
+      "json": "{\"op\":\"token.create\",\"symbol\":\"PIZZA\",\"precision\":3,\"max_supply\":\"1000000000\",\"mintable\":true,\"mode\":\"standard\",\"initial_supply\":\"100000\",\"unstake_cooldown_blocks\":28800,\"metadata\":{\"name\":\"Hive Pizza\",\"icon_url\":\"ipfs://QmPizzaIconHash\",\"website\":\"https://hive.pizza\",\"description\":\"Community gaming token\",\"metadata_uri\":\"ipfs://QmPizzaMetaJson\"}}"
     }
   ],
   [
@@ -77,6 +77,83 @@
       ],
       "required_posting_auths": [],
       "json": "{\"op\":\"token.renounce_mint\",\"symbol\":\"PIZZA\"}"
+    }
+  ],
+  [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "alice"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"token.transfer_issuer\",\"symbol\":\"PIZZA\",\"new_issuer\":\"bob\"}"
+    }
+  ],
+  [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "bob"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"token.set_meta\",\"symbol\":\"PIZZA\",\"metadata\":{\"name\":\"Hive Pizza v2\",\"icon_url\":\"https://hive.pizza/icon.png\",\"website\":\"https://hive.pizza\",\"description\":\"Updated description\",\"metadata_uri\":\"ipfs://QmUpdatedMeta\"}}"
+    }
+  ],
+  [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "alice"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"token.stake\",\"symbol\":\"PIZZA\",\"amount\":\"5000\",\"to\":\"bob\"}"
+    }
+  ],
+  [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "bob"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"token.unstake\",\"symbol\":\"PIZZA\",\"amount\":\"2000\"}"
+    }
+  ],
+  [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "bob"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"token.cancel_unstake\",\"unstake_id\":1}"
+    }
+  ],
+  [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "bob"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"token.delegate\",\"symbol\":\"PIZZA\",\"to\":\"alice\",\"amount\":\"1000\"}"
+    }
+  ],
+  [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "bob"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"token.undelegate\",\"symbol\":\"PIZZA\",\"from\":\"alice\",\"amount\":\"1000\"}"
     }
   ],
   [

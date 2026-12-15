@@ -7,6 +7,7 @@ A minimal, auditable, **zero-admin-key** Layer-2 token, AMM liquidity pool, and 
 - **Verifiable consensus:** Rolling Blake3 `state_root` every block + full-state `checkpoint_root` every 1,000 blocks.
 - **Zero-custody L1 HIVE/HBD trading:** Native claim-lock orderbook settles directly on Hive L1 `transfer` ops.
 - **Sybil-proof Indexer Rewards:** `50.000 HIVE` token creation fees split 50/50 (`25.000 HIVE` burned to `@null` + `25.000 HIVE` routed directly on L1 to verified Hive witness indexers posting valid `state_root` heartbeats).
+- **Native Token Staking & Delegation:** Optional immutable cooldown unstaking (`1h–28d`), instant staking, delegation without ownership transfer, and `GET /v1/stakers/{symbol}` snapshots (zero protocol inflation).
 - **Sustainable LP + Frontend Split:** AMM pools (`10` / `50` / `100` bps, pool ID `<A>:<B>:<fee_bps>`) split fees 50/50 between LPs and `fee_to` (or 100% to LPs when unreferred).
 - **Public Reference RPC:** `https://rpc.hive-swap.com`
 

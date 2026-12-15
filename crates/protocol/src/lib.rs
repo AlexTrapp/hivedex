@@ -22,12 +22,57 @@ mod tests {
         assert!(AccountName::parse("Alice").is_err());
         assert!(AccountName::parse("ab").is_err());
         assert!(AccountName::parse("0alice").is_err());
+        assert!(AccountName::parse("bad--acct").is_err());
 
         assert!(Symbol::parse("WHIVE").is_ok());
         assert!(Symbol::parse("A1").is_ok());
         assert!(Symbol::parse("1A").is_err());
         assert!(Symbol::parse("a").is_err());
         assert!(Symbol::parse("TOOLONGSYMBOL").is_err());
+        // Reserved native Hive L1 symbols must be blocked
+        assert!(Symbol::parse("HIVE").is_err());
+        assert!(Symbol::parse("HBD").is_err());
+        assert!(Symbol::parse("VESTS").is_err());
+        assert!(Symbol::parse("HP").is_err());
+    }
+
+    #[test]
+    fn metadata_xss_and_canonical_u128_validation() {
+        let good = TokenMetadata {
+            name: "Pizza Token".into(),
+            icon_url: "ipfs://QmExampleHash123".into(),
+            website: "https://hive.pizza".into(),
+            description: "Community gaming token".into(),
+            metadata_uri: "ipfs://QmMetadataJson".into(),
+        };
+        assert!(good.validate().is_ok());
+
+        let xss_website = TokenMetadata {
+            website: "javascript:alert(1)".into(),
+            ..good.clone()
+        };
+        assert!(xss_website.validate().is_err());
+
+        let xss_icon = TokenMetadata {
+            icon_url: "data:text/html,<script>alert(1)</script>".into(),
+            ..good.clone()
+        };
+        assert!(xss_icon.validate().is_err());
+
+        let bidi_name = TokenMetadata {
+            name: "PIZZA\u{202E}EVIL".into(),
+            ..good.clone()
+        };
+        assert!(bidi_name.validate().is_err());
+
+        // Leading-zero numeric string rejected
+        let bad_leading_zero = CustomJsonOp {
+            id: PROTOCOL_ID.into(),
+            required_auths: vec!["alice".into()],
+            required_posting_auths: vec![],
+            json: r#"{"op":"token.stake","symbol":"PIZZA","amount":"000100"}"#.into(),
+        };
+        assert!(parse_custom_json(&bad_leading_zero).is_err());
     }
 
     #[test]
