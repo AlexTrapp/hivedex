@@ -8,16 +8,16 @@ use super::*;
 use tempfile::{tempdir, TempDir};
 
 /// Pre-activation fixture start: the whole fixture (~28.8k blocks) ends before activation.
-const PRE_B0: u64 = 112_600_000;
+const PRE_B0: u64 = 112_515_000;
 /// Post-activation fixture start: exactly the activation block.
 const POST_B0: u64 = SECURITY_V2_ACTIVATION_BLOCK;
 /// Last fixture offset (HP launch of 28_800 blocks finishes at offset 28_801).
 const LAST_K: u64 = 28_810;
 
 /// Recorded by running this fixture on the code BEFORE any SECURITY_V2 change (commit 2e1abd8).
-const GOLDEN_PRE_ROOTS_DIGEST: &str = "7e98b20ec435208cf91c1af164a5b9587788b943d42f6095df369cf7aca6ef4a";
-const GOLDEN_PRE_CHECKPOINTS_DIGEST: &str = "a6b7cfa58cf829c217b0d9ad29dea35f6c949cf93dd0b93e1cab76a11a686535";
-const GOLDEN_PRE_FINAL_ROOT: &str = "074085d3df9dd35e5ee184ce07e1a3933a36a4f5a7180d77b1c40bfca283e3b9";
+const GOLDEN_PRE_ROOTS_DIGEST: &str = "cf03b16c414963d14ffab1a44813d961962265a1fbe9a80de2b396453525b8d5";
+const GOLDEN_PRE_CHECKPOINTS_DIGEST: &str = "73bda51fdab265203c1cea9d6714efe198faf632a7a5e5cfff81e3830ea3a13e";
+const GOLDEN_PRE_FINAL_ROOT: &str = "3a66526fe15b188422db7c77d0eec23b731b940f4d2f08079b4cd5be3fe7a4db";
 
 const ALPHA_SUPPLY: u128 = 1_000_000_000;
 

@@ -11,7 +11,7 @@ pub const MAINNET_GENESIS_BLOCK: u64 = 112_549_930;
 /// rules; from this block on: inclusive claim/intent fill expiry, overpaid and late L1 fills, canonical
 /// memo numbers, invisible-character token names rejected, finished HP launches pruned from the
 /// delegatee index, and consensus index tables + `META` id counters folded into `checkpoint_root`.
-pub const SECURITY_V2_ACTIVATION_BLOCK: u64 = 112_640_000;
+pub const SECURITY_V2_ACTIVATION_BLOCK: u64 = 112_553_450;
 
 /// Hive's native burn account.
 pub const NULL_ACCOUNT: &str = "null";

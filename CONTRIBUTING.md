@@ -50,7 +50,7 @@ Consensus changes take effect at a fixed Hive block. Every node must run a relea
 | Activation block | Constant | Change | Operator action |
 | --- | --- | --- | --- |
 | `112,550,500` | `HP_DELEGATEE_SELF_ENFORCE_BLOCK` | HP launch `delegatee` must be the token creator. | None (already active). |
-| `112,640,000` | `SECURITY_V2_ACTIVATION_BLOCK` | Inclusive claim/intent fill expiry, overpaid and late order fills, canonical memo numbers, stricter token names, HP launch index pruning, wider `checkpoint_root`. See [SPEC.md](SPEC.md). | **Upgrade `hivedexd` before Hive block 112,640,000.** No resync is needed. |
+| `112,553,450` | `SECURITY_V2_ACTIVATION_BLOCK` | Inclusive claim/intent fill expiry, overpaid and late order fills, canonical memo numbers, stricter token names, HP launch index pruning, wider `checkpoint_root`. See [SPEC.md](SPEC.md). | Run v0.3.0 or later. A node that applied blocks from 112,553,450 with older code must resync from genesis (delete its data volume). |
 
 New activation constants live in `crates/protocol/src/constants.rs` and must come with a test that replays ops on both sides of the height.
 
