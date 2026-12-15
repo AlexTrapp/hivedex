@@ -216,6 +216,29 @@ pub struct TxOpResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TxSummaryRecord {
+    pub tx_id: String,
+    pub block_num: u64,
+    pub op_count: usize,
+    pub ok_count: usize,
+    pub failed_count: usize,
+    pub op_kinds: Vec<String>,
+    pub results: Vec<TxOpResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRecord {
+    pub account: String,
+    pub url: String,
+    pub label: Option<String>,
+    pub region: Option<String>,
+    pub archive: bool,
+    pub contact: Option<String>,
+    pub announced_block: u64,
+    pub updated_block: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeStatusSnapshot {
     pub protocol_id: String,
     pub version: String,

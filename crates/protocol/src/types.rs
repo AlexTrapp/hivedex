@@ -386,6 +386,66 @@ pub fn validate_opt_memo(memo: &Option<String>) -> Result<(), ProtocolError> {
     Ok(())
 }
 
+/// Validate and normalize a public HTTPS RPC URL for `node.announce`.
+pub fn normalize_and_validate_node_url(raw: &str) -> Result<String, ProtocolError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.len() < 10 || trimmed.len() > 128 {
+        return Err(ProtocolError::InvalidPayload(
+            "node url must be 10..=128 characters",
+        ));
+    }
+    if !trimmed.starts_with("https://") {
+        return Err(ProtocolError::InvalidPayload(
+            "node url must start with https://",
+        ));
+    }
+    if trimmed.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return Err(ProtocolError::InvalidPayload(
+            "node url must contain printable ASCII with no whitespace",
+        ));
+    }
+    let rest = &trimmed["https://".len()..];
+    if rest.contains('@') || rest.contains('?') || rest.contains('#') || rest.contains('\\') {
+        return Err(ProtocolError::InvalidPayload(
+            "node url cannot contain credentials, query, or fragment",
+        ));
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_only = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    if host_only.is_empty()
+        || !host_only.contains('.')
+        || host_only == "localhost"
+        || host_only.starts_with("127.")
+        || host_only.starts_with("10.")
+        || host_only.starts_with("192.168.")
+        || host_only.starts_with("169.254.")
+        || host_only.starts_with("0.")
+        || host_only.ends_with(".local")
+        || host_only.ends_with(".internal")
+        || host_only.starts_with('[')
+    {
+        return Err(ProtocolError::InvalidPayload(
+            "node url must have a public domain hostname",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_opt_node_field(
+    val: &Option<String>,
+    max_bytes: usize,
+) -> Result<(), ProtocolError> {
+    if let Some(s) = val {
+        let t = s.trim();
+        if t.len() > max_bytes || has_unsafe_text_chars(t) {
+            return Err(ProtocolError::InvalidPayload(
+                "node announcement field exceeds limit or has unsafe chars",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Decoded Hive L1 block containing consensus-verified header fields and relevant operations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HiveBlock {

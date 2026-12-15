@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::constants::{MAX_PAYLOAD_BYTES, PROTOCOL_ID};
 use crate::types::{
-    opt_u128_str, u128_str, validate_opt_memo, AccountName, CustomJsonOp, L1Asset, PoolId,
-    ProtocolError, Symbol, TokenMetadata, TokenMode,
+    normalize_and_validate_node_url, opt_u128_str, u128_str, validate_opt_memo,
+    validate_opt_node_field, AccountName, CustomJsonOp, L1Asset, PoolId, ProtocolError, Symbol,
+    TokenMetadata, TokenMode,
 };
 
 /// All `custom_json` operations supported by HiveDEX v1.
@@ -167,6 +168,22 @@ pub enum ProtocolOp {
     },
     #[serde(rename = "order.cancel")]
     OrderCancel { order_id: u64 },
+    /// Announce or update a public HiveDEX indexer / RPC endpoint (non-consensus directory; free; Active or Posting auth).
+    #[serde(rename = "node.announce")]
+    NodeAnnounce {
+        url: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        region: Option<String>,
+        #[serde(default)]
+        archive: bool,
+        #[serde(default)]
+        contact: Option<String>,
+    },
+    /// Remove the sender's announced HiveDEX indexer / RPC endpoint (Active or Posting auth).
+    #[serde(rename = "node.remove")]
+    NodeRemove,
 }
 
 /// Authenticated and parsed protocol operation extracted from a Hive `custom_json`.
@@ -186,20 +203,28 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
         return Err(ProtocolError::InvalidPayload("payload exceeds 8192 bytes"));
     }
 
-    // All HiveDEX v1 custom_json operations strictly require exactly 1 Active authority.
+    let mut op: ProtocolOp =
+        serde_json::from_str(&cj.json).map_err(|_| ProtocolError::InvalidPayload("invalid json"))?;
+
+    // Directory ops (`node.announce` / `node.remove`) accept either 1 Active OR 1 Posting authority
+    // so operators never need to place an Active key on a server.
+    // All financial / token / pool / order / stake ops strictly require exactly 1 Active authority.
+    let is_directory_op = matches!(op, ProtocolOp::NodeAnnounce { .. } | ProtocolOp::NodeRemove);
     let sender = if cj.required_auths.len() == 1 && cj.required_posting_auths.is_empty() {
         AccountName::parse(&cj.required_auths[0])?
+    } else if is_directory_op
+        && cj.required_auths.is_empty()
+        && cj.required_posting_auths.len() == 1
+    {
+        AccountName::parse(&cj.required_posting_auths[0])?
     } else {
         return Err(ProtocolError::InvalidPayload(
             "must have exactly 1 active authority (posting auth is not allowed)",
         ));
     };
 
-    let op: ProtocolOp =
-        serde_json::from_str(&cj.json).map_err(|_| ProtocolError::InvalidPayload("invalid json"))?;
-
-    // Validate bounded optional memos / metadata.
-    match &op {
+    // Validate bounded optional memos / metadata / node directory fields.
+    match &mut op {
         ProtocolOp::TokenCreate {
             metadata: Some(m), ..
         } => m.validate()?,
@@ -207,6 +232,18 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
         ProtocolOp::TokenIssue { memo, .. }
         | ProtocolOp::TokenTransfer { memo, .. }
         | ProtocolOp::TokenBurn { memo, .. } => validate_opt_memo(memo)?,
+        ProtocolOp::NodeAnnounce {
+            url,
+            label,
+            region,
+            contact,
+            ..
+        } => {
+            *url = normalize_and_validate_node_url(url)?;
+            validate_opt_node_field(label, 48)?;
+            validate_opt_node_field(region, 32)?;
+            validate_opt_node_field(contact, 64)?;
+        }
         _ => {}
     }
 

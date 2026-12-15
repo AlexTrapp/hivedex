@@ -59,6 +59,8 @@ pub const CANDLES: TableDefinition<(&str, &str, u64), &[u8]> = TableDefinition::
 /// Secondary index `(interval, bucket_block, pool_id) -> ()` for O(K) short-candle pruning.
 pub const CANDLES_BY_BUCKET: TableDefinition<(&str, u64, &str), ()> =
     TableDefinition::new("candles_by_bucket");
+/// Non-consensus public indexer / RPC directory keyed by Hive `account -> NodeRecord JSON`.
+pub const NODES: TableDefinition<&str, &[u8]> = TableDefinition::new("nodes");
 
 pub fn balance_key(account: &str, symbol: &str) -> String {
     format!("{account}:{symbol}")

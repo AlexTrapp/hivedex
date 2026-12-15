@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::RwLock;
 
 use hivedex_protocol::*;
-use redb::{Database, ReadableTable, WriteTransaction};
+use redb::{Database, ReadableTable, ReadableTableMetadata, WriteTransaction};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -729,16 +729,64 @@ impl Engine {
         Ok(out)
     }
 
+    pub fn list_nodes(&self) -> Result<Vec<NodeRecord>, EngineError> {
+        let r = self.begin_read()?;
+        let t = r.open_table(NODES)?;
+        let mut out = Vec::new();
+        for entry in t.iter()? {
+            let (_, v) = entry?;
+            let rec: NodeRecord = serde_json::from_slice(v.value())
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+            out.push(rec);
+        }
+        out.sort_by(|a, b| {
+            b.updated_block
+                .cmp(&a.updated_block)
+                .then_with(|| a.account.cmp(&b.account))
+        });
+        Ok(out)
+    }
+
     pub fn list_events(
         &self,
         account: Option<&str>,
         block_num: Option<u64>,
         limit: usize,
     ) -> Result<Vec<EventRecord>, EngineError> {
+        self.list_events_filtered(account, block_num, None, None, limit)
+    }
+
+    pub fn list_events_filtered(
+        &self,
+        account: Option<&str>,
+        block_num: Option<u64>,
+        kind: Option<&str>,
+        tx_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EventRecord>, EngineError> {
         let r = self.begin_read()?;
         let t = r.open_table(EVENTS)?;
         let mut out = Vec::new();
         let cap = limit.clamp(1, 200);
+        let matches = |rec: &EventRecord| -> bool {
+            if let Some(acct) = account {
+                if rec.actor != acct {
+                    return false;
+                }
+            }
+            if let Some(k) = kind {
+                if rec.kind != k && !rec.kind.starts_with(k) {
+                    return false;
+                }
+            }
+            if let Some(tid) = tx_id {
+                if rec.tx_id != tid {
+                    return false;
+                }
+            }
+            true
+        };
+
         if let Some(bn) = block_num {
             let idx = r.open_table(EVENTS_BY_BLOCK)?;
             for entry in idx.range((bn, 0)..=(bn, u64::MAX))? {
@@ -747,10 +795,8 @@ impl Engine {
                 let Some(v) = t.get(ev_id)? else { continue };
                 let rec: EventRecord = serde_json::from_slice(v.value())
                     .map_err(|e| EngineError::Storage(e.to_string()))?;
-                if let Some(acct) = account {
-                    if rec.actor != acct {
-                        continue;
-                    }
+                if !matches(&rec) {
+                    continue;
                 }
                 out.push(rec);
                 if out.len() >= cap {
@@ -769,14 +815,64 @@ impl Engine {
             let (_, v) = entry?;
             let rec: EventRecord =
                 serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
-            if let Some(acct) = account {
-                if rec.actor != acct {
-                    continue;
-                }
+            if !matches(&rec) {
+                continue;
             }
             out.push(rec);
             if out.len() >= cap {
                 break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_recent_txs(
+        &self,
+        block_num: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<TxSummaryRecord>, EngineError> {
+        let r = self.begin_read()?;
+        let idx = r.open_table(TX_RESULTS_BY_BLOCK)?;
+        let tr = r.open_table(TX_RESULTS)?;
+        let cap = limit.clamp(1, 100);
+        let mut out = Vec::new();
+
+        let mut push_tx = |bn: u64, tid: &str| -> Result<bool, EngineError> {
+            let Some(v) = tr.get(tid)? else {
+                return Ok(false);
+            };
+            let results: Vec<TxOpResult> = serde_json::from_slice(v.value())
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+            let ok_count = results.iter().filter(|r| r.ok).count();
+            let failed_count = results.len().saturating_sub(ok_count);
+            let op_kinds = results.iter().map(|r| r.op_kind.clone()).collect();
+            out.push(TxSummaryRecord {
+                tx_id: tid.to_string(),
+                block_num: bn,
+                op_count: results.len(),
+                ok_count,
+                failed_count,
+                op_kinds,
+                results,
+            });
+            Ok(out.len() >= cap)
+        };
+
+        if let Some(bn) = block_num {
+            for entry in idx.range((bn, "")..=(bn, "\u{10ffff}"))? {
+                let (k, _) = entry?;
+                let (b, tid) = k.value();
+                if push_tx(b, tid)? {
+                    break;
+                }
+            }
+        } else {
+            for entry in idx.iter()?.rev() {
+                let (k, _) = entry?;
+                let (b, tid) = k.value();
+                if push_tx(b, tid)? {
+                    break;
+                }
             }
         }
         Ok(out)
@@ -845,6 +941,41 @@ impl Engine {
                         Ok(None) | Err(_) => {}
                         Ok(Some(parsed)) => {
                             let kind = op_kind_name(&parsed.op).to_string();
+                            if matches!(
+                                parsed.op,
+                                ProtocolOp::NodeAnnounce { .. } | ProtocolOp::NodeRemove
+                            ) {
+                                // Non-consensus public RPC directory op: does NOT mutate `state_root`.
+                                match execute_node_directory_op(
+                                    &w,
+                                    block.block_num,
+                                    &tx.tx_id,
+                                    op_idx_u32,
+                                    &parsed,
+                                ) {
+                                    Ok(event_ids) => {
+                                        tx_results.push(TxOpResult {
+                                            block_num: block.block_num,
+                                            op_index: op_idx_u32,
+                                            op_kind: kind,
+                                            ok: true,
+                                            error: None,
+                                            event_ids,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        tx_results.push(TxOpResult {
+                                            block_num: block.block_num,
+                                            op_index: op_idx_u32,
+                                            op_kind: kind,
+                                            ok: false,
+                                            error: Some(truncate_err(&e.to_string())),
+                                            event_ids: vec![],
+                                        });
+                                    }
+                                }
+                                continue;
+                            }
                             match execute_protocol_op(&w, block.block_num, &parsed) {
                                 Ok(muts) => {
                                     // Record local non-consensus OHLCV candlesticks on successful swaps
@@ -1028,6 +1159,7 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
         let _ = w.open_table(TX_RESULTS_BY_BLOCK)?;
         let _ = w.open_table(CANDLES)?;
         let _ = w.open_table(CANDLES_BY_BUCKET)?;
+        let _ = w.open_table(NODES)?;
 
         let existing_genesis = meta
             .get("genesis_block")?
@@ -2493,9 +2625,121 @@ fn execute_protocol_op(
                 }),
             ));
         }
+
+        ProtocolOp::NodeAnnounce { .. } | ProtocolOp::NodeRemove => {
+            // Handled as a non-consensus directory hook in apply_block.
+        }
     }
 
     Ok(m)
+}
+
+const NODE_UPDATE_COOLDOWN_BLOCKS: u64 = 20;
+const MAX_ANNOUNCED_NODES: usize = 500;
+
+fn execute_node_directory_op(
+    w: &WriteTransaction,
+    block_num: u64,
+    tx_id: &str,
+    op_index: u32,
+    parsed: &ParsedCustomJson,
+) -> Result<Vec<u64>, EngineError> {
+    let sender = parsed.sender.as_str();
+    let (ev_kind, ev_details) = match &parsed.op {
+        ProtocolOp::NodeAnnounce {
+            url,
+            label,
+            region,
+            archive,
+            contact,
+        } => {
+            let mut nodes = w.open_table(NODES)?;
+            let existing = match nodes.get(sender)? {
+                Some(v) => Some(
+                    serde_json::from_slice::<NodeRecord>(v.value())
+                        .map_err(|e| EngineError::Storage(e.to_string()))?,
+                ),
+                None => None,
+            };
+            if let Some(prev) = &existing {
+                if block_num < prev.updated_block.saturating_add(NODE_UPDATE_COOLDOWN_BLOCKS) {
+                    return Err(EngineError::Rejected(
+                        "node.announce cooldown: wait 20 blocks (~60s) between updates".into(),
+                    ));
+                }
+            } else {
+                let count = nodes.len()? as usize;
+                if count >= MAX_ANNOUNCED_NODES {
+                    return Err(EngineError::Rejected(
+                        "public node directory is at capacity".into(),
+                    ));
+                }
+            }
+            let clean_opt = |o: &Option<String>| {
+                o.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let rec = NodeRecord {
+                account: sender.to_string(),
+                url: url.clone(),
+                label: clean_opt(label),
+                region: clean_opt(region),
+                archive: *archive,
+                contact: clean_opt(contact),
+                announced_block: existing.as_ref().map(|e| e.announced_block).unwrap_or(block_num),
+                updated_block: block_num,
+            };
+            let bytes =
+                serde_json::to_vec(&rec).map_err(|e| EngineError::Storage(e.to_string()))?;
+            nodes.insert(sender, bytes.as_slice())?;
+            (
+                "node.announced".to_string(),
+                serde_json::json!({
+                    "url": rec.url,
+                    "label": rec.label,
+                    "region": rec.region,
+                    "archive": rec.archive,
+                }),
+            )
+        }
+        ProtocolOp::NodeRemove => {
+            let mut nodes = w.open_table(NODES)?;
+            let existed = nodes.remove(sender)?.is_some();
+            if !existed {
+                return Err(EngineError::Rejected(
+                    "no announced node found for account".into(),
+                ));
+            }
+            (
+                "node.removed".to_string(),
+                serde_json::json!({ "account": sender }),
+            )
+        }
+        _ => return Ok(vec![]),
+    };
+
+    let mut next_ev = read_meta_u64_w(w, "next_event_id")?;
+    let mut ev_tbl = w.open_table(EVENTS)?;
+    let mut ev_idx = w.open_table(EVENTS_BY_BLOCK)?;
+    let rec = EventRecord {
+        event_id: next_ev,
+        block_num,
+        tx_id: tx_id.to_string(),
+        op_index,
+        kind: ev_kind,
+        actor: sender.to_string(),
+        details: ev_details,
+    };
+    let b = serde_json::to_vec(&rec).map_err(|e| EngineError::Storage(e.to_string()))?;
+    ev_tbl.insert(next_ev, b.as_slice())?;
+    ev_idx.insert((block_num, next_ev), ())?;
+    let ev_id = next_ev;
+    next_ev += 1;
+    let mut meta = w.open_table(META)?;
+    meta.insert("next_event_id", next_ev.to_be_bytes().as_slice())?;
+    Ok(vec![ev_id])
 }
 
 // ---------------------------------------------------------------------------
@@ -3554,5 +3798,7 @@ fn op_kind_name(op: &ProtocolOp) -> &'static str {
         ProtocolOp::PoolSwap { .. } => "pool.swap",
         ProtocolOp::OrderCreate { .. } => "order.create",
         ProtocolOp::OrderCancel { .. } => "order.cancel",
+        ProtocolOp::NodeAnnounce { .. } => "node.announce",
+        ProtocolOp::NodeRemove => "node.remove",
     }
 }

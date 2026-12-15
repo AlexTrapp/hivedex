@@ -41,7 +41,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/orders", get(list_orders))
         .route("/v1/vaults", get(list_vaults))
         .route("/v1/vaults/{symbol}/withdrawals", get(list_withdrawals))
+        .route("/v1/nodes", get(list_nodes))
         .route("/v1/events", get(list_events))
+        .route("/v1/txs", get(list_txs))
         .route("/v1/tx/{tx_id}", get(get_tx))
         .layer(ConcurrencyLimitLayer::new(64))
         .layer(TimeoutLayer::with_status_code(
@@ -479,6 +481,13 @@ async fn list_withdrawals(
     }
 }
 
+async fn list_nodes(State(st): State<AppState>) -> Response {
+    match run_engine("list_nodes", Arc::clone(&st.engine), |e| e.list_nodes()).await {
+        Ok(nodes) => Json(json!({ "ok": true, "nodes": nodes })).into_response(),
+        Err(resp) => resp,
+    }
+}
+
 #[derive(Deserialize)]
 struct EventsQuery {
     #[serde(default)]
@@ -486,19 +495,46 @@ struct EventsQuery {
     #[serde(default)]
     block: Option<u64>,
     #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    tx_id: Option<String>,
+    #[serde(default)]
     limit: Option<usize>,
 }
 
 async fn list_events(State(st): State<AppState>, Query(q): Query<EventsQuery>) -> Response {
     let acct = q.account.map(|s| s.to_ascii_lowercase());
+    let kind = q.kind.map(|s| s.to_ascii_lowercase());
+    let tx_id = q.tx_id;
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let block = q.block;
     match run_engine("list_events", Arc::clone(&st.engine), move |e| {
-        e.list_events(acct.as_deref(), block, limit)
+        e.list_events_filtered(acct.as_deref(), block, kind.as_deref(), tx_id.as_deref(), limit)
     })
     .await
     {
         Ok(events) => Json(json!({ "ok": true, "events": events })).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+#[derive(Deserialize)]
+struct TxsQuery {
+    #[serde(default)]
+    block: Option<u64>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn list_txs(State(st): State<AppState>, Query(q): Query<TxsQuery>) -> Response {
+    let limit = q.limit.unwrap_or(30).clamp(1, 100);
+    let block = q.block;
+    match run_engine("list_txs", Arc::clone(&st.engine), move |e| {
+        e.list_recent_txs(block, limit)
+    })
+    .await
+    {
+        Ok(txs) => Json(json!({ "ok": true, "txs": txs })).into_response(),
         Err(resp) => resp,
     }
 }
@@ -653,5 +689,83 @@ mod tests {
         let (st, v) = get_json(&app, "/v1/tx/tx_init").await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(v["results"].as_array().unwrap().len(), 8);
+
+        let (st, v) = get_json(&app, "/v1/txs?limit=10").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["txs"].as_array().unwrap().len(), 1);
+        assert_eq!(v["txs"][0]["tx_id"], "tx_init");
+        assert_eq!(v["txs"][0]["ok_count"], 8);
+    }
+
+    #[tokio::test]
+    async fn node_announce_posting_auth_is_non_consensus_and_queryable() {
+        let dir1 = tempdir().unwrap();
+        let dir2 = tempdir().unwrap();
+        let e1 = Arc::new(Engine::open(dir1.path().join("n1.redb"), 100).unwrap());
+        let e2 = Engine::open(dir2.path().join("n2.redb"), 100).unwrap();
+
+        let blk_announce = HiveBlock {
+            block_num: 100,
+            block_id: format!("{:040x}", 100u64),
+            previous: format!("{:040x}", 99u64),
+            timestamp: "2026-12-14T18:00:00".into(),
+            witness: "w1".into(),
+            transactions: vec![HiveTransaction {
+                tx_id: "tx_node_1".into(),
+                operations: vec![HiveOperation::CustomJson(CustomJsonOp {
+                    id: PROTOCOL_ID.into(),
+                    required_auths: vec![],
+                    required_posting_auths: vec!["cryptognome".into()],
+                    json: r#"{"op":"node.announce","url":"https://rpc.hive-swap.com/","label":"HiveSwap Official","region":"US-East","archive":false}"#.into(),
+                })],
+            }],
+        };
+        let blk_empty = HiveBlock {
+            transactions: vec![],
+            ..blk_announce.clone()
+        };
+
+        e1.apply_block(&blk_announce).unwrap();
+        e2.apply_block(&blk_empty).unwrap();
+        // Zero hardfork: state_root is identical with or without node.announce
+        assert_eq!(e1.status().unwrap().state_root, e2.status().unwrap().state_root);
+
+        let app = build_router(AppState {
+            engine: Arc::clone(&e1),
+            chain_lib: Arc::new(AtomicU64::new(100)),
+        });
+
+        let (st, v) = get_json(&app, "/v1/nodes").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(v["nodes"][0]["account"], "cryptognome");
+        assert_eq!(v["nodes"][0]["url"], "https://rpc.hive-swap.com");
+        assert_eq!(v["nodes"][0]["label"], "HiveSwap Official");
+
+        let (st, v) = get_json(&app, "/v1/events?kind=node.announced&tx_id=tx_node_1").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["events"].as_array().unwrap().len(), 1);
+
+        // Remove node at block 101
+        let blk_remove = HiveBlock {
+            block_num: 101,
+            block_id: format!("{:040x}", 101u64),
+            previous: format!("{:040x}", 100u64),
+            timestamp: "2026-12-14T18:00:03".into(),
+            witness: "w1".into(),
+            transactions: vec![HiveTransaction {
+                tx_id: "tx_node_2".into(),
+                operations: vec![HiveOperation::CustomJson(CustomJsonOp {
+                    id: PROTOCOL_ID.into(),
+                    required_auths: vec![],
+                    required_posting_auths: vec!["cryptognome".into()],
+                    json: r#"{"op":"node.remove"}"#.into(),
+                })],
+            }],
+        };
+        e1.apply_block(&blk_remove).unwrap();
+        let (st, v) = get_json(&app, "/v1/nodes").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["nodes"].as_array().unwrap().len(), 0);
     }
 }
