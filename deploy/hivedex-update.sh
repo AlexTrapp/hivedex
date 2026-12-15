@@ -26,11 +26,20 @@ sync_into_live() {
     --exclude=/mm-config --exclude=/.deployed-version "$1"/ "$LIVE"/
 }
 all_healthy() {
-  local deadline=$((SECONDS + HEALTH_TIMEOUT)) bad
+  local deadline=$((SECONDS + HEALTH_TIMEOUT)) bad restarting_since=0
   while ((SECONDS < deadline)); do
     bad=$(docker ps -a --filter "label=com.docker.compose.project=$PROJECT" \
       --format '{{.Names}} {{.State}} {{.Status}}' | grep -v ' running .*(healthy)' | grep -v 'caddy' || true)
     [[ -z $bad ]] && return 0
+    if grep -q ' restarting ' <<<"$bad"; then
+      ((restarting_since)) || restarting_since=$SECONDS
+      if ((SECONDS - restarting_since >= 120)); then
+        log "crash loop: $bad"
+        return 1
+      fi
+    else
+      restarting_since=0
+    fi
     sleep 15
   done
   log "not healthy after ${HEALTH_TIMEOUT}s: $bad"

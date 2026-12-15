@@ -4,7 +4,7 @@
 #
 # Rate limiting: hivedexd enforces per-client-IP limits itself (HIVEDEX_RATE_LIMIT_RPS /
 # HIVEDEX_RATE_LIMIT_BURST, HIVEDEX_WS_MAX_PER_IP). Caddy sets X-Forwarded-For to the real
-# client address, so run hivedexd with HIVEDEX_TRUST_PROXY=1 behind this proxy (the compose
+# client address, so run hivedexd with HIVEDEX_TRUST_PROXY=true behind this proxy (the compose
 # file does) and never expose hivedexd's public port directly while that is set.
 rpc.example.com {
     request_body {

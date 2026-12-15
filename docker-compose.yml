@@ -14,7 +14,7 @@ services:
       # Distinct Hive RPC endpoints that must return identical blocks before they are applied.
       HIVEDEX_RPC_QUORUM: ${HIVEDEX_RPC_QUORUM:-2}
       # Public port is only reachable through Caddy, which sets X-Forwarded-For.
-      HIVEDEX_TRUST_PROXY: ${HIVEDEX_TRUST_PROXY:-1}
+      HIVEDEX_TRUST_PROXY: ${HIVEDEX_TRUST_PROXY:-true}
       HIVEDEX_RATE_LIMIT_RPS: ${HIVEDEX_RATE_LIMIT_RPS:-20}
       HIVEDEX_RATE_LIMIT_BURST: ${HIVEDEX_RATE_LIMIT_BURST:-40}
       HIVEDEX_WS_MAX_PER_IP: ${HIVEDEX_WS_MAX_PER_IP:-8}

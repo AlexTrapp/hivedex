@@ -41,6 +41,15 @@ jobs:
       - name: Run Tests
         run: cargo test --workspace
 
+      - name: Compose smoke test (node must start with the shipped docker-compose.yml)
+        run: |
+          docker compose up -d --build hivedexd
+          sleep 60
+          state=$(docker inspect -f '{{.State.Status}} restarts={{.RestartCount}}' hivedexd)
+          docker logs --tail 20 hivedexd
+          [ "$state" = "running restarts=0" ] || { echo "::error::hivedexd did not stay up: $state"; exit 1; }
+          docker compose down -v
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
