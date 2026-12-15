@@ -41,6 +41,22 @@ struct Cli {
     poll_ms: u64,
 }
 
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -54,15 +70,29 @@ async fn main() -> Result<()> {
     let rpc = Arc::new(HiveRpcClient::new(cli.hive_rpc.clone()));
 
     let db_path = cli.data_dir.join("hivedex.redb");
-    let genesis = if cli.genesis_block == 0 && !db_path.exists() {
-        let dgp = rpc.get_dynamic_global_properties().await?;
-        info!(
-            lib = dgp.last_irreversible_block_num,
-            "genesis_block=0 on fresh DB; initializing to current Hive L1 LIB"
-        );
-        dgp.last_irreversible_block_num
-    } else {
-        cli.genesis_block
+    let genesis = match Engine::probe_genesis(&db_path)? {
+        Some(existing) => {
+            if cli.genesis_block != 0 && cli.genesis_block != existing {
+                anyhow::bail!(
+                    "HIVEDEX_GENESIS_BLOCK={} does not match existing database genesis_block={}",
+                    cli.genesis_block,
+                    existing
+                );
+            }
+            existing
+        }
+        None => {
+            if cli.genesis_block == 0 {
+                let dgp = rpc.get_dynamic_global_properties().await?;
+                info!(
+                    lib = dgp.last_irreversible_block_num,
+                    "genesis_block=0 on uninitialized DB; initializing to current Hive L1 LIB"
+                );
+                dgp.last_irreversible_block_num
+            } else {
+                cli.genesis_block
+            }
+        }
     };
 
     let engine = Arc::new(Engine::open(&db_path, genesis)?);
@@ -92,7 +122,11 @@ async fn main() -> Result<()> {
             if *shutdown_rx.borrow() {
                 break;
             }
-            match sync_rpc.get_dynamic_global_properties().await {
+            let dgp_res = tokio::select! {
+                r = sync_rpc.get_dynamic_global_properties() => r,
+                _ = shutdown_rx.changed() => { break; }
+            };
+            match dgp_res {
                 Ok(dgp) => {
                     let lib = dgp.last_irreversible_block_num;
                     sync_lib.store(lib, Ordering::Relaxed);
@@ -100,19 +134,28 @@ async fn main() -> Result<()> {
                         Ok(b) => b,
                         Err(e) => {
                             error!(error = %e, "failed reading synced_block");
-                            tokio::time::sleep(poll_dur).await;
-                            continue;
+                            tokio::select! {
+                                _ = tokio::time::sleep(poll_dur) => continue,
+                                _ = shutdown_rx.changed() => break,
+                            }
                         }
                     };
                     if synced < lib {
                         let start = synced + 1;
                         let remaining = (lib - synced).min(batch_size as u64) as u32;
-                        match sync_rpc.get_block_range(start, remaining).await {
+                        let blocks_res = tokio::select! {
+                            r = sync_rpc.get_block_range(start, remaining) => r,
+                            _ = shutdown_rx.changed() => { break; }
+                        };
+                        match blocks_res {
                             Ok(blocks) => {
                                 let engine_ref = Arc::clone(&sync_engine);
                                 let res = tokio::task::spawn_blocking(move || {
                                     let mut last_summary = None;
                                     for blk in &blocks {
+                                        if blk.block_num > lib {
+                                            break;
+                                        }
                                         last_summary = Some(engine_ref.apply_block(blk)?);
                                     }
                                     Ok::<_, hivedex_engine::EngineError>(last_summary)
@@ -135,7 +178,7 @@ async fn main() -> Result<()> {
                                             );
                                         }
                                         // Keep catching up without sleeping if still behind
-                                        if sum.block_num < lib {
+                                        if sum.block_num < lib && !*shutdown_rx.borrow() {
                                             continue;
                                         }
                                     }
@@ -177,7 +220,7 @@ async fn main() -> Result<()> {
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            wait_for_shutdown_signal().await;
             info!("shutdown signal received");
             let _ = shutdown_tx.send(true);
         })

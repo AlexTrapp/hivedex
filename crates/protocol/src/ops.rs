@@ -138,13 +138,13 @@ pub struct ParsedCustomJson {
 }
 
 /// Parse and authenticate a Hive `custom_json` op according to v1 rules.
-/// Returns `Ok(None)` if the `custom_json.id != PROTOCOL_ID`.
+/// Returns `Ok(None)` if `custom_json.id != PROTOCOL_ID`.
 pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, ProtocolError> {
     if cj.id != PROTOCOL_ID {
         return Ok(None);
     }
     if cj.json.len() > MAX_PAYLOAD_BYTES {
-        return Err(ProtocolError::InvalidPayload("payload exceeds 8192 bytes".into()));
+        return Err(ProtocolError::InvalidPayload("payload exceeds 8192 bytes"));
     }
 
     let (sender, used_posting_auth) =
@@ -154,12 +154,12 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
             (AccountName::parse(&cj.required_posting_auths[0])?, true)
         } else {
             return Err(ProtocolError::InvalidPayload(
-                "must have exactly 1 active or 1 posting authority".into(),
+                "must have exactly 1 active or 1 posting authority",
             ));
         };
 
-    let op: ProtocolOp = serde_json::from_str(&cj.json)
-        .map_err(|e| ProtocolError::InvalidPayload(format!("json parse error: {e}")))?;
+    let op: ProtocolOp =
+        serde_json::from_str(&cj.json).map_err(|_| ProtocolError::InvalidPayload("invalid json"))?;
 
     // Enforce active-key-only on all value-moving ops; posting key only on `node.heartbeat`.
     match &op {
@@ -170,25 +170,26 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
         } => {
             if !used_posting_auth {
                 return Err(ProtocolError::InvalidPayload(
-                    "node.heartbeat must use posting auth".into(),
+                    "node.heartbeat must use posting auth",
                 ));
             }
             if state_root.len() != 64 || !state_root.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(ProtocolError::InvalidPayload(
-                    "invalid state_root hex".into(),
-                ));
+                return Err(ProtocolError::InvalidPayload("invalid state_root hex"));
             }
             if rpc_url.is_empty()
                 || rpc_url.len() > MAX_RPC_URL_BYTES
-                || !(rpc_url.starts_with("https://") || rpc_url.starts_with("http://"))
+                || !rpc_url.starts_with("https://")
+                || rpc_url.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
             {
-                return Err(ProtocolError::InvalidPayload("invalid rpc_url".into()));
+                return Err(ProtocolError::InvalidPayload(
+                    "rpc_url must be a valid https:// URL",
+                ));
             }
         }
         _ => {
             if used_posting_auth {
                 return Err(ProtocolError::InvalidPayload(
-                    "financial op requires active auth".into(),
+                    "financial op requires active auth",
                 ));
             }
         }
@@ -216,7 +217,9 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
 /// Deterministic memo actions triggered by native Hive L1 `transfer` ops.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum L1MemoAction {
-    /// `hivedex:reserve:<SYMBOL>`
+    /// `hivedex:reserve-burn:<SYMBOL>` — 25.000 HIVE burned to `@null` (anti-squatting half)
+    ReserveBurn { symbol: Symbol },
+    /// `hivedex:reserve:<SYMBOL>` — 25.000 HIVE paid to current epoch indexer recipient (reward half)
     ReserveSymbol { symbol: Symbol },
     /// `hivedex:claim:<order_id>:<l1_amount_raw>[:<fee_to>]`
     ClaimOrder {
@@ -243,6 +246,9 @@ pub fn parse_l1_memo(memo: &str) -> Option<L1MemoAction> {
     let rest = trimmed.strip_prefix("hivedex:")?;
     let parts: Vec<&str> = rest.split(':').collect();
     match parts.as_slice() {
+        ["reserve-burn", sym] => Symbol::parse(sym)
+            .ok()
+            .map(|symbol| L1MemoAction::ReserveBurn { symbol }),
         ["reserve", sym] => Symbol::parse(sym)
             .ok()
             .map(|symbol| L1MemoAction::ReserveSymbol { symbol }),

@@ -8,7 +8,7 @@
 
 ## 1. Ingestion, Ordering & Authentication
 
-- **Finality:** Nodes index strictly up to Hive's `last_irreversible_block_num` (LIB).
+- **Finality & Hash Chain:** Nodes index strictly up to Hive's `last_irreversible_block_num` (LIB), verify `block_id` 4-byte prefix matches `block_num`, and enforce continuous `block.previous == prev_block.block_id` links.
 - **Ordering:** Operations are executed in canonical `(block_num, tx_idx, op_idx)` order.
 - **Active-key ops (`custom_json`):**
   - `id == "hivedex"`
@@ -18,6 +18,7 @@
 - **Posting-key exception (`node.heartbeat` only):**
   - `required_posting_auths.len() == 1` and `required_auths.is_empty()`
   - `sender = required_posting_auths[0]`
+  - Restricted to active Hive L1 witnesses (`block.witness` within the last 14 days).
 - **Hive L1 `transfer` triggers:** Parsed deterministically from native Hive L1 `transfer` operations (`from`, `to`, `amount`, `memo`).
 
 ## 2. Numeric Types & Validation
@@ -32,17 +33,20 @@
 ## 3. Operations & Native L1 Triggers
 
 ### 3.1 Tokens
-- **Symbol Reservation (L1 `transfer`):** Send `50.000 HIVE` (`50_000` raw) to the current epoch's deterministic **Indexer Reward Recipient** (or `@null` during bootstrap before any witness indexer completes warmup) with memo `hivedex:reserve:<SYMBOL>`. Reserves `<SYMBOL>` for `from` for `1_000` blocks. Can be batched in the same Hive L1 tx as `token.create`.
+- **Symbol Reservation (50/50 split L1 `transfer` pair):** Total `50.000 HIVE` (`50_000` raw) to prevent zero-cost squatting by reward-epoch witnesses while still funding indexers:
+  1. **Burn half:** Send `25.000 HIVE` (`25_000` raw) to `@null` with memo `hivedex:reserve-burn:<SYMBOL>`.
+  2. **Reward half:** Send `25.000 HIVE` (`25_000` raw) to the current epoch's deterministic **Indexer Reward Recipient** (or previous epoch's recipient within the 20-block epoch-rollover grace window, or `@null` during bootstrap) with memo `hivedex:reserve:<SYMBOL>`.
+  Reserves `<SYMBOL>` for `from` for `1_000` blocks. All 3 ops (`reserve-burn`, `reserve`, `token.create`) can be batched in a single Hive L1 transaction.
 - **`token.create` (`custom_json`):** Consumes sender's active reservation for `symbol`. Immutable fields: `precision`, `max_supply`, `mintable`, `mode` (`"standard"` | `"l1_backed"`).
-  - If `mode == "l1_backed"`: requires `backing_asset` (`"HIVE"` | `"HBD"`), `vault_account`, `withdraw_fee_bps` (`0..=100`); forces `precision = 3`, `mintable = false`.
+  - If `mode == "l1_backed"`: requires `backing_asset` (`"HIVE"` | `"HBD"`), `vault_account == sender` (and `!= "null"`), `withdraw_fee_bps` (`0..=100`); forces `precision = 3`, `mintable = false`, `max_supply = MAX_SUPPLY_CAP`.
 - **`token.issue` (`custom_json`):** Issuer mints `amount` to `to` (`mode == "standard"`, `mintable == true`, `supply + amount <= max_supply`).
-- **`token.renounce_mint` (`custom_json`):** Irreversibly sets `mintable = false`.
+- **`token.renounce_mint` (`custom_json`):** Irreversibly sets `mintable = false` (rejects if already `false`).
 - **`token.transfer` (`custom_json`):** Moves `amount` of `symbol` from `sender` to `to` (optional `memo <= 256` bytes).
-- **`token.burn` (`custom_json`):** Burns `amount` of `symbol` from `sender` (optional `memo <= 256` bytes). For `l1_backed` tokens, deducts `withdraw_fee_bps` (credited to `vault_account` on L2) and enqueues an indexed `WithdrawalRecord { burn_id, account, symbol, net_l1_amount, memo, block_num, status: Pending }`.
-- **`token.set_meta` (`custom_json`):** Issuer updates bounded display metadata (`name`, `icon_url`, `website`, `description`).
+- **`token.burn` (`custom_json`):** Burns `amount` of `symbol` from `sender` (optional `memo <= 256` bytes). For `l1_backed` tokens, requires `amount >= 1.000` (`1_000` raw), waives fee if `sender == vault_account` (otherwise deducts `withdraw_fee_bps` credited to `vault_account` on L2), and enqueues an indexed `WithdrawalRecord`.
+- **`token.set_meta` (`custom_json`):** Issuer updates bounded display metadata (`name`, `icon_url`, `website`, `description`), subject to a `100`-block cooldown between updates.
 
 ### 3.2 AMM Liquidity Pools (`x * y = k`)
-Canonical pool ID: `<token_a>:<token_b>` where `token_a < token_b` lexicographically (one pool per unordered pair).
+Canonical pool ID: `<token_a>:<token_b>:<total_fee_bps>` where `token_a < token_b` lexicographically (one pool per unordered pair per fee tier, preventing 100 bps fee-tier squatting).
 Allowed `total_fee_bps` tiers: `10` (0.10%), `50` (0.50%), `100` (1.00%).
 
 - **`pool.create`:** Seeds `(amount_a, amount_b)` into a new pool. Computes `lp = isqrt(amount_a * amount_b)`. Requires `lp > 1_000`. Locks `MINIMUM_LIQUIDITY = 1_000` LP units permanently to `@null`; credits `lp - 1_000` to `sender`.
@@ -60,24 +64,25 @@ Allowed `total_fee_bps` tiers: `10` (0.10%), `50` (0.50%), `100` (1.00%).
   - If any hop fails or `final_out < min_out`, the entire op reverts with zero balance change and zero fee.
 
 ### 3.3 Native L1 HIVE / HBD Orderbook (Zero-Custody Claim-Lock)
-- **`order.create` (`custom_json`):** Seller locks `sell_amount` of L2 `token`, asking for `want_asset` (`"HIVE"` | `"HBD"`), `want_amount` (raw L1 units), `min_fill_l1` (`>= 1_000`, default `1_000` = `1.000`), `expiry_block`.
+- **`order.create` (`custom_json`):** Seller locks `sell_amount` of L2 `token`, asking for `want_asset` (`"HIVE"` | `"HBD"`), `want_amount` (raw L1 units), `min_fill_l1` (`>= 1_000`, default `1_000` = `1.000`), `expiry_block` (max TTL `864_000` blocks ≈ 30 days; max `50` simultaneous open orders per account).
 - **`order.cancel` (`custom_json`):** Unlocks all unclaimed tokens remaining on `order_id` and marks order closed.
-- **Claim Lock (L1 `transfer` to `@null`):** Burn `0.001 HIVE` or `0.001 HBD` (`1` raw unit) to `@null` with memo `hivedex:claim:<order_id>:<l1_amount>[:<fee_to>]`. Reserves `token_amount = floor(l1_amount * sell_total / want_total)` exclusively for `from` until `expires_block = block_num + 60` (~3 minutes).
+- **Claim Lock (L1 `transfer` to `@null`):** Burn `max(0.010, ceil(l1_amount * 10 / 10_000))` (at least `0.010` or `0.10%` of `l1_amount`) in `order.want_asset` to `@null` with memo `hivedex:claim:<order_id>:<l1_amount>[:<fee_to>]`. Requires `>= 30` blocks before `order.expiry_block` and forbids partial claims that strand dust `< min_fill_l1`. Reserves `token_amount = floor(l1_amount * sell_total / want_total)` exclusively for `from` until `expires_block = min(block_num + 60, order.expiry_block)`.
 - **Order Fill (L1 `transfer` to `order.seller`):** Buyer sends exact `<l1_amount>` in `order.want_asset` directly to `order.seller` with memo `hivedex:fill:<claim_id>` on or before `claim.expires_block`. Atomically releases `token_amount` to `buyer` (if `fee_to` is set and `!= buyer && != seller`, credits `25 bps` of `token_amount` to `fee_to`).
-- **Auto-Expiry:** Processed deterministically at the start of every block; expired unpaid claims return tokens to the parent order (or to `seller` if the order has expired/closed).
+- **Auto-Expiry:** Processed deterministically via O(K) indexed expiry tables (capped at `500` expiries/block) at the start of every block; expired unpaid claims return tokens to the parent order (or to `seller` if the order has expired/closed).
 
 ### 3.4 L1-Backed Vault Triggers (`mode == "l1_backed"`)
-- **Auto Peg-In (L1 `transfer` to `vault_account`):** Matching `backing_asset` with memo `""`, `"hivedex:peg"`, or `"hivedex:peg:<recipient>"` mints `amount` 1:1 to recipient (or `from`) and increments `vault.tracked_l1_balance`. Memo `"hivedex:refill"` adds reserve without minting.
-- **Withdraw Fulfilled (L1 `transfer` from `vault_account`):** Memo `"hivedex:withdraw:<burn_id>"` matching a pending withdrawal marks it `Fulfilled` and records payout latency.
-- **Solvency Watch:** Every L1 outflow from `vault_account` in `backing_asset` decrements `vault.tracked_l1_balance`. `solvent = tracked_l1_balance >= l2_supply + pending_withdrawals`.
+- **Auto Peg-In (L1 `transfer` to `vault_account`):** Matching `backing_asset` with memo `""`, `"hivedex:peg"`, or `"hivedex:peg:<recipient>"` mints `amount` 1:1 to recipient (or `from`) and increments `vault.tracked_l1_balance`. Memo `"hivedex:refill"` adds reserve without minting. Other memos increment `tracked_l1_balance` and emit `vault.unmatched_deposit`.
+- **Withdraw Fulfilled (L1 `transfer` from `vault_account`):** Memo `"hivedex:withdraw:<burn_id>"` matching a pending withdrawal with `tr.to == withdrawal.account` and `tr.amount_raw >= withdrawal.net_l1_amount` marks it `Fulfilled` and records payout latency.
+- **Solvency Watch:** Every L1 outflow from `vault_account` in `backing_asset` decrements `vault.tracked_l1_balance` (including vault-to-vault transfers). `solvent = tracked_l1_balance >= l2_supply + pending_withdrawals`.
 
 ### 3.5 Indexer Heartbeats, Discovery & Rewards
-- **`node.heartbeat` (`custom_json`, posting key):** `{ "op": "node.heartbeat", "block": N, "state_root": "<hex>", "rpc_url": "https://..." }`. At most 1 accepted per account per epoch (`1_200` blocks ≈ 1 hour). Requires `block` within the last `100` blocks and `state_root == canonical_state_root[N]`.
+- **`node.heartbeat` (`custom_json`, posting key):** `{ "op": "node.heartbeat", "block": N, "state_root": "<hex>", "rpc_url": "https://..." }`. Restricted to active Hive L1 witnesses (`block.witness` within last 14 days). At most 1 accepted per account per epoch (`1_200` blocks ≈ 1 hour). Requires `block` within the last `100` blocks, `rpc_url` starting with `https://`, and `state_root == canonical_state_root[N]`.
 - **Sybil-Proof Eligibility:** Accounts that produced `>= 1` Hive L1 block (`block.witness`) in the last `14` days (`403_200` blocks) AND posted `>= 24` valid `node.heartbeat`s in the rolling `7`-day window (`168` epochs).
-- **Deterministic Epoch Recipient:** At every epoch boundary (`block_num % 1_200 == 0`), deterministically selects the epoch's recipient via `blake3(block_id || "hivedex-indexer-reward")` weighted by rolling 7-day valid heartbeat count. Falls back to `@null` when no indexer is eligible yet.
+- **Deterministic Epoch Recipient:** At every epoch boundary (`block_num % 1_200 == 0`), deterministically selects the epoch's recipient via `blake3(recent_21_block_ids || "hivedex-indexer-reward")` weighted by rolling 7-day valid heartbeat count, and grants a `20`-block grace window for the previous epoch's recipient. Falls back to `@null` when no indexer is eligible yet.
 
-## 4. State Root & Upgrades
+## 4. State Root, Pruning & Upgrades
 
-- **Rolling `state_root`:** `blake3(prev_state_root || block_num_be || canonical_mutations_bytes)`.
-- **Full Checkpoint Root:** Every `1_000` blocks, Blake3 over sorted table entries.
+- **Rolling `state_root`:** `blake3(prev_state_root || block_num_be || canonical_mutations_bytes)`. Historical roots are served via `GET /v1/state-root/{block}` for multi-node quorum consensus verification.
+- **Full Checkpoint Root:** Every `1_000` blocks, framed streaming Blake3 over all sorted consensus tables (including `WITNESS_LAST_BLOCK` and consensus `META`).
+- **History Pruning:** Non-consensus `EVENTS` and `TX_RESULTS` are pruned after 7 days (`201_600` blocks) to keep disk usage bounded.
 - **Upgrades:** Consensus changes activate strictly at hardcoded future Hive block heights (`block_num >= V2_ACTIVATION_BLOCK`).

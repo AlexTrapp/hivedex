@@ -2,20 +2,21 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use thiserror::Error;
 
-use crate::constants::MAX_MEMO_BYTES;
+use crate::constants::{ALLOWED_FEE_TIERS, MAX_MEMO_BYTES};
 
+/// Bounded error variants that never echo raw untrusted attacker payloads into persisted storage.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ProtocolError {
-    #[error("invalid hive account name: {0}")]
-    InvalidAccount(String),
-    #[error("invalid token symbol: {0}")]
-    InvalidSymbol(String),
-    #[error("invalid pool id: {0}")]
-    InvalidPoolId(String),
-    #[error("invalid amount: {0}")]
-    InvalidAmount(String),
+    #[error("invalid hive account name")]
+    InvalidAccount,
+    #[error("invalid token symbol")]
+    InvalidSymbol,
+    #[error("invalid pool id")]
+    InvalidPoolId,
+    #[error("invalid amount")]
+    InvalidAmount,
     #[error("invalid payload: {0}")]
-    InvalidPayload(String),
+    InvalidPayload(&'static str),
     #[error("math overflow")]
     Overflow,
     #[error("division by zero")]
@@ -38,7 +39,7 @@ pub mod u128_str {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
         let s = String::deserialize(d)?;
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        if s.is_empty() || s.len() > 39 || !s.bytes().all(|b| b.is_ascii_digit()) {
             return Err(serde::de::Error::custom("expected base-10 unsigned integer string"));
         }
         s.parse::<u128>().map_err(serde::de::Error::custom)
@@ -60,7 +61,7 @@ pub mod opt_u128_str {
         match opt {
             None => Ok(None),
             Some(s) => {
-                if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                if s.is_empty() || s.len() > 39 || !s.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(serde::de::Error::custom("expected base-10 unsigned integer string"));
                 }
                 s.parse::<u128>().map(Some).map_err(serde::de::Error::custom)
@@ -76,26 +77,26 @@ pub struct AccountName(String);
 impl AccountName {
     pub fn parse(raw: &str) -> Result<Self, ProtocolError> {
         if raw.len() < 3 || raw.len() > 16 {
-            return Err(ProtocolError::InvalidAccount(raw.to_string()));
+            return Err(ProtocolError::InvalidAccount);
         }
         for seg in raw.split('.') {
             if seg.len() < 3 {
-                return Err(ProtocolError::InvalidAccount(raw.to_string()));
+                return Err(ProtocolError::InvalidAccount);
             }
             let bytes = seg.as_bytes();
             if !bytes[0].is_ascii_lowercase() {
-                return Err(ProtocolError::InvalidAccount(raw.to_string()));
+                return Err(ProtocolError::InvalidAccount);
             }
             if !(bytes[bytes.len() - 1].is_ascii_lowercase()
                 || bytes[bytes.len() - 1].is_ascii_digit())
             {
-                return Err(ProtocolError::InvalidAccount(raw.to_string()));
+                return Err(ProtocolError::InvalidAccount);
             }
             if !bytes
                 .iter()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
             {
-                return Err(ProtocolError::InvalidAccount(raw.to_string()));
+                return Err(ProtocolError::InvalidAccount);
             }
         }
         Ok(Self(raw.to_string()))
@@ -127,16 +128,16 @@ impl Symbol {
     pub fn parse(raw: &str) -> Result<Self, ProtocolError> {
         let bytes = raw.as_bytes();
         if bytes.len() < 2 || bytes.len() > 10 {
-            return Err(ProtocolError::InvalidSymbol(raw.to_string()));
+            return Err(ProtocolError::InvalidSymbol);
         }
         if !bytes[0].is_ascii_uppercase() {
-            return Err(ProtocolError::InvalidSymbol(raw.to_string()));
+            return Err(ProtocolError::InvalidSymbol);
         }
         if !bytes
             .iter()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
         {
-            return Err(ProtocolError::InvalidSymbol(raw.to_string()));
+            return Err(ProtocolError::InvalidSymbol);
         }
         Ok(Self(raw.to_string()))
     }
@@ -159,25 +160,30 @@ impl<'de> Deserialize<'de> for Symbol {
     }
 }
 
-/// Canonical AMM pool identifier `<token_a>:<token_b>` with `token_a < token_b`.
+/// Canonical AMM pool identifier `<token_a>:<token_b>:<total_fee_bps>` with `token_a < token_b`.
+/// Including `total_fee_bps` prevents 100 bps fee-tier squatting on any token pair.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct PoolId(String);
 
 impl PoolId {
-    pub fn canonical(a: &Symbol, b: &Symbol) -> Result<(Self, Symbol, Symbol, bool), ProtocolError> {
-        if a == b {
-            return Err(ProtocolError::InvalidPoolId("identical tokens".into()));
+    pub fn canonical(
+        a: &Symbol,
+        b: &Symbol,
+        total_fee_bps: u16,
+    ) -> Result<(Self, Symbol, Symbol, bool), ProtocolError> {
+        if a == b || !ALLOWED_FEE_TIERS.contains(&total_fee_bps) {
+            return Err(ProtocolError::InvalidPoolId);
         }
         if a < b {
             Ok((
-                Self(format!("{}:{}", a.as_str(), b.as_str())),
+                Self(format!("{}:{}:{}", a.as_str(), b.as_str(), total_fee_bps)),
                 a.clone(),
                 b.clone(),
                 false,
             ))
         } else {
             Ok((
-                Self(format!("{}:{}", b.as_str(), a.as_str())),
+                Self(format!("{}:{}:{}", b.as_str(), a.as_str(), total_fee_bps)),
                 b.clone(),
                 a.clone(),
                 true,
@@ -187,21 +193,19 @@ impl PoolId {
 
     pub fn parse(raw: &str) -> Result<Self, ProtocolError> {
         let mut parts = raw.split(':');
-        let a = parts
-            .next()
-            .ok_or_else(|| ProtocolError::InvalidPoolId(raw.to_string()))?;
-        let b = parts
-            .next()
-            .ok_or_else(|| ProtocolError::InvalidPoolId(raw.to_string()))?;
+        let a = parts.next().ok_or(ProtocolError::InvalidPoolId)?;
+        let b = parts.next().ok_or(ProtocolError::InvalidPoolId)?;
+        let fee_str = parts.next().ok_or(ProtocolError::InvalidPoolId)?;
         if parts.next().is_some() {
-            return Err(ProtocolError::InvalidPoolId(raw.to_string()));
+            return Err(ProtocolError::InvalidPoolId);
         }
         let sa = Symbol::parse(a)?;
         let sb = Symbol::parse(b)?;
-        if sa >= sb {
-            return Err(ProtocolError::InvalidPoolId(raw.to_string()));
+        let fee: u16 = fee_str.parse().map_err(|_| ProtocolError::InvalidPoolId)?;
+        if sa >= sb || !ALLOWED_FEE_TIERS.contains(&fee) {
+            return Err(ProtocolError::InvalidPoolId);
         }
-        Ok(Self(format!("{}:{}", sa.as_str(), sb.as_str())))
+        Ok(Self(format!("{}:{}:{}", sa.as_str(), sb.as_str(), fee)))
     }
 
     pub fn as_str(&self) -> &str {
@@ -242,7 +246,7 @@ impl L1Asset {
         match s {
             "HIVE" => Ok(L1Asset::Hive),
             "HBD" => Ok(L1Asset::Hbd),
-            _ => Err(ProtocolError::InvalidAmount(format!("unsupported L1 asset: {s}"))),
+            _ => Err(ProtocolError::InvalidAmount),
         }
     }
 }
@@ -256,28 +260,22 @@ impl fmt::Display for L1Asset {
 /// Parse a Hive L1 amount string such as `"50.000 HIVE"` or `"1.250 HBD"` into `(raw_u128, L1Asset)`.
 pub fn parse_hive_l1_amount(raw: &str) -> Result<(u128, L1Asset), ProtocolError> {
     let mut parts = raw.split_whitespace();
-    let num = parts
-        .next()
-        .ok_or_else(|| ProtocolError::InvalidAmount(raw.to_string()))?;
-    let asset_str = parts
-        .next()
-        .ok_or_else(|| ProtocolError::InvalidAmount(raw.to_string()))?;
+    let num = parts.next().ok_or(ProtocolError::InvalidAmount)?;
+    let asset_str = parts.next().ok_or(ProtocolError::InvalidAmount)?;
     if parts.next().is_some() {
-        return Err(ProtocolError::InvalidAmount(raw.to_string()));
+        return Err(ProtocolError::InvalidAmount);
     }
     let asset = L1Asset::parse_str(asset_str)?;
-    let (whole, frac) = num
-        .split_once('.')
-        .ok_or_else(|| ProtocolError::InvalidAmount(raw.to_string()))?;
-    if frac.len() != 3 || !whole.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(ProtocolError::InvalidAmount(raw.to_string()));
+    let (whole, frac) = num.split_once('.').ok_or(ProtocolError::InvalidAmount)?;
+    if frac.len() != 3
+        || whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(ProtocolError::InvalidAmount);
     }
-    let w: u128 = whole
-        .parse()
-        .map_err(|_| ProtocolError::InvalidAmount(raw.to_string()))?;
-    let f: u128 = frac
-        .parse()
-        .map_err(|_| ProtocolError::InvalidAmount(raw.to_string()))?;
+    let w: u128 = whole.parse().map_err(|_| ProtocolError::InvalidAmount)?;
+    let f: u128 = frac.parse().map_err(|_| ProtocolError::InvalidAmount)?;
     let total = w
         .checked_mul(1_000)
         .and_then(|v| v.checked_add(f))
@@ -311,7 +309,7 @@ impl TokenMetadata {
             || self.website.len() > 256
             || self.description.len() > 512
         {
-            return Err(ProtocolError::InvalidPayload("token metadata exceeds max length".into()));
+            return Err(ProtocolError::InvalidPayload("token metadata exceeds max length"));
         }
         Ok(())
     }
@@ -320,17 +318,18 @@ impl TokenMetadata {
 pub fn validate_opt_memo(memo: &Option<String>) -> Result<(), ProtocolError> {
     if let Some(m) = memo {
         if m.len() > MAX_MEMO_BYTES {
-            return Err(ProtocolError::InvalidPayload("memo exceeds 256 bytes".into()));
+            return Err(ProtocolError::InvalidPayload("memo exceeds 256 bytes"));
         }
     }
     Ok(())
 }
 
-/// Decoded Hive L1 block containing only fields relevant to HiveDEX.
+/// Decoded Hive L1 block containing consensus-verified header fields and relevant operations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HiveBlock {
     pub block_num: u64,
     pub block_id: String,
+    pub previous: String,
     pub timestamp: String,
     pub witness: String,
     pub transactions: Vec<HiveTransaction>,

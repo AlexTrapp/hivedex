@@ -1,4 +1,13 @@
 # Replace `:80` with your domain (e.g. `rpc.hive-swap.com`) for automatic Let's Encrypt HTTPS.
 :80 {
+    request_body {
+        max_size 64KB
+    }
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
     reverse_proxy hivedexd:8080
 }

@@ -3,8 +3,17 @@
     "transfer",
     {
       "from": "alice",
+      "to": "null",
+      "amount": "25.000 HIVE",
+      "memo": "hivedex:reserve-burn:PIZZA"
+    }
+  ],
+  [
+    "transfer",
+    {
+      "from": "alice",
       "to": "witness1",
-      "amount": "50.000 HIVE",
+      "amount": "25.000 HIVE",
       "memo": "hivedex:reserve:PIZZA"
     }
   ],
@@ -22,9 +31,18 @@
   [
     "transfer",
     {
-      "from": "vaultops",
+      "from": "hivevault",
       "to": "null",
-      "amount": "50.000 HIVE",
+      "amount": "25.000 HIVE",
+      "memo": "hivedex:reserve-burn:WHIVE"
+    }
+  ],
+  [
+    "transfer",
+    {
+      "from": "hivevault",
+      "to": "null",
+      "amount": "25.000 HIVE",
       "memo": "hivedex:reserve:WHIVE"
     }
   ],
@@ -33,7 +51,7 @@
     {
       "id": "hivedex",
       "required_auths": [
-        "vaultops"
+        "hivevault"
       ],
       "required_posting_auths": [],
       "json": "{\"op\":\"token.create\",\"symbol\":\"WHIVE\",\"precision\":3,\"max_supply\":\"100000000000\",\"mintable\":false,\"mode\":\"l1_backed\",\"backing_asset\":\"HIVE\",\"vault_account\":\"hivevault\",\"withdraw_fee_bps\":10}"
@@ -102,7 +120,7 @@
         "alice"
       ],
       "required_posting_auths": [],
-      "json": "{\"op\":\"pool.add_liquidity\",\"pool_id\":\"PIZZA:WHIVE\",\"amount_a_desired\":\"5000\",\"amount_b_desired\":\"5000\",\"min_a\":\"4900\",\"min_b\":\"4900\",\"max_block\":95000200}"
+      "json": "{\"op\":\"pool.add_liquidity\",\"pool_id\":\"PIZZA:WHIVE:50\",\"amount_a_desired\":\"5000\",\"amount_b_desired\":\"5000\",\"min_a\":\"4900\",\"min_b\":\"4900\",\"max_block\":95000200}"
     }
   ],
   [
@@ -113,7 +131,7 @@
         "alice"
       ],
       "required_posting_auths": [],
-      "json": "{\"op\":\"pool.remove_liquidity\",\"pool_id\":\"PIZZA:WHIVE\",\"lp_shares\":\"1000\",\"min_a\":\"1\",\"min_b\":\"1\",\"max_block\":95000200}"
+      "json": "{\"op\":\"pool.remove_liquidity\",\"pool_id\":\"PIZZA:WHIVE:50\",\"lp_shares\":\"1000\",\"min_a\":\"1\",\"min_b\":\"1\",\"max_block\":95000200}"
     }
   ],
   [
@@ -124,7 +142,7 @@
         "bob"
       ],
       "required_posting_auths": [],
-      "json": "{\"op\":\"pool.swap\",\"route\":[\"PIZZA:WHIVE\"],\"token_in\":\"WHIVE\",\"amount_in\":\"10000\",\"min_out\":\"9000\",\"max_block\":95000200,\"fee_to\":\"hive-swap-fees\"}"
+      "json": "{\"op\":\"pool.swap\",\"route\":[\"PIZZA:WHIVE:50\"],\"token_in\":\"WHIVE\",\"amount_in\":\"10000\",\"min_out\":\"9000\",\"max_block\":95000200,\"fee_to\":\"hive-swap-fees\"}"
     }
   ],
   [
@@ -154,7 +172,7 @@
     {
       "from": "bob",
       "to": "null",
-      "amount": "0.001 HBD",
+      "amount": "0.025 HBD",
       "memo": "hivedex:claim:1:25000:hive-swap-fees"
     }
   ],

@@ -3,7 +3,7 @@
 
 use ruint::aliases::U256;
 
-use crate::constants::{BPS_DENOM, MINIMUM_LIQUIDITY};
+use crate::constants::{BPS_DENOM, CLAIM_BURN_BPS, MINIMUM_LIQUIDITY, MIN_CLAIM_BURN_RAW};
 use crate::types::ProtocolError;
 
 #[inline]
@@ -111,23 +111,23 @@ pub fn compute_add_liquidity(
         return Err(ProtocolError::ZeroAmount);
     }
 
-    // Quote optimal B for desired A: ceil so pool never gets diluted
-    let b_optimal = try_to_u128(floor_div(
+    // Compare b_optimal in U256 before narrowing to u128 so skewed pools never spuriously overflow.
+    let b_optimal_u256 = floor_div(
         to_u256(amount_a_desired) * to_u256(reserve_b),
         to_u256(reserve_a),
-    )?)?;
+    )?;
 
-    let (used_a, used_b) = if b_optimal <= amount_b_desired && b_optimal > 0 {
-        (amount_a_desired, b_optimal)
+    let (used_a, used_b) = if b_optimal_u256 <= to_u256(amount_b_desired) && !b_optimal_u256.is_zero() {
+        (amount_a_desired, try_to_u128(b_optimal_u256)?)
     } else {
-        let a_optimal = try_to_u128(floor_div(
+        let a_optimal_u256 = floor_div(
             to_u256(amount_b_desired) * to_u256(reserve_a),
             to_u256(reserve_b),
-        )?)?;
-        if a_optimal > amount_a_desired || a_optimal == 0 {
+        )?;
+        if a_optimal_u256 > to_u256(amount_a_desired) || a_optimal_u256.is_zero() {
             return Err(ProtocolError::InsufficientLiquidity);
         }
-        (a_optimal, amount_b_desired)
+        (try_to_u128(a_optimal_u256)?, amount_b_desired)
     };
 
     if used_a < min_a || used_b < min_b {
@@ -264,4 +264,10 @@ pub fn compute_order_token_amount(
         return Err(ProtocolError::InsufficientOutput);
     }
     Ok(tokens)
+}
+
+/// Anti-griefing claim burn: `max(MIN_CLAIM_BURN_RAW, ceil(l1_amount * CLAIM_BURN_BPS / 10_000))`.
+pub fn compute_required_claim_burn(l1_amount: u128) -> Result<u128, ProtocolError> {
+    let scaled = compute_bps_ceil(l1_amount, CLAIM_BURN_BPS)?;
+    Ok(scaled.max(MIN_CLAIM_BURN_RAW))
 }

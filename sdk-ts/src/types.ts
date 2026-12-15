@@ -1,6 +1,9 @@
 export const HIVEDEX_PROTOCOL_ID = 'hivedex';
-export const HIVEDEX_RESERVE_HIVE_RAW = '50000'; // 50.000 HIVE
-export const HIVEDEX_CLAIM_BURN_RAW = '1'; // 0.001 HIVE or HBD
+export const HIVEDEX_RESERVE_HIVE_RAW = '50000'; // 50.000 HIVE total
+export const HIVEDEX_RESERVE_BURN_HIVE_RAW = '25000'; // 25.000 HIVE burned to @null
+export const HIVEDEX_RESERVE_REWARD_HIVE_RAW = '25000'; // 25.000 HIVE paid to epoch witness indexer
+export const HIVEDEX_MIN_CLAIM_BURN_RAW = '10'; // 0.010 HIVE or HBD minimum
+export const HIVEDEX_CLAIM_BURN_BPS = 10; // 0.10% of l1_amount
 export const HIVEDEX_ALLOWED_FEE_TIERS = [10, 50, 100] as const;
 
 export type FeeTierBps = (typeof HIVEDEX_ALLOWED_FEE_TIERS)[number];
@@ -23,6 +26,7 @@ export interface TokenRecord {
   mintable: boolean;
   mode: TokenMode;
   created_block: number;
+  last_meta_block?: number;
   metadata: TokenMetadata;
 }
 
@@ -126,7 +130,11 @@ export interface RewardRecipientInfo {
   epoch_start_block: number;
   epoch_end_block: number;
   recipient: string;
+  prev_recipient: string | null;
+  prev_recipient_grace_until: number;
   reserve_fee_hive_raw: string;
+  reserve_burn_hive_raw: string;
+  reserve_reward_hive_raw: string;
   total_hive_distributed: string;
 }
 

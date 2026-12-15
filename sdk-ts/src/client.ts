@@ -14,6 +14,7 @@ import {
 
 export interface ConsensusCheck {
   agreed: boolean;
+  commonBlock?: number;
   checkedNodes: Array<{
     url: string;
     synced_block: number;
@@ -37,7 +38,7 @@ export class HiveDexClient {
     return [...this.nodes];
   }
 
-  private async getJson<T>(path: string): Promise<T> {
+  private async getJson<T>(path: string, noStore = false): Promise<T> {
     let lastError: unknown;
     const n = this.nodes.length;
     for (let i = 0; i < n; i++) {
@@ -46,6 +47,7 @@ export class HiveDexClient {
       try {
         const res = await fetch(`${base}${path}`, {
           headers: { Accept: 'application/json' },
+          ...(noStore ? { cache: 'no-store' as const } : {}),
         });
         const body = (await res.json()) as { ok?: boolean; error?: { code: string; message: string } } & T;
         if (!res.ok || body.ok === false) {
@@ -69,7 +71,11 @@ export class HiveDexClient {
   }
 
   async getStatus(): Promise<NodeStatus> {
-    return this.getJson<NodeStatus>('/v1/status');
+    return this.getJson<NodeStatus>('/v1/status', true);
+  }
+
+  async getStateRootAt(block: number): Promise<{ block: number; state_root: string }> {
+    return this.getJson<{ block: number; state_root: string }>(`/v1/state-root/${block}`, true);
   }
 
   async getTokens(): Promise<TokenRecord[]> {
@@ -78,7 +84,7 @@ export class HiveDexClient {
   }
 
   async getBalances(account: string): Promise<AccountBalances> {
-    return this.getJson<AccountBalances>(`/v1/balances/${encodeURIComponent(account)}`);
+    return this.getJson<AccountBalances>(`/v1/balances/${encodeURIComponent(account)}`, true);
   }
 
   async getPools(): Promise<PoolRecord[]> {
@@ -98,7 +104,7 @@ export class HiveDexClient {
       amount: params.amountRaw,
     });
     if (params.feeTo) qs.set('fee_to', params.feeTo);
-    const res = await this.getJson<{ quote: SwapQuote }>(`/v1/quote?${qs.toString()}`);
+    const res = await this.getJson<{ quote: SwapQuote }>(`/v1/quote?${qs.toString()}`, true);
     return res.quote;
   }
 
@@ -112,7 +118,7 @@ export class HiveDexClient {
     if (params?.asset) qs.set('asset', params.asset);
     if (params?.status) qs.set('status', params.status);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return this.getJson<{ orders: OrderRecord[]; active_claims: ClaimRecord[] }>(`/v1/orders${suffix}`);
+    return this.getJson<{ orders: OrderRecord[]; active_claims: ClaimRecord[] }>(`/v1/orders${suffix}`, true);
   }
 
   async getVaults(): Promise<VaultSummary[]> {
@@ -126,17 +132,21 @@ export class HiveDexClient {
   }
 
   async getRewardRecipient(): Promise<RewardRecipientInfo> {
-    return this.getJson<RewardRecipientInfo>('/v1/rewards/recipient');
+    return this.getJson<RewardRecipientInfo>('/v1/rewards/recipient', true);
   }
 
-  /** Cross-check `state_root` across all configured RPC nodes at the same synced block. */
+  /**
+   * Cross-check `state_root` across >= 2 configured RPC nodes at their common height
+   * `min(synced_block)` using `/v1/state-root/{block}`.
+   */
   async verifyConsensus(): Promise<ConsensusCheck> {
     const results = await Promise.all(
       this.nodes.map(async (url) => {
         try {
-          const res = await fetch(`${url}/v1/status`);
+          const res = await fetch(`${url}/v1/status`, { cache: 'no-store' });
           if (!res.ok) return null;
           const s = (await res.json()) as NodeStatus;
+          if (typeof s.synced_block !== 'number' || typeof s.state_root !== 'string') return null;
           return { url, synced_block: s.synced_block, state_root: s.state_root };
         } catch {
           return null;
@@ -144,28 +154,47 @@ export class HiveDexClient {
       }),
     );
     const checked = results.filter((x): x is NonNullable<typeof x> => x !== null);
-    if (checked.length <= 1) {
-      return { agreed: checked.length === 1, checkedNodes: checked };
+    if (checked.length < 2) {
+      return {
+        agreed: false,
+        checkedNodes: checked,
+        disagreementReason: 'Quorum requires at least 2 reachable RPC nodes',
+      };
     }
-    // Check agreement among any nodes reporting the exact same block height.
-    const byBlock = new Map<number, Set<string>>();
-    for (const c of checked) {
-      let set = byBlock.get(c.synced_block);
-      if (!set) {
-        set = new Set();
-        byBlock.set(c.synced_block, set);
-      }
-      set.add(c.state_root);
+
+    const commonBlock = Math.min(...checked.map((c) => c.synced_block));
+    const rootsAtCommon = await Promise.all(
+      checked.map(async (c) => {
+        if (c.synced_block === commonBlock) return c.state_root;
+        try {
+          const res = await fetch(`${c.url}/v1/state-root/${commonBlock}`, { cache: 'no-store' });
+          if (!res.ok) return null;
+          const body = (await res.json()) as { state_root?: string };
+          return typeof body.state_root === 'string' ? body.state_root : null;
+        } catch {
+          return null;
+        }
+      }),
+    );
+
+    const validRoots = rootsAtCommon.filter((r): r is string => r !== null);
+    if (validRoots.length < 2) {
+      return {
+        agreed: false,
+        commonBlock,
+        checkedNodes: checked,
+        disagreementReason: `Unable to fetch common state_root at block ${commonBlock} from >= 2 nodes`,
+      };
     }
-    for (const [block, roots] of byBlock.entries()) {
-      if (roots.size > 1) {
-        return {
-          agreed: false,
-          checkedNodes: checked,
-          disagreementReason: `State root divergence at block ${block}`,
-        };
-      }
+    const distinct = new Set(validRoots);
+    if (distinct.size > 1) {
+      return {
+        agreed: false,
+        commonBlock,
+        checkedNodes: checked,
+        disagreementReason: `State root divergence at block ${commonBlock}`,
+      };
     }
-    return { agreed: true, checkedNodes: checked };
+    return { agreed: true, commonBlock, checkedNodes: checked };
   }
 }

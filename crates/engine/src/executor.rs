@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -10,6 +11,9 @@ use thiserror::Error;
 use crate::state::*;
 use crate::store::*;
 
+const MAX_EVENT_SCAN: usize = 2_000;
+const MAX_ERROR_LEN: usize = 128;
+
 #[derive(Debug, Error)]
 pub enum EngineError {
     #[error("storage error: {0}")]
@@ -18,6 +22,12 @@ pub enum EngineError {
     Protocol(#[from] ProtocolError),
     #[error("non-contiguous block: expected {expected}, got {got}")]
     NonContiguousBlock { expected: u64, got: u64 },
+    #[error("broken block hash chain at block {block_num}")]
+    BrokenHashChain { block_num: u64 },
+    #[error("genesis block mismatch: db has {db_genesis}, cli requested {cli_genesis}")]
+    GenesisMismatch { db_genesis: u64, cli_genesis: u64 },
+    #[error("genesis_block must be > 0 when initializing a new database")]
+    InvalidGenesisBlock,
     #[error("execution rejected: {0}")]
     Rejected(String),
 }
@@ -53,6 +63,31 @@ impl From<redb::CommitError> for EngineError {
     }
 }
 
+/// Zero-allocation streaming adapter from `serde_json::to_writer` into `blake3::Hasher`.
+struct Blake3Writer<'a>(&'a mut blake3::Hasher);
+
+impl io::Write for Blake3Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn truncate_err(msg: &str) -> String {
+    if msg.len() <= MAX_ERROR_LEN {
+        msg.to_string()
+    } else {
+        let mut end = MAX_ERROR_LEN;
+        while !msg.is_char_boundary(end) {
+            end -= 1;
+        }
+        msg[..end].to_string()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BlockSummary {
     pub block_num: u64,
@@ -65,21 +100,67 @@ pub struct BlockSummary {
 struct OpMutations {
     balances: BTreeMap<String, u128>,
     lp_shares: BTreeMap<String, u128>,
+    lp_shares_by_account: BTreeMap<String, u128>,
     tokens: BTreeMap<String, TokenRecord>,
+    reserve_burns_set: BTreeMap<String, u64>,
+    reserve_burns_del: BTreeSet<String>,
     reservations_set: BTreeMap<String, ReservationRecord>,
     reservations_del: BTreeSet<String>,
     pools: BTreeMap<String, PoolRecord>,
     orders: BTreeMap<u64, OrderRecord>,
+    open_orders_expiry_add: BTreeSet<(u64, u64)>,
+    open_orders_expiry_del: BTreeSet<(u64, u64)>,
+    account_open_orders: BTreeMap<String, u64>,
     claims: BTreeMap<u64, ClaimRecord>,
+    active_claims_expiry_add: BTreeSet<(u64, u64)>,
+    active_claims_expiry_del: BTreeSet<(u64, u64)>,
     vaults: BTreeMap<String, VaultRecord>,
     vault_account_links: BTreeMap<String, String>,
     withdrawals: BTreeMap<u64, WithdrawalRecord>,
-    indexers: BTreeMap<String, IndexerRecord>,
+    indexers_set: BTreeMap<String, IndexerRecord>,
+    indexers_del: BTreeSet<String>,
     reward_state: Option<RewardEpochState>,
     next_order_id: Option<u64>,
     next_claim_id: Option<u64>,
     next_burn_id: Option<u64>,
     events: Vec<(String, String, serde_json::Value)>,
+}
+
+impl OpMutations {
+    fn is_empty(&self) -> bool {
+        self.balances.is_empty()
+            && self.lp_shares.is_empty()
+            && self.lp_shares_by_account.is_empty()
+            && self.tokens.is_empty()
+            && self.reserve_burns_set.is_empty()
+            && self.reserve_burns_del.is_empty()
+            && self.reservations_set.is_empty()
+            && self.reservations_del.is_empty()
+            && self.pools.is_empty()
+            && self.orders.is_empty()
+            && self.open_orders_expiry_add.is_empty()
+            && self.open_orders_expiry_del.is_empty()
+            && self.account_open_orders.is_empty()
+            && self.claims.is_empty()
+            && self.active_claims_expiry_add.is_empty()
+            && self.active_claims_expiry_del.is_empty()
+            && self.vaults.is_empty()
+            && self.vault_account_links.is_empty()
+            && self.withdrawals.is_empty()
+            && self.indexers_set.is_empty()
+            && self.indexers_del.is_empty()
+            && self.reward_state.is_none()
+            && self.next_order_id.is_none()
+            && self.next_claim_id.is_none()
+            && self.next_burn_id.is_none()
+            && self.events.is_empty()
+    }
+
+    fn set_lp(&mut self, pool_id: &str, account: &str, val: u128) {
+        self.lp_shares.insert(lp_key(pool_id, account), val);
+        self.lp_shares_by_account
+            .insert(lp_by_account_key(account, pool_id), val);
+    }
 }
 
 pub struct Engine {
@@ -88,6 +169,31 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Probe whether an existing DB already has a persisted `genesis_block`.
+    pub fn probe_genesis(path: impl AsRef<Path>) -> Result<Option<u64>, EngineError> {
+        if !path.as_ref().exists() {
+            return Ok(None);
+        }
+        let db = Database::create(path)?;
+        let r = db.begin_read()?;
+        let Ok(meta) = r.open_table(META) else {
+            return Ok(None);
+        };
+        match meta.get("genesis_block")? {
+            Some(v) => {
+                let bytes: [u8; 8] = v
+                    .value()
+                    .try_into()
+                    .map_err(|_| EngineError::Storage("corrupt genesis_block".into()))?;
+                Ok(Some(u64::from_be_bytes(bytes)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Open (or initialize) the database.
+    /// - Fresh DB requires `genesis_block > 0`.
+    /// - Existing DB loads persisted `genesis_block` and errors if `cli_genesis != 0 && cli_genesis != db_genesis`.
     pub fn open(path: impl AsRef<Path>, genesis_block: u64) -> Result<Self, EngineError> {
         if let Some(parent) = path.as_ref().parent() {
             if !parent.as_os_str().is_empty() {
@@ -96,64 +202,11 @@ impl Engine {
             }
         }
         let db = Database::create(path)?;
-        let engine = Self {
+        let persisted_genesis = init_or_verify_tables(&db, genesis_block)?;
+        Ok(Self {
             db: Arc::new(db),
-            genesis_block,
-        };
-        engine.init_tables()?;
-        Ok(engine)
-    }
-
-    fn init_tables(&self) -> Result<(), EngineError> {
-        let w = self.db.begin_write()?;
-        {
-            let mut meta = w.open_table(META)?;
-            let _ = w.open_table(STATE_ROOTS)?;
-            let _ = w.open_table(TOKENS)?;
-            let _ = w.open_table(RESERVATIONS)?;
-            let _ = w.open_table(BALANCES)?;
-            let _ = w.open_table(POOLS)?;
-            let _ = w.open_table(LP_SHARES)?;
-            let _ = w.open_table(ORDERS)?;
-            let _ = w.open_table(CLAIMS)?;
-            let _ = w.open_table(VAULTS)?;
-            let _ = w.open_table(VAULT_BY_ACCOUNT)?;
-            let _ = w.open_table(WITHDRAWALS)?;
-            let _ = w.open_table(WITNESS_LAST_BLOCK)?;
-            let _ = w.open_table(INDEXERS)?;
-            let _ = w.open_table(EVENTS)?;
-            let _ = w.open_table(TX_RESULTS)?;
-
-            if meta.get("genesis_block")?.is_none() {
-                meta.insert("genesis_block", self.genesis_block.to_be_bytes().as_slice())?;
-                let pre_genesis = self.genesis_block.saturating_sub(1);
-                meta.insert("synced_block", pre_genesis.to_be_bytes().as_slice())?;
-                let initial_root = blake3::hash(
-                    format!("{PROTOCOL_ID}:{PROTOCOL_VERSION}:{}", self.genesis_block).as_bytes(),
-                );
-                meta.insert("state_root", initial_root.as_bytes().as_slice())?;
-                meta.insert("checkpoint_root", initial_root.as_bytes().as_slice())?;
-                meta.insert("op_count", 0u64.to_be_bytes().as_slice())?;
-                meta.insert("next_order_id", 1u64.to_be_bytes().as_slice())?;
-                meta.insert("next_claim_id", 1u64.to_be_bytes().as_slice())?;
-                meta.insert("next_burn_id", 1u64.to_be_bytes().as_slice())?;
-                meta.insert("next_event_id", 1u64.to_be_bytes().as_slice())?;
-
-                let epoch = self.genesis_block / EPOCH_BLOCKS;
-                let reward_state = RewardEpochState {
-                    epoch,
-                    epoch_start_block: epoch * EPOCH_BLOCKS,
-                    epoch_end_block: (epoch + 1) * EPOCH_BLOCKS - 1,
-                    recipient: NULL_ACCOUNT.to_string(),
-                    total_hive_distributed: 0,
-                };
-                let bytes = serde_json::to_vec(&reward_state)
-                    .map_err(|e| EngineError::Storage(e.to_string()))?;
-                meta.insert("reward_state", bytes.as_slice())?;
-            }
-        }
-        w.commit()?;
-        Ok(())
+            genesis_block: persisted_genesis,
+        })
     }
 
     pub fn genesis_block(&self) -> u64 {
@@ -164,6 +217,13 @@ impl Engine {
         let r = self.db.begin_read()?;
         let meta = r.open_table(META)?;
         read_u64_meta(&meta, "synced_block")
+    }
+
+    pub fn get_state_root_at(&self, block_num: u64) -> Result<Option<String>, EngineError> {
+        let r = self.db.begin_read()?;
+        let rt = r.open_table(STATE_ROOTS)?;
+        let res = rt.get(block_num)?.map(|v| hex::encode(v.value()));
+        Ok(res)
     }
 
     pub fn status(&self) -> Result<NodeStatusSnapshot, EngineError> {
@@ -188,14 +248,26 @@ impl Engine {
     }
 
     pub fn list_tokens(&self) -> Result<Vec<TokenRecord>, EngineError> {
+        self.list_tokens_paginated(200, 0)
+    }
+
+    pub fn list_tokens_paginated(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<TokenRecord>, EngineError> {
+        let cap = limit.clamp(1, 200);
         let r = self.db.begin_read()?;
         let t = r.open_table(TOKENS)?;
         let mut out = Vec::new();
-        for entry in t.iter()? {
+        for entry in t.iter()?.skip(offset) {
             let (_, v) = entry?;
             let rec: TokenRecord =
                 serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
             out.push(rec);
+            if out.len() >= cap {
+                break;
+            }
         }
         Ok(out)
     }
@@ -203,66 +275,112 @@ impl Engine {
     pub fn get_token(&self, symbol: &str) -> Result<Option<TokenRecord>, EngineError> {
         let r = self.db.begin_read()?;
         let t = r.open_table(TOKENS)?;
-        match t.get(symbol)? {
-            Some(v) => Ok(Some(
+        let res = match t.get(symbol)? {
+            Some(v) => Some(
                 serde_json::from_slice(v.value())
                     .map_err(|e| EngineError::Storage(e.to_string()))?,
-            )),
-            None => Ok(None),
-        }
+            ),
+            None => None,
+        };
+        Ok(res)
+    }
+
+    pub fn get_vault(&self, symbol: &str) -> Result<Option<(VaultRecord, u128, bool)>, EngineError> {
+        let r = self.db.begin_read()?;
+        let vt = r.open_table(VAULTS)?;
+        let tt = r.open_table(TOKENS)?;
+        let Some(v) = vt.get(symbol)? else {
+            return Ok(None);
+        };
+        let vault: VaultRecord =
+            serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
+        let l2_supply = match tt.get(symbol)? {
+            Some(tv) => {
+                let tok: TokenRecord = serde_json::from_slice(tv.value())
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                tok.supply
+            }
+            None => 0,
+        };
+        let required = l2_supply.saturating_add(vault.pending_withdrawals_total);
+        let solvent = vault.tracked_l1_balance >= required;
+        Ok(Some((vault, l2_supply, solvent)))
     }
 
     pub fn get_balance(&self, account: &str, symbol: &str) -> Result<u128, EngineError> {
         let r = self.db.begin_read()?;
         let t = r.open_table(BALANCES)?;
         let key = balance_key(account, symbol);
-        Ok(t.get(key.as_str())?.map(|v| v.value()).unwrap_or(0))
+        let res = t.get(key.as_str())?.map(|v| v.value()).unwrap_or(0);
+        Ok(res)
     }
 
+    /// O(k) B-tree prefix range scan for a single account's token balances.
     pub fn list_account_balances(&self, account: &str) -> Result<BTreeMap<String, u128>, EngineError> {
         let r = self.db.begin_read()?;
         let t = r.open_table(BALANCES)?;
         let prefix = format!("{account}:");
         let mut out = BTreeMap::new();
-        for entry in t.iter()? {
+        for entry in t.range(prefix.as_str()..)? {
             let (k, v) = entry?;
-            if let Some(sym) = k.value().strip_prefix(&prefix) {
-                if v.value() > 0 {
-                    out.insert(sym.to_string(), v.value());
-                }
+            let Some(sym) = k.value().strip_prefix(&prefix) else {
+                break;
+            };
+            if v.value() > 0 {
+                out.insert(sym.to_string(), v.value());
+            }
+            if out.len() >= 500 {
+                break;
             }
         }
         Ok(out)
     }
 
+    /// O(k) B-tree prefix range scan for a single account's LP shares.
     pub fn list_account_lp_shares(
         &self,
         account: &str,
     ) -> Result<BTreeMap<String, u128>, EngineError> {
         let r = self.db.begin_read()?;
-        let t = r.open_table(LP_SHARES)?;
-        let suffix = format!(":{account}");
+        let t = r.open_table(LP_SHARES_BY_ACCOUNT)?;
+        let prefix = format!("{account}:");
         let mut out = BTreeMap::new();
-        for entry in t.iter()? {
+        for entry in t.range(prefix.as_str()..)? {
             let (k, v) = entry?;
-            if let Some(pool_id) = k.value().strip_suffix(&suffix) {
-                if v.value() > 0 {
-                    out.insert(pool_id.to_string(), v.value());
-                }
+            let Some(pool_id) = k.value().strip_prefix(&prefix) else {
+                break;
+            };
+            if v.value() > 0 {
+                out.insert(pool_id.to_string(), v.value());
+            }
+            if out.len() >= 500 {
+                break;
             }
         }
         Ok(out)
     }
 
     pub fn list_pools(&self) -> Result<Vec<PoolRecord>, EngineError> {
+        self.list_pools_paginated(500, 0)
+    }
+
+    pub fn list_pools_paginated(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<PoolRecord>, EngineError> {
+        let cap = limit.clamp(1, 500);
         let r = self.db.begin_read()?;
         let t = r.open_table(POOLS)?;
         let mut out = Vec::new();
-        for entry in t.iter()? {
+        for entry in t.iter()?.skip(offset) {
             let (_, v) = entry?;
             let rec: PoolRecord =
                 serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
             out.push(rec);
+            if out.len() >= cap {
+                break;
+            }
         }
         Ok(out)
     }
@@ -270,13 +388,14 @@ impl Engine {
     pub fn get_pool(&self, pool_id: &str) -> Result<Option<PoolRecord>, EngineError> {
         let r = self.db.begin_read()?;
         let t = r.open_table(POOLS)?;
-        match t.get(pool_id)? {
-            Some(v) => Ok(Some(
+        let res = match t.get(pool_id)? {
+            Some(v) => Some(
                 serde_json::from_slice(v.value())
                     .map_err(|e| EngineError::Storage(e.to_string()))?,
-            )),
-            None => Ok(None),
-        }
+            ),
+            None => None,
+        };
+        Ok(res)
     }
 
     pub fn list_orders(
@@ -284,13 +403,86 @@ impl Engine {
         token_filter: Option<&str>,
         asset_filter: Option<L1Asset>,
         status_filter: Option<OrderStatus>,
+        limit: usize,
     ) -> Result<Vec<OrderRecord>, EngineError> {
+        let cap = limit.clamp(1, 200);
         let r = self.db.begin_read()?;
         let t = r.open_table(ORDERS)?;
         let mut out = Vec::new();
-        for entry in t.iter()? {
-            let (_, v) = entry?;
-            let rec: OrderRecord =
+        if status_filter == Some(OrderStatus::Open) {
+            // Fast path: scan only active open orders via expiry index.
+            let idx = r.open_table(OPEN_ORDERS_BY_EXPIRY)?;
+            for entry in idx.iter()? {
+                let (k, _) = entry?;
+                let (_, oid) = k.value();
+                let Some(v) = t.get(oid)? else { continue };
+                let rec: OrderRecord = serde_json::from_slice(v.value())
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                if let Some(tok) = token_filter {
+                    if rec.token != tok {
+                        continue;
+                    }
+                }
+                if let Some(asset) = asset_filter {
+                    if rec.want_asset != asset {
+                        continue;
+                    }
+                }
+                out.push(rec);
+                if out.len() >= cap {
+                    break;
+                }
+            }
+        } else {
+            let mut scanned = 0usize;
+            for entry in t.iter()?.rev() {
+                scanned += 1;
+                if scanned > MAX_EVENT_SCAN {
+                    break;
+                }
+                let (_, v) = entry?;
+                let rec: OrderRecord = serde_json::from_slice(v.value())
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                if let Some(tok) = token_filter {
+                    if rec.token != tok {
+                        continue;
+                    }
+                }
+                if let Some(asset) = asset_filter {
+                    if rec.want_asset != asset {
+                        continue;
+                    }
+                }
+                if let Some(st) = status_filter {
+                    if rec.status != st {
+                        continue;
+                    }
+                }
+                out.push(rec);
+                if out.len() >= cap {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_active_claims(
+        &self,
+        token_filter: Option<&str>,
+        asset_filter: Option<L1Asset>,
+        limit: usize,
+    ) -> Result<Vec<ClaimRecord>, EngineError> {
+        let cap = limit.clamp(1, 200);
+        let r = self.db.begin_read()?;
+        let idx = r.open_table(ACTIVE_CLAIMS_BY_EXPIRY)?;
+        let ct = r.open_table(CLAIMS)?;
+        let mut out = Vec::new();
+        for entry in idx.iter()? {
+            let (k, _) = entry?;
+            let (_, cid) = k.value();
+            let Some(v) = ct.get(cid)? else { continue };
+            let rec: ClaimRecord =
                 serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
             if let Some(tok) = token_filter {
                 if rec.token != tok {
@@ -302,33 +494,10 @@ impl Engine {
                     continue;
                 }
             }
-            if let Some(st) = status_filter {
-                if rec.status != st {
-                    continue;
-                }
-            }
             out.push(rec);
-        }
-        Ok(out)
-    }
-
-    pub fn list_claims(&self, order_id: Option<u64>, active_only: bool) -> Result<Vec<ClaimRecord>, EngineError> {
-        let r = self.db.begin_read()?;
-        let t = r.open_table(CLAIMS)?;
-        let mut out = Vec::new();
-        for entry in t.iter()? {
-            let (_, v) = entry?;
-            let rec: ClaimRecord =
-                serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
-            if let Some(oid) = order_id {
-                if rec.order_id != oid {
-                    continue;
-                }
+            if out.len() >= cap {
+                break;
             }
-            if active_only && rec.status != ClaimStatus::Active {
-                continue;
-            }
-            out.push(rec);
         }
         Ok(out)
     }
@@ -353,23 +522,38 @@ impl Engine {
             let required = l2_supply.saturating_add(vault.pending_withdrawals_total);
             let solvent = vault.tracked_l1_balance >= required;
             out.push((vault, l2_supply, solvent));
+            if out.len() >= 200 {
+                break;
+            }
         }
         Ok(out)
     }
 
-    pub fn list_withdrawals(&self, symbol: &str) -> Result<Vec<WithdrawalRecord>, EngineError> {
+    pub fn list_withdrawals(
+        &self,
+        symbol: &str,
+        limit: usize,
+    ) -> Result<Vec<WithdrawalRecord>, EngineError> {
+        let cap = limit.clamp(1, 200);
         let r = self.db.begin_read()?;
         let t = r.open_table(WITHDRAWALS)?;
         let mut out = Vec::new();
-        for entry in t.iter()? {
+        let mut scanned = 0usize;
+        for entry in t.iter()?.rev() {
+            scanned += 1;
+            if scanned > MAX_EVENT_SCAN {
+                break;
+            }
             let (_, v) = entry?;
             let rec: WithdrawalRecord =
                 serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
             if rec.symbol == symbol {
                 out.push(rec);
+                if out.len() >= cap {
+                    break;
+                }
             }
         }
-        out.reverse();
         Ok(out)
     }
 
@@ -397,6 +581,9 @@ impl Engine {
                 .unwrap_or(false);
             let eligible = witness_ok && recent_hbs >= HEARTBEAT_MIN_EPOCHS;
             out.push((rec, eligible));
+            if out.len() >= 200 {
+                break;
+            }
         }
         Ok(out)
     }
@@ -411,17 +598,38 @@ impl Engine {
         let t = r.open_table(EVENTS)?;
         let mut out = Vec::new();
         let cap = limit.clamp(1, 200);
+        if let Some(bn) = block_num {
+            let idx = r.open_table(EVENTS_BY_BLOCK)?;
+            for entry in idx.range((bn, 0)..=(bn, u64::MAX))? {
+                let (k, _) = entry?;
+                let (_, ev_id) = k.value();
+                let Some(v) = t.get(ev_id)? else { continue };
+                let rec: EventRecord = serde_json::from_slice(v.value())
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                if let Some(acct) = account {
+                    if rec.actor != acct {
+                        continue;
+                    }
+                }
+                out.push(rec);
+                if out.len() >= cap {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+
+        let mut scanned = 0usize;
         for entry in t.iter()?.rev() {
+            scanned += 1;
+            if scanned > MAX_EVENT_SCAN {
+                break;
+            }
             let (_, v) = entry?;
             let rec: EventRecord =
                 serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
             if let Some(acct) = account {
                 if rec.actor != acct {
-                    continue;
-                }
-            }
-            if let Some(bn) = block_num {
-                if rec.block_num != bn {
                     continue;
                 }
             }
@@ -436,26 +644,39 @@ impl Engine {
     pub fn get_tx_results(&self, tx_id: &str) -> Result<Option<Vec<TxOpResult>>, EngineError> {
         let r = self.db.begin_read()?;
         let t = r.open_table(TX_RESULTS)?;
-        match t.get(tx_id)? {
-            Some(v) => Ok(Some(
+        let res = match t.get(tx_id)? {
+            Some(v) => Some(
                 serde_json::from_slice(v.value())
                     .map_err(|e| EngineError::Storage(e.to_string()))?,
-            )),
-            None => Ok(None),
-        }
+            ),
+            None => None,
+        };
+        Ok(res)
     }
 
     /// Deterministically apply a single irreversible Hive L1 block inside one ACID transaction.
     pub fn apply_block(&self, block: &HiveBlock) -> Result<BlockSummary, EngineError> {
         let w = self.db.begin_write()?;
-        let expected = {
+        let (expected, last_block_id) = {
             let meta = w.open_table(META)?;
-            read_u64_meta(&meta, "synced_block")? + 1
+            let synced = read_u64_meta(&meta, "synced_block")?;
+            let expected = synced.checked_add(1).ok_or(ProtocolError::Overflow)?;
+            let prev_id = meta
+                .get("last_block_id")?
+                .map(|v| String::from_utf8_lossy(v.value()).to_string())
+                .unwrap_or_default();
+            (expected, prev_id)
         };
         if block.block_num != expected {
             return Err(EngineError::NonContiguousBlock {
                 expected,
                 got: block.block_num,
+            });
+        }
+        // Verify Hive hash-chain linkage between consecutive blocks!
+        if !last_block_id.is_empty() && !block.previous.is_empty() && block.previous != last_block_id {
+            return Err(EngineError::BrokenHashChain {
+                block_num: block.block_num,
             });
         }
 
@@ -467,14 +688,15 @@ impl Engine {
         hasher.update(&prev_root);
         hasher.update(&block.block_num.to_be_bytes());
 
-        // 1. Record Hive L1 witness header for Sybil-proof indexer eligibility.
+        // 1. Record Hive L1 witness header and rolling 21-block entropy window.
         if !block.witness.is_empty() {
             let mut wt = w.open_table(WITNESS_LAST_BLOCK)?;
             wt.insert(block.witness.as_str(), block.block_num)?;
         }
+        let recent_ids = update_recent_block_ids(&w, &block.block_id)?;
 
-        // 2. Deterministic block-start hooks (expirations & epoch reward recipient selection).
-        let hook_muts = run_block_start_hooks(&w, block)?;
+        // 2. Deterministic block-start hooks (O(K) indexed expirations & multi-block epoch reward rotation).
+        let hook_muts = run_block_start_hooks(&w, block, &recent_ids)?;
         apply_mutations(&w, &hook_muts, block.block_num, "__block__", 0, &mut hasher)?;
 
         // 3. Process transactions and operations in canonical (tx_idx, op_idx) order.
@@ -485,17 +707,8 @@ impl Engine {
                 let op_idx_u32 = op_idx as u32;
                 match op {
                     HiveOperation::CustomJson(cj) => match parse_custom_json(cj) {
-                        Ok(None) => {}
-                        Err(e) => {
-                            tx_results.push(TxOpResult {
-                                block_num: block.block_num,
-                                op_index: op_idx_u32,
-                                op_kind: "custom_json".into(),
-                                ok: false,
-                                error: Some(e.to_string()),
-                                event_ids: vec![],
-                            });
-                        }
+                        // Do NOT store unauthenticated / parse-failing spam in TX_RESULTS (blocks H-2 disk bloat!).
+                        Ok(None) | Err(_) => {}
                         Ok(Some(parsed)) => {
                             let kind = op_kind_name(&parsed.op).to_string();
                             match execute_protocol_op(&w, block.block_num, &parsed) {
@@ -524,7 +737,7 @@ impl Engine {
                                         op_index: op_idx_u32,
                                         op_kind: kind,
                                         ok: false,
-                                        error: Some(e.to_string()),
+                                        error: Some(truncate_err(&e.to_string())),
                                         event_ids: vec![],
                                     });
                                 }
@@ -559,7 +772,7 @@ impl Engine {
                                     op_index: op_idx_u32,
                                     op_kind: "l1.transfer".into(),
                                     ok: false,
-                                    error: Some(e.to_string()),
+                                    error: Some(truncate_err(&e.to_string())),
                                     event_ids: vec![],
                                 });
                             }
@@ -570,14 +783,30 @@ impl Engine {
             }
             if !tx_results.is_empty() {
                 let mut tr_tbl = w.open_table(TX_RESULTS)?;
+                let mut tr_idx = w.open_table(TX_RESULTS_BY_BLOCK)?;
                 let bytes = serde_json::to_vec(&tx_results)
                     .map_err(|e| EngineError::Storage(e.to_string()))?;
                 tr_tbl.insert(tx.tx_id.as_str(), bytes.as_slice())?;
+                tr_idx.insert((block.block_num, tx.tx_id.as_str()), ())?;
             }
         }
 
-        // 4. Finalize rolling state_root and periodic checkpoint_root.
+        // 4. Rolling 7-day non-consensus history pruning (`EVENTS`, `TX_RESULTS`).
+        prune_old_history(&w, block.block_num)?;
+
+        // 5. Finalize rolling state_root and periodic checkpoint_root.
         let new_root = hasher.finalize();
+        {
+            let mut meta = w.open_table(META)?;
+            meta.insert("synced_block", block.block_num.to_be_bytes().as_slice())?;
+            meta.insert("state_root", new_root.as_bytes().as_slice())?;
+            if !block.block_id.is_empty() {
+                meta.insert("last_block_id", block.block_id.as_bytes())?;
+            }
+            let old_ops = read_u64_meta(&meta, "op_count")?;
+            meta.insert("op_count", (old_ops + ops_applied).to_be_bytes().as_slice())?;
+        }
+
         let checkpoint_root = if block.block_num.is_multiple_of(CHECKPOINT_INTERVAL) {
             let cp = compute_checkpoint_root(&w)?;
             let mut meta = w.open_table(META)?;
@@ -587,13 +816,6 @@ impl Engine {
             None
         };
 
-        {
-            let mut meta = w.open_table(META)?;
-            meta.insert("synced_block", block.block_num.to_be_bytes().as_slice())?;
-            meta.insert("state_root", new_root.as_bytes().as_slice())?;
-            let old_ops = read_u64_meta(&meta, "op_count")?;
-            meta.insert("op_count", (old_ops + ops_applied).to_be_bytes().as_slice())?;
-        }
         {
             let mut roots = w.open_table(STATE_ROOTS)?;
             roots.insert(block.block_num, new_root.as_bytes().as_slice())?;
@@ -617,18 +839,161 @@ impl Engine {
     }
 }
 
+fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineError> {
+    let w = db.begin_write()?;
+    let persisted_genesis = {
+        let mut meta = w.open_table(META)?;
+        let _ = w.open_table(STATE_ROOTS)?;
+        let _ = w.open_table(TOKENS)?;
+        let _ = w.open_table(RESERVE_BURNS)?;
+        let _ = w.open_table(RESERVATIONS)?;
+        let _ = w.open_table(BALANCES)?;
+        let _ = w.open_table(POOLS)?;
+        let _ = w.open_table(LP_SHARES)?;
+        let _ = w.open_table(LP_SHARES_BY_ACCOUNT)?;
+        let _ = w.open_table(ORDERS)?;
+        let _ = w.open_table(OPEN_ORDERS_BY_EXPIRY)?;
+        let _ = w.open_table(ACCOUNT_OPEN_ORDERS)?;
+        let _ = w.open_table(CLAIMS)?;
+        let _ = w.open_table(ACTIVE_CLAIMS_BY_EXPIRY)?;
+        let _ = w.open_table(VAULTS)?;
+        let _ = w.open_table(VAULT_BY_ACCOUNT)?;
+        let _ = w.open_table(WITHDRAWALS)?;
+        let _ = w.open_table(WITNESS_LAST_BLOCK)?;
+        let _ = w.open_table(INDEXERS)?;
+        let _ = w.open_table(EVENTS)?;
+        let _ = w.open_table(EVENTS_BY_BLOCK)?;
+        let _ = w.open_table(TX_RESULTS)?;
+        let _ = w.open_table(TX_RESULTS_BY_BLOCK)?;
+
+        let existing_genesis = meta
+            .get("genesis_block")?
+            .map(|existing| -> Result<u64, EngineError> {
+                let bytes: [u8; 8] = existing
+                    .value()
+                    .try_into()
+                    .map_err(|_| EngineError::Storage("corrupt genesis_block".into()))?;
+                Ok(u64::from_be_bytes(bytes))
+            })
+            .transpose()?;
+
+        if let Some(db_genesis) = existing_genesis {
+            if cli_genesis != 0 && cli_genesis != db_genesis {
+                return Err(EngineError::GenesisMismatch {
+                    db_genesis,
+                    cli_genesis,
+                });
+            }
+            db_genesis
+        } else {
+            if cli_genesis == 0 {
+                return Err(EngineError::InvalidGenesisBlock);
+            }
+            meta.insert("genesis_block", cli_genesis.to_be_bytes().as_slice())?;
+            let pre_genesis = cli_genesis - 1;
+            meta.insert("synced_block", pre_genesis.to_be_bytes().as_slice())?;
+            let initial_root = blake3::hash(
+                format!("{PROTOCOL_ID}:{PROTOCOL_VERSION}:{cli_genesis}").as_bytes(),
+            );
+            meta.insert("state_root", initial_root.as_bytes().as_slice())?;
+            meta.insert("checkpoint_root", initial_root.as_bytes().as_slice())?;
+            meta.insert("last_block_id", b"".as_slice())?;
+            meta.insert("recent_block_ids", b"[]".as_slice())?;
+            meta.insert("op_count", 0u64.to_be_bytes().as_slice())?;
+            meta.insert("next_order_id", 1u64.to_be_bytes().as_slice())?;
+            meta.insert("next_claim_id", 1u64.to_be_bytes().as_slice())?;
+            meta.insert("next_burn_id", 1u64.to_be_bytes().as_slice())?;
+            meta.insert("next_event_id", 1u64.to_be_bytes().as_slice())?;
+
+            let epoch = cli_genesis / EPOCH_BLOCKS;
+            let reward_state = RewardEpochState {
+                epoch,
+                epoch_start_block: epoch * EPOCH_BLOCKS,
+                epoch_end_block: (epoch + 1) * EPOCH_BLOCKS - 1,
+                recipient: NULL_ACCOUNT.to_string(),
+                prev_recipient: None,
+                prev_recipient_grace_until: 0,
+                total_hive_distributed: 0,
+            };
+            let bytes = serde_json::to_vec(&reward_state)
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+            meta.insert("reward_state", bytes.as_slice())?;
+            cli_genesis
+        }
+    };
+    w.commit()?;
+    Ok(persisted_genesis)
+}
+
+fn update_recent_block_ids(
+    w: &WriteTransaction,
+    block_id: &str,
+) -> Result<Vec<String>, EngineError> {
+    let mut meta = w.open_table(META)?;
+    let mut ids: Vec<String> = match meta.get("recent_block_ids")? {
+        Some(v) => serde_json::from_slice(v.value()).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    if !block_id.is_empty() {
+        ids.push(block_id.to_string());
+        if ids.len() > ENTROPY_BLOCK_WINDOW {
+            let excess = ids.len() - ENTROPY_BLOCK_WINDOW;
+            ids.drain(0..excess);
+        }
+        let bytes = serde_json::to_vec(&ids).map_err(|e| EngineError::Storage(e.to_string()))?;
+        meta.insert("recent_block_ids", bytes.as_slice())?;
+    }
+    Ok(ids)
+}
+
+fn prune_old_history(w: &WriteTransaction, block_num: u64) -> Result<(), EngineError> {
+    let Some(cutoff) = block_num.checked_sub(HISTORY_RETENTION_BLOCKS) else {
+        return Ok(());
+    };
+    // Prune EVENTS <= cutoff (bounded per block so catchup never spikes)
+    {
+        let mut idx = w.open_table(EVENTS_BY_BLOCK)?;
+        let mut ev = w.open_table(EVENTS)?;
+        let keys: Vec<(u64, u64)> = idx
+            .range(..=(cutoff, u64::MAX))?
+            .take(500)
+            .filter_map(|e| e.ok().map(|(k, _)| k.value()))
+            .collect();
+        for (bn, eid) in keys {
+            idx.remove((bn, eid))?;
+            ev.remove(eid)?;
+        }
+    }
+    // Prune TX_RESULTS <= cutoff
+    {
+        let mut idx = w.open_table(TX_RESULTS_BY_BLOCK)?;
+        let mut tr = w.open_table(TX_RESULTS)?;
+        let keys: Vec<(u64, String)> = idx
+            .range(..=(cutoff, "\u{10FFFF}"))?
+            .take(500)
+            .filter_map(|e| e.ok().map(|(k, _)| (k.value().0, k.value().1.to_string())))
+            .collect();
+        for (bn, txid) in keys {
+            idx.remove((bn, txid.as_str()))?;
+            tr.remove(txid.as_str())?;
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
-// Block-start hooks (expirations & epoch indexer reward selection)
+// Block-start hooks (O(K) indexed expirations & multi-block epoch reward selection)
 // ---------------------------------------------------------------------------
 
 fn run_block_start_hooks(
     w: &WriteTransaction,
     block: &HiveBlock,
+    recent_block_ids: &[String],
 ) -> Result<OpMutations, EngineError> {
     let mut m = OpMutations::default();
     let bn = block.block_num;
 
-    // A. Expire stale symbol reservations.
+    // A. Expire stale symbol reservations & reserve-burns (bounded table, 50 HIVE each).
     {
         let res_tbl = w.open_table(RESERVATIONS)?;
         for entry in res_tbl.iter()? {
@@ -639,94 +1004,119 @@ fn run_block_start_hooks(
                 m.reservations_del.insert(k.value().to_string());
             }
         }
-    }
-
-    // B. Expire stale active claims -> return tokens to parent order (or seller if order closed/expired).
-    let mut order_cache: BTreeMap<u64, OrderRecord> = BTreeMap::new();
-    let mut bal_deltas: BTreeMap<String, u128> = BTreeMap::new();
-    {
-        let claims_tbl = w.open_table(CLAIMS)?;
-        let orders_tbl = w.open_table(ORDERS)?;
-        for entry in claims_tbl.iter()? {
-            let (_, v) = entry?;
-            let mut claim: ClaimRecord =
-                serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
-            if claim.status == ClaimStatus::Active && claim.expires_block < bn {
-                claim.status = ClaimStatus::Expired;
-                let order = match order_cache.get_mut(&claim.order_id) {
-                    Some(o) => o,
-                    None => {
-                        let ov = orders_tbl
-                            .get(claim.order_id)?
-                            .ok_or_else(|| EngineError::Storage("missing parent order".into()))?;
-                        let o: OrderRecord = serde_json::from_slice(ov.value())
-                            .map_err(|e| EngineError::Storage(e.to_string()))?;
-                        order_cache.insert(claim.order_id, o);
-                        order_cache.get_mut(&claim.order_id).unwrap()
-                    }
-                };
-                order.sell_claimed = order.sell_claimed.saturating_sub(claim.token_amount);
-                if order.status == OrderStatus::Open && order.expiry_block >= bn {
-                    order.sell_available = order.sell_available.saturating_add(claim.token_amount);
-                } else {
-                    // Refund directly to seller if parent order was already cancelled or expired.
-                    let bk = balance_key(&order.seller, &order.token);
-                    let cur = match bal_deltas.get(&bk) {
-                        Some(&v) => v,
-                        None => read_balance_w(w, &order.seller, &order.token)?,
-                    };
-                    bal_deltas.insert(bk, cur.saturating_add(claim.token_amount));
-                }
-                m.events.push((
-                    "order.claim_expired".into(),
-                    claim.buyer.clone(),
-                    serde_json::json!({
-                        "claim_id": claim.claim_id,
-                        "order_id": claim.order_id,
-                        "token_amount": claim.token_amount.to_string(),
-                    }),
-                ));
-                m.claims.insert(claim.claim_id, claim);
+        let rb_tbl = w.open_table(RESERVE_BURNS)?;
+        for entry in rb_tbl.iter()? {
+            let (k, v) = entry?;
+            if v.value() < bn {
+                m.reserve_burns_del.insert(k.value().to_string());
             }
         }
     }
 
-    // C. Expire open orders whose expiry_block < bn.
-    {
+    // B. O(K) indexed claim expiration (capped at MAX_EXPIRIES_PER_BLOCK FIFO).
+    let mut order_cache: BTreeMap<u64, OrderRecord> = BTreeMap::new();
+    let mut processed_expiries = 0usize;
+    if bn > 0 {
+        let idx = w.open_table(ACTIVE_CLAIMS_BY_EXPIRY)?;
+        let claims_tbl = w.open_table(CLAIMS)?;
         let orders_tbl = w.open_table(ORDERS)?;
-        for entry in orders_tbl.iter()? {
-            let (k, v) = entry?;
-            let oid = k.value();
+        let expired_claims: Vec<(u64, u64)> = idx
+            .range(..=(bn - 1, u64::MAX))?
+            .take(MAX_EXPIRIES_PER_BLOCK)
+            .filter_map(|e| e.ok().map(|(k, _)| k.value()))
+            .collect();
+
+        for (exp_blk, cid) in expired_claims {
+            processed_expiries += 1;
+            m.active_claims_expiry_del.insert((exp_blk, cid));
+            let Some(cv) = claims_tbl.get(cid)? else { continue };
+            let mut claim: ClaimRecord = serde_json::from_slice(cv.value())
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+            if claim.status != ClaimStatus::Active {
+                continue;
+            }
+            claim.status = ClaimStatus::Expired;
+            let order = match order_cache.get_mut(&claim.order_id) {
+                Some(o) => o,
+                None => {
+                    let ov = orders_tbl
+                        .get(claim.order_id)?
+                        .ok_or_else(|| EngineError::Storage("missing parent order".into()))?;
+                    let o: OrderRecord = serde_json::from_slice(ov.value())
+                        .map_err(|e| EngineError::Storage(e.to_string()))?;
+                    order_cache.insert(claim.order_id, o);
+                    order_cache.get_mut(&claim.order_id).unwrap()
+                }
+            };
+            order.sell_claimed = order.sell_claimed.saturating_sub(claim.token_amount);
+            if order.status == OrderStatus::Open && order.expiry_block >= bn {
+                order.sell_available = order.sell_available.saturating_add(claim.token_amount);
+            } else {
+                let cur = staged_balance(w, &m, &order.seller, &order.token)?;
+                m.balances.insert(
+                    balance_key(&order.seller, &order.token),
+                    cur.saturating_add(claim.token_amount),
+                );
+            }
+            m.events.push((
+                "order.claim_expired".into(),
+                claim.buyer.clone(),
+                serde_json::json!({
+                    "claim_id": claim.claim_id,
+                    "order_id": claim.order_id,
+                    "token_amount": claim.token_amount.to_string(),
+                }),
+            ));
+            m.claims.insert(claim.claim_id, claim);
+        }
+    }
+
+    // C. O(K) indexed open-order expiration (respecting remaining per-block expiry budget).
+    let remaining_budget = MAX_EXPIRIES_PER_BLOCK.saturating_sub(processed_expiries);
+    if bn > 0 && remaining_budget > 0 {
+        let idx = w.open_table(OPEN_ORDERS_BY_EXPIRY)?;
+        let orders_tbl = w.open_table(ORDERS)?;
+        let expired_orders: Vec<(u64, u64)> = idx
+            .range(..=(bn - 1, u64::MAX))?
+            .take(remaining_budget)
+            .filter_map(|e| e.ok().map(|(k, _)| k.value()))
+            .collect();
+
+        for (exp_blk, oid) in expired_orders {
+            m.open_orders_expiry_del.insert((exp_blk, oid));
             let mut order = match order_cache.remove(&oid) {
                 Some(o) => o,
-                None => serde_json::from_slice(v.value())
-                    .map_err(|e| EngineError::Storage(e.to_string()))?,
+                None => {
+                    let Some(ov) = orders_tbl.get(oid)? else { continue };
+                    serde_json::from_slice(ov.value())
+                        .map_err(|e| EngineError::Storage(e.to_string()))?
+                }
             };
-            let mut changed = m.claims.values().any(|c| c.order_id == oid);
-            if order.status == OrderStatus::Open && order.expiry_block < bn {
+            if order.status == OrderStatus::Open {
                 let refund = order.sell_available;
                 order.sell_available = 0;
                 order.status = OrderStatus::Expired;
                 if refund > 0 {
-                    let bk = balance_key(&order.seller, &order.token);
-                    let cur = match bal_deltas.get(&bk) {
-                        Some(&v) => v,
-                        None => read_balance_w(w, &order.seller, &order.token)?,
-                    };
-                    bal_deltas.insert(bk, cur.saturating_add(refund));
+                    let cur = staged_balance(w, &m, &order.seller, &order.token)?;
+                    m.balances.insert(
+                        balance_key(&order.seller, &order.token),
+                        cur.saturating_add(refund),
+                    );
                 }
-                changed = true;
+                let open_cnt = staged_open_order_count(w, &m, &order.seller)?;
+                m.account_open_orders
+                    .insert(order.seller.clone(), open_cnt.saturating_sub(1));
             }
-            if changed {
-                m.orders.insert(oid, order);
-            }
+            m.orders.insert(oid, order);
         }
     }
-    for (bk, val) in bal_deltas {
-        m.balances.insert(bk, val);
+    // Flush any remaining orders modified by claim expirations above.
+    for (oid, order) in order_cache {
+        m.orders.insert(oid, order);
     }
 
-    // D. Epoch boundary: deterministically select the Indexer Reward Recipient.
+    // D. Epoch boundary: deterministically select the Indexer Reward Recipient using 21-block entropy
+    //    and prune inactive stale indexers.
     let cur_epoch = bn / EPOCH_BLOCKS;
     let cur_reward = read_reward_state_w(w)?;
     if cur_epoch > cur_reward.epoch {
@@ -734,13 +1124,21 @@ fn run_block_start_hooks(
         let witness_tbl = w.open_table(WITNESS_LAST_BLOCK)?;
         let idx_tbl = w.open_table(INDEXERS)?;
 
-        // Collect (account, weight) in deterministic BTree order.
         let mut eligible: Vec<(String, u64)> = Vec::new();
         let mut total_weight: u64 = 0;
         for entry in idx_tbl.iter()? {
             let (_, v) = entry?;
             let rec: IndexerRecord =
                 serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
+            let weight = rec
+                .heartbeat_epochs
+                .iter()
+                .filter(|&&e| e >= min_epoch && e < cur_epoch)
+                .count() as u64;
+            if weight == 0 {
+                m.indexers_del.insert(rec.account);
+                continue;
+            }
             let witness_ok = witness_tbl
                 .get(rec.account.as_str())?
                 .map(|b| bn.saturating_sub(b.value()) <= WITNESS_LOOKBACK_BLOCKS)
@@ -748,11 +1146,6 @@ fn run_block_start_hooks(
             if !witness_ok {
                 continue;
             }
-            let weight = rec
-                .heartbeat_epochs
-                .iter()
-                .filter(|&&e| e >= min_epoch && e < cur_epoch)
-                .count() as u64;
             if weight >= HEARTBEAT_MIN_EPOCHS {
                 total_weight = total_weight.saturating_add(weight);
                 eligible.push((rec.account, weight));
@@ -762,11 +1155,16 @@ fn run_block_start_hooks(
         let recipient = if total_weight == 0 {
             NULL_ACCOUNT.to_string()
         } else {
+            // Mix all recent 21 irreversible block IDs so no single witness can grind epoch selection.
             let mut h = blake3::Hasher::new();
-            h.update(block.block_id.as_bytes());
-            h.update(b"hivedex-indexer-reward");
+            for bid in recent_block_ids {
+                h.update(bid.as_bytes());
+            }
+            h.update(&cur_epoch.to_be_bytes());
+            h.update(b"hivedex-indexer-reward-v1");
             let digest = h.finalize();
-            let roll = u64::from_be_bytes(digest.as_bytes()[0..8].try_into().unwrap()) % total_weight;
+            let roll =
+                u64::from_be_bytes(digest.as_bytes()[0..8].try_into().unwrap()) % total_weight;
             let mut acc = 0u64;
             let mut chosen = NULL_ACCOUNT.to_string();
             for (acct, w_val) in eligible {
@@ -779,11 +1177,14 @@ fn run_block_start_hooks(
             chosen
         };
 
+        let epoch_start = cur_epoch * EPOCH_BLOCKS;
         m.reward_state = Some(RewardEpochState {
             epoch: cur_epoch,
-            epoch_start_block: cur_epoch * EPOCH_BLOCKS,
+            epoch_start_block: epoch_start,
             epoch_end_block: (cur_epoch + 1) * EPOCH_BLOCKS - 1,
             recipient: recipient.clone(),
+            prev_recipient: Some(cur_reward.recipient),
+            prev_recipient_grace_until: epoch_start + EPOCH_GRACE_BLOCKS,
             total_hive_distributed: cur_reward.total_hive_distributed,
         });
         m.events.push((
@@ -828,8 +1229,9 @@ fn execute_protocol_op(
             if read_token_w(w, sym)?.is_some() {
                 return Err(EngineError::Rejected("token already exists".into()));
             }
-            let res = read_reservation_w(w, sym)?
-                .ok_or_else(|| EngineError::Rejected("symbol not reserved (send 50 HIVE first)".into()))?;
+            let res = read_reservation_w(w, sym)?.ok_or_else(|| {
+                EngineError::Rejected("symbol not reserved (send 25 HIVE burn + 25 HIVE reward)".into())
+            })?;
             if res.reserver != sender {
                 return Err(EngineError::Rejected("symbol reserved by another account".into()));
             }
@@ -843,8 +1245,8 @@ fn execute_protocol_op(
                 return Err(EngineError::Rejected("precision exceeds max 8".into()));
             }
 
-            let (final_precision, final_mintable) = match mode {
-                TokenMode::Standard => (*precision, *mintable),
+            let (final_precision, final_mintable, final_max_supply) = match mode {
+                TokenMode::Standard => (*precision, *mintable, *max_supply),
                 TokenMode::L1Backed => {
                     let asset = backing_asset.ok_or_else(|| {
                         EngineError::Rejected("l1_backed requires backing_asset".into())
@@ -852,6 +1254,12 @@ fn execute_protocol_op(
                     let vault_acct = vault_account.as_ref().ok_or_else(|| {
                         EngineError::Rejected("l1_backed requires vault_account".into())
                     })?;
+                    // CRITICAL FIX (C-2): vault_account MUST be the authenticated sender and never @null!
+                    if vault_acct.as_str() != sender || sender == NULL_ACCOUNT {
+                        return Err(EngineError::Rejected(
+                            "l1_backed vault_account must match sender and cannot be @null".into(),
+                        ));
+                    }
                     let wfee = withdraw_fee_bps.unwrap_or(0);
                     if wfee > MAX_VAULT_WITHDRAW_FEE_BPS {
                         return Err(EngineError::Rejected("withdraw_fee_bps exceeds 100".into()));
@@ -859,7 +1267,7 @@ fn execute_protocol_op(
                     let vak = vault_account_key(vault_acct.as_str(), asset.as_str());
                     if read_vault_symbol_by_account_w(w, &vak)?.is_some() {
                         return Err(EngineError::Rejected(
-                            "vault_account already bound to a token for this asset".into(),
+                            "vault_account already bound for this asset".into(),
                         ));
                     }
                     m.vaults.insert(
@@ -877,7 +1285,8 @@ fn execute_protocol_op(
                         },
                     );
                     m.vault_account_links.insert(vak, sym.to_string());
-                    (HIVE_L1_PRECISION, false)
+                    // Force MAX_SUPPLY_CAP on l1_backed tokens so valid L1 deposits can never hit a cap.
+                    (HIVE_L1_PRECISION, false, MAX_SUPPLY_CAP)
                 }
             };
 
@@ -893,11 +1302,12 @@ fn execute_protocol_op(
                     symbol: sym.to_string(),
                     issuer: sender.to_string(),
                     precision: final_precision,
-                    max_supply: *max_supply,
+                    max_supply: final_max_supply,
                     supply: 0,
                     mintable: final_mintable,
                     mode: *mode,
                     created_block: block_num,
+                    last_meta_block: 0,
                     metadata: meta,
                 },
             );
@@ -934,7 +1344,7 @@ fn execute_protocol_op(
                 return Err(EngineError::Rejected("exceeds max_supply".into()));
             }
             tok.supply = new_supply;
-            let to_bal = read_balance_w(w, to.as_str(), symbol.as_str())?
+            let to_bal = staged_balance(w, &m, to.as_str(), symbol.as_str())?
                 .checked_add(*amount)
                 .ok_or(ProtocolError::Overflow)?;
             m.tokens.insert(tok.symbol.clone(), tok);
@@ -957,6 +1367,9 @@ fn execute_protocol_op(
                 .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
             if tok.issuer != sender {
                 return Err(EngineError::Rejected("only issuer can renounce mint".into()));
+            }
+            if !tok.mintable {
+                return Err(EngineError::Rejected("mint already renounced".into()));
             }
             tok.mintable = false;
             m.tokens.insert(tok.symbol.clone(), tok);
@@ -982,15 +1395,15 @@ fn execute_protocol_op(
             if read_token_w(w, symbol.as_str())?.is_none() {
                 return Err(EngineError::Rejected("token not found".into()));
             }
-            let from_bal = read_balance_w(w, sender, symbol.as_str())?;
+            let from_bal = staged_balance(w, &m, sender, symbol.as_str())?;
             if from_bal < *amount {
                 return Err(EngineError::Rejected("insufficient balance".into()));
             }
-            let to_bal = read_balance_w(w, to.as_str(), symbol.as_str())?
-                .checked_add(*amount)
-                .ok_or(ProtocolError::Overflow)?;
             m.balances
                 .insert(balance_key(sender, symbol.as_str()), from_bal - *amount);
+            let to_bal = staged_balance(w, &m, to.as_str(), symbol.as_str())?
+                .checked_add(*amount)
+                .ok_or(ProtocolError::Overflow)?;
             m.balances
                 .insert(balance_key(to.as_str(), symbol.as_str()), to_bal);
             m.events.push((
@@ -1015,17 +1428,25 @@ fn execute_protocol_op(
             }
             let mut tok = read_token_w(w, symbol.as_str())?
                 .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
-            let from_bal = read_balance_w(w, sender, symbol.as_str())?;
+            let from_bal = staged_balance(w, &m, sender, symbol.as_str())?;
             if from_bal < *amount {
                 return Err(EngineError::Rejected("insufficient balance".into()));
             }
-            m.balances
-                .insert(balance_key(sender, symbol.as_str()), from_bal - *amount);
 
             if tok.mode == TokenMode::L1Backed {
+                if *amount < MIN_VAULT_BURN_RAW {
+                    return Err(EngineError::Rejected(
+                        "l1_backed burn requires >= 1.000 HIVE/HBD".into(),
+                    ));
+                }
                 let mut vault = read_vault_w(w, symbol.as_str())?
                     .ok_or_else(|| EngineError::Storage("missing vault record".into()))?;
-                let fee = compute_bps_ceil(*amount, vault.withdraw_fee_bps)?;
+                // CRITICAL FIX (C-1): Waive fee when sender == vault_account & ALWAYS read via staged_balance!
+                let fee = if sender == vault.vault_account {
+                    0
+                } else {
+                    compute_bps_ceil(*amount, vault.withdraw_fee_bps)?
+                };
                 if fee >= *amount {
                     return Err(EngineError::Rejected("burn amount too small after fee".into()));
                 }
@@ -1034,8 +1455,12 @@ fn execute_protocol_op(
                     .supply
                     .checked_sub(net_l1)
                     .ok_or(ProtocolError::Overflow)?;
+
+                // Deduct from sender first, then credit fee via staged_balance (cannot clobber!).
+                m.balances
+                    .insert(balance_key(sender, symbol.as_str()), from_bal - *amount);
                 if fee > 0 {
-                    let vbal = read_balance_w(w, &vault.vault_account, symbol.as_str())?
+                    let vbal = staged_balance(w, &m, &vault.vault_account, symbol.as_str())?
                         .checked_add(fee)
                         .ok_or(ProtocolError::Overflow)?;
                     m.balances
@@ -1075,6 +1500,8 @@ fn execute_protocol_op(
                     }),
                 ));
             } else {
+                m.balances
+                    .insert(balance_key(sender, symbol.as_str()), from_bal - *amount);
                 tok.supply = tok
                     .supply
                     .checked_sub(*amount)
@@ -1098,7 +1525,16 @@ fn execute_protocol_op(
             if tok.issuer != sender {
                 return Err(EngineError::Rejected("only issuer can set metadata".into()));
             }
+            if tok.last_meta_block > 0
+                && block_num.saturating_sub(tok.last_meta_block) < SET_META_COOLDOWN_BLOCKS
+            {
+                return Err(EngineError::Rejected("token.set_meta cooldown active".into()));
+            }
+            if tok.metadata == *metadata {
+                return Err(EngineError::Rejected("metadata unchanged".into()));
+            }
             tok.metadata = metadata.clone();
+            tok.last_meta_block = block_num;
             m.tokens.insert(tok.symbol.clone(), tok);
             m.events.push((
                 "token.meta_updated".into(),
@@ -1117,7 +1553,8 @@ fn execute_protocol_op(
             if !ALLOWED_FEE_TIERS.contains(total_fee_bps) {
                 return Err(EngineError::Rejected("fee tier must be 10, 50, or 100 bps".into()));
             }
-            let (pool_id, canon_a, canon_b, swapped) = PoolId::canonical(token_a, token_b)?;
+            let (pool_id, canon_a, canon_b, swapped) =
+                PoolId::canonical(token_a, token_b, *total_fee_bps)?;
             let (amt_a, amt_b) = if swapped {
                 (*amount_b, *amount_a)
             } else {
@@ -1131,8 +1568,8 @@ fn execute_protocol_op(
             if read_pool_w(w, pool_id.as_str())?.is_some() {
                 return Err(EngineError::Rejected("pool already exists".into()));
             }
-            let bal_a = read_balance_w(w, sender, canon_a.as_str())?;
-            let bal_b = read_balance_w(w, sender, canon_b.as_str())?;
+            let bal_a = staged_balance(w, &m, sender, canon_a.as_str())?;
+            let bal_b = staged_balance(w, &m, sender, canon_b.as_str())?;
             if bal_a < amt_a || bal_b < amt_b {
                 return Err(EngineError::Rejected("insufficient balance".into()));
             }
@@ -1143,10 +1580,8 @@ fn execute_protocol_op(
                 .insert(balance_key(sender, canon_a.as_str()), bal_a - amt_a);
             m.balances
                 .insert(balance_key(sender, canon_b.as_str()), bal_b - amt_b);
-            m.lp_shares
-                .insert(lp_key(pool_id.as_str(), NULL_ACCOUNT), locked_lp);
-            m.lp_shares
-                .insert(lp_key(pool_id.as_str(), sender), creator_lp);
+            m.set_lp(pool_id.as_str(), NULL_ACCOUNT, locked_lp);
+            m.set_lp(pool_id.as_str(), sender, creator_lp);
             m.pools.insert(
                 pool_id.as_str().to_string(),
                 PoolRecord {
@@ -1199,8 +1634,8 @@ fn execute_protocol_op(
                 *min_a,
                 *min_b,
             )?;
-            let bal_a = read_balance_w(w, sender, &pool.token_a)?;
-            let bal_b = read_balance_w(w, sender, &pool.token_b)?;
+            let bal_a = staged_balance(w, &m, sender, &pool.token_a)?;
+            let bal_b = staged_balance(w, &m, sender, &pool.token_b)?;
             if bal_a < res.used_a || bal_b < res.used_b {
                 return Err(EngineError::Rejected("insufficient balance".into()));
             }
@@ -1222,8 +1657,7 @@ fn execute_protocol_op(
                 .insert(balance_key(sender, &pool.token_a), bal_a - res.used_a);
             m.balances
                 .insert(balance_key(sender, &pool.token_b), bal_b - res.used_b);
-            m.lp_shares
-                .insert(lp_key(pool_id.as_str(), sender), cur_lp + res.lp_minted);
+            m.set_lp(pool_id.as_str(), sender, cur_lp + res.lp_minted);
             m.pools.insert(pool.pool_id.clone(), pool);
             m.events.push((
                 "pool.liquidity_added".into(),
@@ -1261,21 +1695,20 @@ fn execute_protocol_op(
                 *min_a,
                 *min_b,
             )?;
-            let bal_a = read_balance_w(w, sender, &pool.token_a)?
+            let bal_a = staged_balance(w, &m, sender, &pool.token_a)?
                 .checked_add(out_a)
                 .ok_or(ProtocolError::Overflow)?;
-            let bal_b = read_balance_w(w, sender, &pool.token_b)?
+            m.balances.insert(balance_key(sender, &pool.token_a), bal_a);
+            let bal_b = staged_balance(w, &m, sender, &pool.token_b)?
                 .checked_add(out_b)
                 .ok_or(ProtocolError::Overflow)?;
+            m.balances.insert(balance_key(sender, &pool.token_b), bal_b);
 
             pool.reserve_a -= out_a;
             pool.reserve_b -= out_b;
             pool.total_lp_shares -= *lp_shares;
 
-            m.balances.insert(balance_key(sender, &pool.token_a), bal_a);
-            m.balances.insert(balance_key(sender, &pool.token_b), bal_b);
-            m.lp_shares
-                .insert(lp_key(pool_id.as_str(), sender), cur_lp - *lp_shares);
+            m.set_lp(pool_id.as_str(), sender, cur_lp - *lp_shares);
             m.pools.insert(pool.pool_id.clone(), pool);
             m.events.push((
                 "pool.liquidity_removed".into(),
@@ -1306,7 +1739,6 @@ fn execute_protocol_op(
             if *amount_in == 0 {
                 return Err(EngineError::Rejected("amount_in must be > 0".into()));
             }
-            // Reject duplicate pools in route to keep invariant accounting clean.
             let mut seen = BTreeSet::new();
             for pid in route {
                 if !seen.insert(pid.as_str()) {
@@ -1314,7 +1746,7 @@ fn execute_protocol_op(
                 }
             }
 
-            let start_bal = read_balance_w(w, sender, token_in.as_str())?;
+            let start_bal = staged_balance(w, &m, sender, token_in.as_str())?;
             if start_bal < *amount_in {
                 return Err(EngineError::Rejected("insufficient balance".into()));
             }
@@ -1329,15 +1761,13 @@ fn execute_protocol_op(
 
             for (hop_idx, pid) in route.iter().enumerate() {
                 let mut pool = read_pool_w(w, pid.as_str())?
-                    .ok_or_else(|| EngineError::Rejected(format!("pool not found: {pid}")))?;
+                    .ok_or_else(|| EngineError::Rejected("pool not found".into()))?;
                 let a_to_b = if pool.token_a == cur_token {
                     true
                 } else if pool.token_b == cur_token {
                     false
                 } else {
-                    return Err(EngineError::Rejected(format!(
-                        "token {cur_token} not in pool {pid}"
-                    )));
+                    return Err(EngineError::Rejected("token not in pool".into()));
                 };
                 let (res_in, res_out) = if a_to_b {
                     (pool.reserve_a, pool.reserve_b)
@@ -1370,23 +1800,22 @@ fn execute_protocol_op(
             }
 
             if cur_amt < *min_out {
-                return Err(EngineError::Rejected("slippage exceeded (amount_out < min_out)".into()));
+                return Err(EngineError::Rejected("slippage exceeded".into()));
             }
             if cur_token == token_in.as_str() {
                 return Err(EngineError::Rejected("round-trip swap to same token".into()));
             }
 
-            // Deduct input from sender, credit output to sender, credit referrer fee if any.
             m.balances
                 .insert(balance_key(sender, token_in.as_str()), start_bal - *amount_in);
-            let out_bal = read_balance_w(w, sender, &cur_token)?
+            let out_bal = staged_balance(w, &m, sender, &cur_token)?
                 .checked_add(cur_amt)
                 .ok_or(ProtocolError::Overflow)?;
             m.balances.insert(balance_key(sender, &cur_token), out_bal);
 
             if let (Some(ref_acct), fee) = (valid_referrer, ref_fee_paid) {
                 if fee > 0 {
-                    let ref_bal = read_balance_w(w, ref_acct.as_str(), token_in.as_str())?
+                    let ref_bal = staged_balance(w, &m, ref_acct.as_str(), token_in.as_str())?
                         .checked_add(fee)
                         .ok_or(ProtocolError::Overflow)?;
                     m.balances
@@ -1420,17 +1849,27 @@ fn execute_protocol_op(
             if *sell_amount == 0 || *want_amount == 0 {
                 return Err(EngineError::Rejected("amounts must be > 0".into()));
             }
-            if *expiry_block <= block_num {
-                return Err(EngineError::Rejected("expiry_block must be in the future".into()));
+            if *expiry_block <= block_num
+                || expiry_block.saturating_sub(block_num) > MAX_ORDER_TTL_BLOCKS
+            {
+                return Err(EngineError::Rejected("expiry_block out of valid TTL range".into()));
             }
             let min_fill = min_fill_l1.unwrap_or(DEFAULT_MIN_FILL_L1);
-            if min_fill == 0 || min_fill > *want_amount {
-                return Err(EngineError::Rejected("invalid min_fill_l1".into()));
+            if min_fill < DEFAULT_MIN_FILL_L1 || min_fill > *want_amount {
+                return Err(EngineError::Rejected(
+                    "min_fill_l1 must be >= 1.000 and <= want_amount".into(),
+                ));
+            }
+            let open_cnt = staged_open_order_count(w, &m, sender)?;
+            if open_cnt >= MAX_OPEN_ORDERS_PER_ACCOUNT {
+                return Err(EngineError::Rejected(
+                    "account open order limit reached (max 50)".into(),
+                ));
             }
             if read_token_w(w, token.as_str())?.is_none() {
                 return Err(EngineError::Rejected("token not found".into()));
             }
-            let bal = read_balance_w(w, sender, token.as_str())?;
+            let bal = staged_balance(w, &m, sender, token.as_str())?;
             if bal < *sell_amount {
                 return Err(EngineError::Rejected("insufficient balance".into()));
             }
@@ -1438,6 +1877,9 @@ fn execute_protocol_op(
             m.next_order_id = Some(order_id + 1);
             m.balances
                 .insert(balance_key(sender, token.as_str()), bal - *sell_amount);
+            m.account_open_orders
+                .insert(sender.to_string(), open_cnt + 1);
+            m.open_orders_expiry_add.insert((*expiry_block, order_id));
             m.orders.insert(
                 order_id,
                 OrderRecord {
@@ -1480,8 +1922,13 @@ fn execute_protocol_op(
             let refund = order.sell_available;
             order.sell_available = 0;
             order.status = OrderStatus::Cancelled;
+            m.open_orders_expiry_del
+                .insert((order.expiry_block, *order_id));
+            let open_cnt = staged_open_order_count(w, &m, sender)?;
+            m.account_open_orders
+                .insert(sender.to_string(), open_cnt.saturating_sub(1));
             if refund > 0 {
-                let bal = read_balance_w(w, sender, &order.token)?
+                let bal = staged_balance(w, &m, sender, &order.token)?
                     .checked_add(refund)
                     .ok_or(ProtocolError::Overflow)?;
                 m.balances.insert(balance_key(sender, &order.token), bal);
@@ -1502,6 +1949,20 @@ fn execute_protocol_op(
             state_root,
             rpc_url,
         } => {
+            // HARDENED (M-5): Only active Hive L1 witnesses can populate INDEXERS.
+            let witness_ok = {
+                let wt = w.open_table(WITNESS_LAST_BLOCK)?;
+                let res = wt
+                    .get(sender)?
+                    .map(|b| block_num.saturating_sub(b.value()) <= WITNESS_LOOKBACK_BLOCKS)
+                    .unwrap_or(false);
+                res
+            };
+            if !witness_ok {
+                return Err(EngineError::Rejected(
+                    "node.heartbeat restricted to active Hive L1 witnesses".into(),
+                ));
+            }
             if *block >= block_num || block_num.saturating_sub(*block) > HEARTBEAT_MAX_AGE_BLOCKS {
                 return Err(EngineError::Rejected("heartbeat block out of window".into()));
             }
@@ -1533,7 +1994,7 @@ fn execute_protocol_op(
             rec.last_state_root = expected_hex;
             rec.heartbeat_epochs.retain(|&e| e >= min_keep);
             rec.heartbeat_epochs.push(epoch);
-            m.indexers.insert(sender.to_string(), rec);
+            m.indexers_set.insert(sender.to_string(), rec);
             m.events.push((
                 "node.heartbeat".into(),
                 sender.to_string(),
@@ -1559,18 +2020,26 @@ fn execute_l1_transfer(
     tr: &L1TransferOp,
 ) -> Result<Option<(String, OpMutations)>, EngineError> {
     let mut m = OpMutations::default();
+    let mut matched_kind: Option<String> = None;
 
-    // Check if sender is a registered `l1_backed` vault account (tracks solvency & withdrawals).
     let from_vak = vault_account_key(&tr.from, tr.asset.as_str());
-    if let Some(vault_sym) = read_vault_symbol_by_account_w(w, &from_vak)? {
-        let mut vault = read_vault_w(w, &vault_sym)?
+    let to_vak = vault_account_key(&tr.to, tr.asset.as_str());
+    let from_vault_sym = read_vault_symbol_by_account_w(w, &from_vak)?;
+    let to_vault_sym = read_vault_symbol_by_account_w(w, &to_vak)?;
+    let memo_action = parse_l1_memo(&tr.memo);
+
+    // 1. Track L1 outflow from any registered vault (HARDENED H-4: independent of to_vak + verifies tr.to == wrec.account).
+    if let Some(vault_sym) = &from_vault_sym {
+        let mut vault = read_vault_w(w, vault_sym)?
             .ok_or_else(|| EngineError::Storage("missing vault".into()))?;
         vault.tracked_l1_balance = vault.tracked_l1_balance.saturating_sub(tr.amount_raw);
 
-        if let Some(L1MemoAction::VaultWithdrawFulfilled { burn_id }) = parse_l1_memo(&tr.memo) {
+        let mut fulfilled = false;
+        if let Some(L1MemoAction::VaultWithdrawFulfilled { burn_id }) = memo_action {
             if let Some(mut wrec) = read_withdrawal_w(w, burn_id)? {
                 if wrec.status == WithdrawalStatus::Pending
-                    && wrec.symbol == vault_sym
+                    && wrec.symbol == *vault_sym
+                    && wrec.account == tr.to
                     && wrec.net_l1_amount == tr.amount_raw
                 {
                     wrec.status = WithdrawalStatus::Fulfilled;
@@ -1595,9 +2064,11 @@ fn execute_l1_transfer(
                             "amount": tr.amount_raw.to_string(),
                         }),
                     ));
+                    fulfilled = true;
                 }
             }
-        } else {
+        }
+        if !fulfilled {
             m.events.push((
                 "vault.l1_outflow".into(),
                 tr.from.clone(),
@@ -1608,21 +2079,23 @@ fn execute_l1_transfer(
                 }),
             ));
         }
-        m.vaults.insert(vault_sym, vault);
-        return Ok(Some(("vault.outflow".into(), m)));
+        m.vaults.insert(vault_sym.clone(), vault);
+        matched_kind = Some("vault.outflow".into());
     }
 
-    // Check if recipient is a registered `l1_backed` vault account (auto peg-in / refill).
-    let to_vak = vault_account_key(&tr.to, tr.asset.as_str());
-    if let Some(vault_sym) = read_vault_symbol_by_account_w(w, &to_vak)? {
-        let mut vault = read_vault_w(w, &vault_sym)?
-            .ok_or_else(|| EngineError::Storage("missing vault".into()))?;
+    // 2. Track L1 inflow to any registered vault (independent of from_vak so vault-to-vault stays accurate!).
+    if let Some(vault_sym) = &to_vault_sym {
+        let mut vault = match m.vaults.get(vault_sym).cloned() {
+            Some(v) => v,
+            None => read_vault_w(w, vault_sym)?
+                .ok_or_else(|| EngineError::Storage("missing vault".into()))?,
+        };
         vault.tracked_l1_balance = vault
             .tracked_l1_balance
             .checked_add(tr.amount_raw)
             .ok_or(ProtocolError::Overflow)?;
 
-        match parse_l1_memo(&tr.memo) {
+        match &memo_action {
             Some(L1MemoAction::VaultRefill) => {
                 m.vaults.insert(vault_sym.clone(), vault);
                 m.events.push((
@@ -1633,10 +2106,10 @@ fn execute_l1_transfer(
                         "amount": tr.amount_raw.to_string(),
                     }),
                 ));
-                return Ok(Some(("vault.refill".into(), m)));
+                matched_kind = Some("vault.refill".into());
             }
             Some(L1MemoAction::VaultPegIn { recipient }) => {
-                let mut tok = read_token_w(w, &vault_sym)?
+                let mut tok = read_token_w(w, vault_sym)?
                     .ok_or_else(|| EngineError::Storage("missing vault token".into()))?;
                 let new_supply = tok
                     .supply
@@ -1647,12 +2120,12 @@ fn execute_l1_transfer(
                         .as_ref()
                         .map(|r| r.as_str())
                         .unwrap_or(tr.from.as_str());
-                    let cur_bal = read_balance_w(w, target, &vault_sym)?
+                    let cur_bal = staged_balance(w, &m, target, vault_sym)?
                         .checked_add(tr.amount_raw)
                         .ok_or(ProtocolError::Overflow)?;
                     tok.supply = new_supply;
                     m.tokens.insert(vault_sym.clone(), tok);
-                    m.balances.insert(balance_key(target, &vault_sym), cur_bal);
+                    m.balances.insert(balance_key(target, vault_sym), cur_bal);
                     m.events.push((
                         "vault.pegged_in".into(),
                         tr.from.clone(),
@@ -1662,36 +2135,90 @@ fn execute_l1_transfer(
                             "amount": tr.amount_raw.to_string(),
                         }),
                     ));
+                } else {
+                    m.events.push((
+                        "vault.peg_in_rejected".into(),
+                        tr.from.clone(),
+                        serde_json::json!({
+                            "symbol": vault_sym,
+                            "amount": tr.amount_raw.to_string(),
+                            "reason": "max_supply_exceeded",
+                        }),
+                    ));
                 }
-                m.vaults.insert(vault_sym, vault);
-                return Ok(Some(("vault.peg_in".into(), m)));
+                m.vaults.insert(vault_sym.clone(), vault);
+                matched_kind = Some("vault.peg_in".into());
+            }
+            // Non-vault protocol memos targeting a vault account still count toward L1 reserves,
+            // AND continue into step 3 below so reserve/claim/fill can NEVER be shadowed!
+            Some(L1MemoAction::ReserveBurn { .. })
+            | Some(L1MemoAction::ReserveSymbol { .. })
+            | Some(L1MemoAction::ClaimOrder { .. })
+            | Some(L1MemoAction::FillClaim { .. }) => {
+                m.vaults.insert(vault_sym.clone(), vault);
             }
             _ => {
-                // Unknown memo sent to vault still increments tracked L1 reserves without minting.
-                m.vaults.insert(vault_sym, vault);
-                return Ok(Some(("vault.deposit".into(), m)));
+                m.vaults.insert(vault_sym.clone(), vault);
+                m.events.push((
+                    "vault.unmatched_deposit".into(),
+                    tr.from.clone(),
+                    serde_json::json!({
+                        "symbol": vault_sym,
+                        "amount": tr.amount_raw.to_string(),
+                    }),
+                ));
+                matched_kind = Some("vault.unmatched_deposit".into());
             }
         }
     }
 
-    // Otherwise inspect `hivedex:` memos for reserve / claim / fill triggers.
-    let Some(action) = parse_l1_memo(&tr.memo) else {
-        return Ok(None);
-    };
-    match action {
-        L1MemoAction::ReserveSymbol { symbol } => {
+    // 3. Process explicit protocol L1 memo triggers (reserve-burn, reserve, claim, fill).
+    match memo_action {
+        Some(L1MemoAction::ReserveBurn { symbol }) => {
+            if tr.asset != L1Asset::Hive
+                || tr.to != NULL_ACCOUNT
+                || tr.amount_raw < SYMBOL_RESERVE_BURN_HIVE_RAW
+            {
+                return Err(EngineError::Rejected(
+                    "reserve-burn requires >= 25.000 HIVE to @null".into(),
+                ));
+            }
+            let sym = symbol.as_str();
+            if read_token_w(w, sym)?.is_some() {
+                return Err(EngineError::Rejected("symbol already exists".into()));
+            }
+            let key = reserve_burn_key(&tr.from, sym);
+            let exp = block_num + RESERVATION_TTL_BLOCKS;
+            m.reserve_burns_set.insert(key, exp);
+            m.events.push((
+                "token.reserve_burned".into(),
+                tr.from.clone(),
+                serde_json::json!({
+                    "symbol": sym,
+                    "burned_hive_raw": tr.amount_raw.to_string(),
+                    "expires_block": exp,
+                }),
+            ));
+            return Ok(Some(("l1.reserve_burn".into(), m)));
+        }
+
+        Some(L1MemoAction::ReserveSymbol { symbol }) => {
             let mut reward_state = read_reward_state_w(w)?;
             if tr.asset != L1Asset::Hive {
                 return Err(EngineError::Rejected("symbol reservation must be paid in HIVE".into()));
             }
-            if tr.amount_raw < SYMBOL_RESERVE_HIVE_RAW {
-                return Err(EngineError::Rejected("symbol reservation requires 50.000 HIVE".into()));
+            if tr.amount_raw < SYMBOL_RESERVE_REWARD_HIVE_RAW {
+                return Err(EngineError::Rejected(
+                    "symbol reservation reward requires >= 25.000 HIVE".into(),
+                ));
             }
-            if tr.to != reward_state.recipient {
-                return Err(EngineError::Rejected(format!(
-                    "symbol reservation must be paid to current epoch recipient @{}",
-                    reward_state.recipient
-                )));
+            // Accept current epoch recipient OR previous epoch recipient during grace window!
+            let in_grace = block_num <= reward_state.prev_recipient_grace_until
+                && reward_state.prev_recipient.as_deref() == Some(tr.to.as_str());
+            if tr.to != reward_state.recipient && !in_grace {
+                return Err(EngineError::Rejected(
+                    "symbol reservation must be paid to current epoch recipient".into(),
+                ));
             }
             let sym = symbol.as_str();
             if read_token_w(w, sym)?.is_some() {
@@ -1702,9 +2229,23 @@ fn execute_l1_transfer(
                     return Err(EngineError::Rejected("symbol already reserved".into()));
                 }
             }
-            reward_state.total_hive_distributed = reward_state
-                .total_hive_distributed
-                .saturating_add(tr.amount_raw);
+            // Verify mandatory 25.000 HIVE anti-squatting burn was recorded for (from, symbol)!
+            let burn_key = reserve_burn_key(&tr.from, sym);
+            let burn_exp = read_reserve_burn_w(w, &burn_key)?.ok_or_else(|| {
+                EngineError::Rejected(
+                    "missing 25.000 HIVE reserve-burn to @null for this symbol".into(),
+                )
+            })?;
+            if burn_exp < block_num {
+                return Err(EngineError::Rejected("reserve-burn expired".into()));
+            }
+            m.reserve_burns_del.insert(burn_key);
+
+            if tr.to != NULL_ACCOUNT {
+                reward_state.total_hive_distributed = reward_state
+                    .total_hive_distributed
+                    .saturating_add(tr.amount_raw);
+            }
             m.reward_state = Some(reward_state);
             m.reservations_set.insert(
                 sym.to_string(),
@@ -1712,7 +2253,7 @@ fn execute_l1_transfer(
                     symbol: sym.to_string(),
                     reserver: tr.from.clone(),
                     paid_to: tr.to.clone(),
-                    paid_hive_raw: tr.amount_raw,
+                    paid_hive_raw: SYMBOL_RESERVE_BURN_HIVE_RAW + tr.amount_raw,
                     reserved_block: block_num,
                     expires_block: block_num + RESERVATION_TTL_BLOCKS,
                 },
@@ -1727,28 +2268,33 @@ fn execute_l1_transfer(
                     "expires_block": block_num + RESERVATION_TTL_BLOCKS,
                 }),
             ));
-            Ok(Some(("l1.reserve".into(), m)))
+            return Ok(Some(("l1.reserve".into(), m)));
         }
 
-        L1MemoAction::ClaimOrder {
+        Some(L1MemoAction::ClaimOrder {
             order_id,
             l1_amount,
             fee_to,
-        } => {
-            if tr.to != NULL_ACCOUNT || tr.amount_raw < CLAIM_BURN_RAW {
+        }) => {
+            let required_burn = compute_required_claim_burn(l1_amount)?;
+            if tr.to != NULL_ACCOUNT || tr.amount_raw < required_burn {
                 return Err(EngineError::Rejected(
-                    "claim requires >= 0.001 HIVE/HBD burn to @null".into(),
+                    "claim burn below required anti-griefing minimum".into(),
                 ));
             }
             let mut order = read_order_w(w, order_id)?
                 .ok_or_else(|| EngineError::Rejected("order not found".into()))?;
-            if order.status != OrderStatus::Open || order.expiry_block < block_num {
-                return Err(EngineError::Rejected("order is not open".into()));
+            if order.status != OrderStatus::Open
+                || order.expiry_block.saturating_sub(block_num) < MIN_CLAIM_REMAINING_ORDER_BLOCKS
+            {
+                return Err(EngineError::Rejected(
+                    "order not open or too close to expiry".into(),
+                ));
             }
             if tr.from == order.seller {
                 return Err(EngineError::Rejected("cannot claim own order".into()));
             }
-            if l1_amount < order.min_fill_l1 || l1_amount > order.want_total {
+            if l1_amount == 0 || l1_amount > order.want_total {
                 return Err(EngineError::Rejected("claim l1_amount out of bounds".into()));
             }
             let token_amount =
@@ -1756,9 +2302,26 @@ fn execute_l1_transfer(
             if token_amount > order.sell_available {
                 return Err(EngineError::Rejected("insufficient available tokens on order".into()));
             }
+
+            // Allow exact final sweep of remaining tokens even if below min_fill_l1;
+            // otherwise require l1_amount >= min_fill_l1 AND prevent stranding dust below min_fill_l1.
+            let remaining_after = order.sell_available - token_amount;
+            if remaining_after > 0 {
+                if l1_amount < order.min_fill_l1 {
+                    return Err(EngineError::Rejected("below order min_fill_l1".into()));
+                }
+                let min_fill_tokens =
+                    compute_order_token_amount(order.min_fill_l1, order.sell_total, order.want_total)?;
+                if remaining_after < min_fill_tokens {
+                    return Err(EngineError::Rejected(
+                        "partial claim would strand dust below min_fill_l1".into(),
+                    ));
+                }
+            }
+
             let claim_id = read_meta_u64_w(w, "next_claim_id")?;
             m.next_claim_id = Some(claim_id + 1);
-            order.sell_available -= token_amount;
+            order.sell_available = remaining_after;
             order.sell_claimed += token_amount;
 
             let valid_fee_to = fee_to
@@ -1769,6 +2332,7 @@ fn execute_l1_transfer(
                 })
                 .map(|f| f.as_str().to_string());
 
+            let expires_block = (block_num + CLAIM_WINDOW_BLOCKS).min(order.expiry_block);
             let claim = ClaimRecord {
                 claim_id,
                 order_id,
@@ -1780,11 +2344,12 @@ fn execute_l1_transfer(
                 expected_l1_amount: l1_amount,
                 fee_to: valid_fee_to,
                 created_block: block_num,
-                expires_block: block_num + CLAIM_WINDOW_BLOCKS,
+                expires_block,
                 status: ClaimStatus::Active,
             };
             m.orders.insert(order_id, order);
             m.claims.insert(claim_id, claim.clone());
+            m.active_claims_expiry_add.insert((expires_block, claim_id));
             m.events.push((
                 "order.claimed".into(),
                 tr.from.clone(),
@@ -1796,10 +2361,10 @@ fn execute_l1_transfer(
                     "expires_block": claim.expires_block,
                 }),
             ));
-            Ok(Some(("l1.claim".into(), m)))
+            return Ok(Some(("l1.claim".into(), m)));
         }
 
-        L1MemoAction::FillClaim { claim_id } => {
+        Some(L1MemoAction::FillClaim { claim_id }) => {
             let mut claim = read_claim_w(w, claim_id)?
                 .ok_or_else(|| EngineError::Rejected("claim not found".into()))?;
             if claim.status != ClaimStatus::Active || claim.expires_block < block_num {
@@ -1818,10 +2383,19 @@ fn execute_l1_transfer(
             let mut order = read_order_w(w, claim.order_id)?
                 .ok_or_else(|| EngineError::Storage("missing parent order".into()))?;
             claim.status = ClaimStatus::Filled;
+            m.active_claims_expiry_del
+                .insert((claim.expires_block, claim_id));
             order.sell_claimed = order.sell_claimed.saturating_sub(claim.token_amount);
-            if order.sell_available == 0 && order.sell_claimed == 0 && order.status == OrderStatus::Open
+            if order.sell_available == 0
+                && order.sell_claimed == 0
+                && order.status == OrderStatus::Open
             {
                 order.status = OrderStatus::Filled;
+                m.open_orders_expiry_del
+                    .insert((order.expiry_block, order.order_id));
+                let open_cnt = staged_open_order_count(w, &m, &order.seller)?;
+                m.account_open_orders
+                    .insert(order.seller.clone(), open_cnt.saturating_sub(1));
             }
 
             let ref_fee = if claim.fee_to.is_some() {
@@ -1831,14 +2405,14 @@ fn execute_l1_transfer(
             };
             let buyer_receive = claim.token_amount - ref_fee;
 
-            let buyer_bal = read_balance_w(w, &claim.buyer, &claim.token)?
+            let buyer_bal = staged_balance(w, &m, &claim.buyer, &claim.token)?
                 .checked_add(buyer_receive)
                 .ok_or(ProtocolError::Overflow)?;
             m.balances
                 .insert(balance_key(&claim.buyer, &claim.token), buyer_bal);
             if let (Some(ref_acct), fee) = (&claim.fee_to, ref_fee) {
                 if fee > 0 {
-                    let ref_bal = read_balance_w(w, ref_acct, &claim.token)?
+                    let ref_bal = staged_balance(w, &m, ref_acct, &claim.token)?
                         .checked_add(fee)
                         .ok_or(ProtocolError::Overflow)?;
                     m.balances
@@ -1860,18 +2434,20 @@ fn execute_l1_transfer(
                     "l1_asset": tr.asset,
                 }),
             ));
-            Ok(Some(("l1.fill".into(), m)))
+            return Ok(Some(("l1.fill".into(), m)));
         }
 
-        // Empty memo / peg / refill / withdraw not targeting a registered vault are normal Hive transfers.
-        L1MemoAction::VaultPegIn { .. }
-        | L1MemoAction::VaultRefill
-        | L1MemoAction::VaultWithdrawFulfilled { .. } => Ok(None),
+        _ => {}
+    }
+
+    match matched_kind {
+        Some(k) => Ok(Some((k, m))),
+        None => Ok(None),
     }
 }
 
 // ---------------------------------------------------------------------------
-// Mutation application & deterministic Blake3 hashing
+// Mutation application & streaming Blake3 hashing
 // ---------------------------------------------------------------------------
 
 fn apply_mutations(
@@ -1882,10 +2458,11 @@ fn apply_mutations(
     op_index: u32,
     hasher: &mut blake3::Hasher,
 ) -> Result<Vec<u64>, EngineError> {
-    let mut is_empty = true;
+    if m.is_empty() {
+        return Ok(Vec::new());
+    }
 
     if !m.balances.is_empty() {
-        is_empty = false;
         let mut t = w.open_table(BALANCES)?;
         for (k, v) in &m.balances {
             if *v == 0 {
@@ -1896,7 +2473,6 @@ fn apply_mutations(
         }
     }
     if !m.lp_shares.is_empty() {
-        is_empty = false;
         let mut t = w.open_table(LP_SHARES)?;
         for (k, v) in &m.lp_shares {
             if *v == 0 {
@@ -1906,16 +2482,33 @@ fn apply_mutations(
             }
         }
     }
+    if !m.lp_shares_by_account.is_empty() {
+        let mut t = w.open_table(LP_SHARES_BY_ACCOUNT)?;
+        for (k, v) in &m.lp_shares_by_account {
+            if *v == 0 {
+                t.remove(k.as_str())?;
+            } else {
+                t.insert(k.as_str(), *v)?;
+            }
+        }
+    }
     if !m.tokens.is_empty() {
-        is_empty = false;
         let mut t = w.open_table(TOKENS)?;
         for (k, v) in &m.tokens {
             let b = serde_json::to_vec(v).map_err(|e| EngineError::Storage(e.to_string()))?;
             t.insert(k.as_str(), b.as_slice())?;
         }
     }
+    if !m.reserve_burns_set.is_empty() || !m.reserve_burns_del.is_empty() {
+        let mut t = w.open_table(RESERVE_BURNS)?;
+        for k in &m.reserve_burns_del {
+            t.remove(k.as_str())?;
+        }
+        for (k, v) in &m.reserve_burns_set {
+            t.insert(k.as_str(), *v)?;
+        }
+    }
     if !m.reservations_set.is_empty() || !m.reservations_del.is_empty() {
-        is_empty = false;
         let mut t = w.open_table(RESERVATIONS)?;
         for k in &m.reservations_del {
             t.remove(k.as_str())?;
@@ -1926,7 +2519,6 @@ fn apply_mutations(
         }
     }
     if !m.pools.is_empty() {
-        is_empty = false;
         let mut t = w.open_table(POOLS)?;
         for (k, v) in &m.pools {
             let b = serde_json::to_vec(v).map_err(|e| EngineError::Storage(e.to_string()))?;
@@ -1934,23 +2526,48 @@ fn apply_mutations(
         }
     }
     if !m.orders.is_empty() {
-        is_empty = false;
         let mut t = w.open_table(ORDERS)?;
         for (k, v) in &m.orders {
             let b = serde_json::to_vec(v).map_err(|e| EngineError::Storage(e.to_string()))?;
             t.insert(*k, b.as_slice())?;
         }
     }
+    if !m.open_orders_expiry_add.is_empty() || !m.open_orders_expiry_del.is_empty() {
+        let mut t = w.open_table(OPEN_ORDERS_BY_EXPIRY)?;
+        for k in &m.open_orders_expiry_del {
+            t.remove(*k)?;
+        }
+        for k in &m.open_orders_expiry_add {
+            t.insert(*k, ())?;
+        }
+    }
+    if !m.account_open_orders.is_empty() {
+        let mut t = w.open_table(ACCOUNT_OPEN_ORDERS)?;
+        for (k, v) in &m.account_open_orders {
+            if *v == 0 {
+                t.remove(k.as_str())?;
+            } else {
+                t.insert(k.as_str(), *v)?;
+            }
+        }
+    }
     if !m.claims.is_empty() {
-        is_empty = false;
         let mut t = w.open_table(CLAIMS)?;
         for (k, v) in &m.claims {
             let b = serde_json::to_vec(v).map_err(|e| EngineError::Storage(e.to_string()))?;
             t.insert(*k, b.as_slice())?;
         }
     }
+    if !m.active_claims_expiry_add.is_empty() || !m.active_claims_expiry_del.is_empty() {
+        let mut t = w.open_table(ACTIVE_CLAIMS_BY_EXPIRY)?;
+        for k in &m.active_claims_expiry_del {
+            t.remove(*k)?;
+        }
+        for k in &m.active_claims_expiry_add {
+            t.insert(*k, ())?;
+        }
+    }
     if !m.vaults.is_empty() {
-        is_empty = false;
         let mut t = w.open_table(VAULTS)?;
         for (k, v) in &m.vaults {
             let b = serde_json::to_vec(v).map_err(|e| EngineError::Storage(e.to_string()))?;
@@ -1958,24 +2575,24 @@ fn apply_mutations(
         }
     }
     if !m.vault_account_links.is_empty() {
-        is_empty = false;
         let mut t = w.open_table(VAULT_BY_ACCOUNT)?;
         for (k, v) in &m.vault_account_links {
             t.insert(k.as_str(), v.as_str())?;
         }
     }
     if !m.withdrawals.is_empty() {
-        is_empty = false;
         let mut t = w.open_table(WITHDRAWALS)?;
         for (k, v) in &m.withdrawals {
             let b = serde_json::to_vec(v).map_err(|e| EngineError::Storage(e.to_string()))?;
             t.insert(*k, b.as_slice())?;
         }
     }
-    if !m.indexers.is_empty() {
-        is_empty = false;
+    if !m.indexers_set.is_empty() || !m.indexers_del.is_empty() {
         let mut t = w.open_table(INDEXERS)?;
-        for (k, v) in &m.indexers {
+        for k in &m.indexers_del {
+            t.remove(k.as_str())?;
+        }
+        for (k, v) in &m.indexers_set {
             let b = serde_json::to_vec(v).map_err(|e| EngineError::Storage(e.to_string()))?;
             t.insert(k.as_str(), b.as_slice())?;
         }
@@ -1985,7 +2602,6 @@ fn apply_mutations(
         || m.next_claim_id.is_some()
         || m.next_burn_id.is_some()
     {
-        is_empty = false;
         let mut meta = w.open_table(META)?;
         if let Some(rs) = &m.reward_state {
             let b = serde_json::to_vec(rs).map_err(|e| EngineError::Storage(e.to_string()))?;
@@ -2004,9 +2620,9 @@ fn apply_mutations(
 
     let mut event_ids = Vec::new();
     if !m.events.is_empty() {
-        is_empty = false;
         let mut next_ev = read_meta_u64_w(w, "next_event_id")?;
         let mut ev_tbl = w.open_table(EVENTS)?;
+        let mut ev_idx = w.open_table(EVENTS_BY_BLOCK)?;
         for (kind, actor, details) in &m.events {
             let rec = EventRecord {
                 event_id: next_ev,
@@ -2019,6 +2635,7 @@ fn apply_mutations(
             };
             let b = serde_json::to_vec(&rec).map_err(|e| EngineError::Storage(e.to_string()))?;
             ev_tbl.insert(next_ev, b.as_slice())?;
+            ev_idx.insert((block_num, next_ev), ())?;
             event_ids.push(next_ev);
             next_ev += 1;
         }
@@ -2026,13 +2643,16 @@ fn apply_mutations(
         meta.insert("next_event_id", next_ev.to_be_bytes().as_slice())?;
     }
 
-    if !is_empty {
-        let canonical =
-            serde_json::to_vec(m).map_err(|e| EngineError::Storage(e.to_string()))?;
-        hasher.update(&canonical);
-    }
+    // Stream canonical mutation JSON directly into Blake3 (zero large Vec allocation!).
+    serde_json::to_writer(Blake3Writer(hasher), m)
+        .map_err(|e| EngineError::Storage(e.to_string()))?;
 
     Ok(event_ids)
+}
+
+fn hash_framed(h: &mut blake3::Hasher, data: &[u8]) {
+    h.update(&(data.len() as u64).to_be_bytes());
+    h.update(data);
 }
 
 fn compute_checkpoint_root(w: &WriteTransaction) -> Result<blake3::Hash, EngineError> {
@@ -2041,39 +2661,51 @@ fn compute_checkpoint_root(w: &WriteTransaction) -> Result<blake3::Hash, EngineE
 
     macro_rules! hash_str_bytes_table {
         ($tag:expr, $tbl:expr) => {{
-            h.update($tag);
+            hash_framed(&mut h, $tag);
             let t = w.open_table($tbl)?;
             for entry in t.iter()? {
                 let (k, v) = entry?;
-                h.update(k.value().as_bytes());
-                h.update(v.value());
+                hash_framed(&mut h, k.value().as_bytes());
+                hash_framed(&mut h, v.value());
             }
         }};
     }
     macro_rules! hash_str_u128_table {
         ($tag:expr, $tbl:expr) => {{
-            h.update($tag);
+            hash_framed(&mut h, $tag);
             let t = w.open_table($tbl)?;
             for entry in t.iter()? {
                 let (k, v) = entry?;
-                h.update(k.value().as_bytes());
+                hash_framed(&mut h, k.value().as_bytes());
+                h.update(&v.value().to_be_bytes());
+            }
+        }};
+    }
+    macro_rules! hash_str_u64_table {
+        ($tag:expr, $tbl:expr) => {{
+            hash_framed(&mut h, $tag);
+            let t = w.open_table($tbl)?;
+            for entry in t.iter()? {
+                let (k, v) = entry?;
+                hash_framed(&mut h, k.value().as_bytes());
                 h.update(&v.value().to_be_bytes());
             }
         }};
     }
     macro_rules! hash_u64_bytes_table {
         ($tag:expr, $tbl:expr) => {{
-            h.update($tag);
+            hash_framed(&mut h, $tag);
             let t = w.open_table($tbl)?;
             for entry in t.iter()? {
                 let (k, v) = entry?;
                 h.update(&k.value().to_be_bytes());
-                h.update(v.value());
+                hash_framed(&mut h, v.value());
             }
         }};
     }
 
     hash_str_bytes_table!(b"TOKENS", TOKENS);
+    hash_str_u64_table!(b"RESERVE_BURNS", RESERVE_BURNS);
     hash_str_bytes_table!(b"RESERVATIONS", RESERVATIONS);
     hash_str_u128_table!(b"BALANCES", BALANCES);
     hash_str_bytes_table!(b"POOLS", POOLS);
@@ -2082,16 +2714,63 @@ fn compute_checkpoint_root(w: &WriteTransaction) -> Result<blake3::Hash, EngineE
     hash_u64_bytes_table!(b"CLAIMS", CLAIMS);
     hash_str_bytes_table!(b"VAULTS", VAULTS);
     hash_u64_bytes_table!(b"WITHDRAWALS", WITHDRAWALS);
+    hash_str_u64_table!(b"WITNESS_LAST_BLOCK", WITNESS_LAST_BLOCK);
     hash_str_bytes_table!(b"INDEXERS", INDEXERS);
+
+    // Include consensus META keys (reward_state + counters) in checkpoint commitment (L-3).
+    {
+        hash_framed(&mut h, b"META_CONSENSUS");
+        let meta = w.open_table(META)?;
+        for key in [
+            "reward_state",
+            "next_order_id",
+            "next_claim_id",
+            "next_burn_id",
+        ] {
+            if let Some(v) = meta.get(key)? {
+                hash_framed(&mut h, key.as_bytes());
+                hash_framed(&mut h, v.value());
+            }
+        }
+    }
 
     Ok(h.finalize())
 }
 
 // ---------------------------------------------------------------------------
-// Internal redb read helpers
+// Internal redb & staged read helpers
 // ---------------------------------------------------------------------------
 
-fn read_u64_meta(t: &impl ReadableTable<&'static str, &'static [u8]>, key: &str) -> Result<u64, EngineError> {
+fn staged_balance(
+    w: &WriteTransaction,
+    m: &OpMutations,
+    account: &str,
+    symbol: &str,
+) -> Result<u128, EngineError> {
+    let k = balance_key(account, symbol);
+    if let Some(&v) = m.balances.get(&k) {
+        return Ok(v);
+    }
+    read_balance_w(w, account, symbol)
+}
+
+fn staged_open_order_count(
+    w: &WriteTransaction,
+    m: &OpMutations,
+    account: &str,
+) -> Result<u64, EngineError> {
+    if let Some(&v) = m.account_open_orders.get(account) {
+        return Ok(v);
+    }
+    let t = w.open_table(ACCOUNT_OPEN_ORDERS)?;
+    let res = t.get(account)?.map(|v| v.value()).unwrap_or(0);
+    Ok(res)
+}
+
+fn read_u64_meta(
+    t: &impl ReadableTable<&'static str, &'static [u8]>,
+    key: &str,
+) -> Result<u64, EngineError> {
     let v = t
         .get(key)?
         .ok_or_else(|| EngineError::Storage(format!("missing meta key: {key}")))?;
@@ -2145,6 +2824,12 @@ fn read_token_w(w: &WriteTransaction, symbol: &str) -> Result<Option<TokenRecord
         ),
         None => None,
     };
+    Ok(res)
+}
+
+fn read_reserve_burn_w(w: &WriteTransaction, key: &str) -> Result<Option<u64>, EngineError> {
+    let t = w.open_table(RESERVE_BURNS)?;
+    let res = t.get(key)?.map(|v| v.value());
     Ok(res)
 }
 

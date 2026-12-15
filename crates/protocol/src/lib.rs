@@ -63,7 +63,7 @@ mod tests {
 
     #[test]
     fn custom_json_auth_rules() {
-        let swap_json = r#"{"op":"pool.swap","route":["AAA:BBB"],"token_in":"AAA","amount_in":"10000","min_out":"1","max_block":100,"fee_to":"hive-swap-fees"}"#;
+        let swap_json = r#"{"op":"pool.swap","route":["AAA:BBB:50"],"token_in":"AAA","amount_in":"10000","min_out":"1","max_block":100,"fee_to":"hive-swap-fees"}"#;
         let active_cj = CustomJsonOp {
             id: PROTOCOL_ID.into(),
             required_auths: vec!["alice".into()],

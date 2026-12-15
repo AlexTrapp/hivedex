@@ -13,6 +13,8 @@ pub struct TokenRecord {
     pub mintable: bool,
     pub mode: TokenMode,
     pub created_block: u64,
+    #[serde(default)]
+    pub last_meta_block: u64,
     pub metadata: TokenMetadata,
 }
 
@@ -162,6 +164,11 @@ pub struct RewardEpochState {
     pub epoch_start_block: u64,
     pub epoch_end_block: u64,
     pub recipient: String,
+    /// Previous epoch's recipient accepted during the first `EPOCH_GRACE_BLOCKS` of the new epoch.
+    #[serde(default)]
+    pub prev_recipient: Option<String>,
+    #[serde(default)]
+    pub prev_recipient_grace_until: u64,
     #[serde(with = "u128_str")]
     pub total_hive_distributed: u128,
 }
