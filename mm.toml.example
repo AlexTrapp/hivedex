@@ -38,11 +38,11 @@ daily_buy_cap_hive = "100.000"
 # ----------------------------------------------------------------------------
 
 [[markets]]
-symbol = "HONEYPOT"
+symbol = "PIZZA"
 enabled = true
-initial_price_hive = 0.001     # Starting mid price (HIVE per 1 HONEYPOT)
-hive_budget = "25.000"         # Max 25 HIVE risked on HONEYPOT bids
-token_budget = "25000"         # Spread up to 25,000 HONEYPOT across 10 Ask rungs
+initial_price_hive = 0.001     # Starting mid price (HIVE per 1 PIZZA)
+hive_budget = "25.000"         # Max 25 HIVE risked on PIZZA bids
+token_budget = "25000"         # Spread up to 25,000 PIZZA across 10 Ask rungs
 circuit_breaker_15m_hive = "12.500"  # Pause buys for 5m if >12.5 HIVE dumped in 15m
 post_ask_ladder = true
 post_bid_ladder = true

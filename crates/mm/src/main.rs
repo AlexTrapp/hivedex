@@ -75,7 +75,7 @@ struct Args {
     #[arg(long, env = "MM_CONFIG")]
     config: Option<PathBuf>,
 
-    /// Primary target HiveDEX token symbol when not using `mm.toml` (e.g. HONEYPOT)
+    /// Primary target HiveDEX token symbol when not using `mm.toml` (e.g. PIZZA)
     #[arg(long, env = "MM_TOKEN", default_value = "")]
     token: String,
 

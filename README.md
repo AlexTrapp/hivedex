@@ -9,7 +9,7 @@ A minimal, auditable, **100% zero-custody** Layer-2 token, native staking, and *
 
 ---
 
-- **Zero Wrapped HIVE / Zero Central Vaults / Zero Honeypots:** Every trade settles directly in **real Layer-1 `HIVE`** between user wallets.
+- **Zero Wrapped HIVE / Zero Central Vaults / Zero Custody:** Every trade settles directly in **real Layer-1 `HIVE`** between user wallets.
 - **Single binary (`hivedexd`):** Hive L1 block indexer + embedded ACID DB (`redb`) + public HTTP API (`axum`). No MongoDB, no Postgres, no private keys.
 - **Verifiable consensus:** Rolling Blake3 `state_root` every block + full-state `checkpoint_root` every 1,000 blocks.
 - **Two-Way Native L1 HIVE Trading:**
@@ -54,8 +54,8 @@ Run our native Rust `hivedex-mm` binary (~8 MiB RAM, embedded `redb`, exact `U25
 ```env
 MM_ACCOUNT=your-mm-account
 MM_ACTIVE_KEY=5J...
-MM_TOKEN=HONEYPOT          # primary curve token (optional if MM_CURVE_ENABLED=false)
-MM_TOKENS=HONEYPOT         # comma-separated allowed tokens for Limit Buys (or * for any)
+MM_TOKEN=PIZZA             # primary curve token (optional if MM_CURVE_ENABLED=false)
+MM_TOKENS=PIZZA            # comma-separated allowed tokens for Limit Buys (or * for any)
 MM_CURVE_ENABLED=true      # set false for pure Limit-Buy-Only mode
 MM_SPREAD_BPS=100
 MM_VIRTUAL_HIVE=100
