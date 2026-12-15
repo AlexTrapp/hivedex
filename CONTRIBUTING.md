@@ -1,0 +1,67 @@
+# Contributing to HiveDEX V2
+
+Thanks for helping build **HiveDEX V2** — a zero-custody, deterministic Layer-2 DEX on the Hive blockchain.
+
+Full protocol specs, op schemas, and node/bot guides live at **[hive-swap.com/docs](https://www.hive-swap.com/docs)** (and machine-readable docs at [llms-full.txt](https://www.hive-swap.com/llms-full.txt)).
+
+---
+
+## Development Setup
+
+### Prerequisites
+- Rust `1.80+` (`rustup`)
+- Git
+
+### Common Commands
+
+```bash
+# Run the full workspace test suite
+cargo test --workspace
+
+# Run Clippy with warnings denied (required for CI)
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Run a local node synced from mainnet genesis
+HIVEDEX_GENESIS_BLOCK=112549930 cargo run -p hivedex-node -- --data-dir ./data --bind 127.0.0.1:8080
+```
+
+---
+
+## Pull Request Guidelines
+
+1. **Fork & branch** from `main` using a descriptive branch name (`feat/...`, `fix/...`, `docs/...`).
+2. **Use Conventional Commits** where possible (`feat:`, `fix:`, `perf:`, `docs:`, `chore:`).
+3. **Keep PRs focused** — one logical change per pull request.
+4. **Add tests** for any new op, executor edge case, or bug fix.
+5. **Pass all checks locally** (`cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`).
+6. **AI-assisted contributions** are welcome — please note it in the PR description and personally review, run, and verify every change you submit.
+
+### Consensus Safety Rule (Critical)
+
+HiveDEX V2 nodes derive identical state purely from Hive Layer-1 blocks starting at genesis block **`112549930`**.
+
+- **Never** alter execution rules retroactively for already-finalized blocks.
+- Any consensus or state-transition change **must** be gated behind a future Hive block height constant (activation block) so full replays from genesis `112549930` remain 100% deterministic and produce identical `state_root` hashes across all nodes.
+
+---
+
+## Forking & Project Continuity
+
+HiveDEX V2 is intentionally designed so **no single person, server, or account is required for the protocol to survive**:
+
+- **Permissive License:** Dual-licensed under **MIT** ([LICENSE-MIT](LICENSE-MIT)) and **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)). Anyone is explicitly free to fork, mirror, rebrand, self-host, or assume long-term maintenance of the protocol if the original maintainers step away.
+- **Zero Admin Keys & Zero Custody:** Protocol state lives on Hive Layer-1 `custom_json` and `transfer` operations. There are no protocol admin keys, pause switches, or custodial smart contracts.
+- **Independent Replay:** Any operator can reconstruct the entire live DEX state from scratch with:
+  ```bash
+  docker compose up -d
+  ```
+  using `HIVEDEX_GENESIS_BLOCK=112549930` and any public Hive L1 API node.
+- **Independent Frontends & Bots:** Any community frontend (such as a fork of [`hive-swap`](https://github.com/CryptoGnome/hive-swap)) can point at any independent `hivedexd` RPC URL, and anyone can run independent `hivedex-mm` market makers. Operational accounts like `@hive-swap.com` and `@hive-swap-fees` have no special consensus privileges over other tokens, markets, or nodes.
+- **Community Upgrades:** If the community coordinates a future protocol upgrade under a fork, node operators simply agree on a shared activation block height and publish a tagged release.
+
+---
+
+## Security & Conduct
+
+- Report security issues privately via [SECURITY.md](SECURITY.md) — never in public issues.
+- All participants agree to follow our [Code of Conduct](CODE_OF_CONDUCT.md).

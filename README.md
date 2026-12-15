@@ -10,6 +10,7 @@
 [![Docs](https://img.shields.io/badge/Docs-Read%20the%20Guide-18181b?style=for-the-badge&logo=readthedocs&logoColor=white)](https://www.hive-swap.com/docs)
 [![Rust](https://img.shields.io/badge/Rust-100%25%20Workspace-dea584?style=for-the-badge&logo=rust&logoColor=000)](https://www.rust-lang.org)
 [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/H5sZuCP9Fy)
+[![CI](https://img.shields.io/github/actions/workflow/status/CryptoGnome/hivedex/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/CryptoGnome/hivedex/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-22c55e?style=for-the-badge)](./LICENSE-MIT)
 
 [Live App](https://www.hive-swap.com) · [Full Documentation](https://www.hive-swap.com/docs) · [Public RPC](https://rpc.hive-swap.com/v1/status) · [Nodes & Solvers](https://www.hive-swap.com/nodes) · [AI Agent Runbook (`llms.txt`)](https://www.hive-swap.com/llms-full.txt)
@@ -33,6 +34,6 @@ HIVEDEX_GENESIS_BLOCK=112549930 docker compose up -d --build
 
 > Full node requirements, archive mode, market maker setup, protocol schemas, and SDK guides live at **[hive-swap.com/docs](https://www.hive-swap.com/docs)**.
 
-## License
+## Contributing, Security & License
 
-Dual-licensed under [MIT](./LICENSE-MIT) or [Apache-2.0](./LICENSE-APACHE).
+[Contributing & Forking Guide](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md) · [Code of Conduct](./CODE_OF_CONDUCT.md) · Dual-licensed under [MIT](./LICENSE-MIT) or [Apache-2.0](./LICENSE-APACHE).
