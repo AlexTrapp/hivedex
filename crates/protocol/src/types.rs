@@ -410,6 +410,8 @@ pub enum HiveOperation {
     CustomJson(CustomJsonOp),
     Transfer(L1TransferOp),
     DelegateVestingShares(L1DelegateVestsOp),
+    LimitOrderCreate(L1LimitOrderCreateOp),
+    LimitOrderCancel(L1LimitOrderCancelOp),
     Other,
 }
 
@@ -436,4 +438,23 @@ pub struct L1DelegateVestsOp {
     pub delegator: String,
     pub delegatee: String,
     pub vesting_shares_raw: u128,
+}
+
+/// Native Hive L1 `limit_order_create` op (indexed non-consensus for HiveSwap Explorer visibility).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct L1LimitOrderCreateOp {
+    pub owner: String,
+    pub orderid: u32,
+    pub amount_to_sell_raw: u128,
+    pub sell_asset: L1Asset,
+    pub min_to_receive_raw: u128,
+    pub receive_asset: L1Asset,
+    pub fill_or_kill: bool,
+}
+
+/// Native Hive L1 `limit_order_cancel` op (indexed non-consensus for HiveSwap Explorer visibility).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct L1LimitOrderCancelOp {
+    pub owner: String,
+    pub orderid: u32,
 }

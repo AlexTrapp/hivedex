@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use hivedex_protocol::{
     parse_hive_l1_amount, parse_hive_vests_amount, CustomJsonOp, HiveBlock, HiveOperation,
-    HiveTransaction, L1Asset, L1DelegateVestsOp, L1TransferOp,
+    HiveTransaction, L1Asset, L1DelegateVestsOp, L1LimitOrderCancelOp, L1LimitOrderCreateOp,
+    L1TransferOp,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -397,6 +398,46 @@ fn decode_operation(op: &Value) -> HiveOperation {
                 delegatee,
                 vesting_shares_raw,
             })
+        }
+        "limit_order_create" | "limit_order_create_operation" => {
+            let owner = val
+                .get("owner")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let orderid = val.get("orderid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let Some((amount_to_sell_raw, sell_asset)) =
+                val.get("amount_to_sell").and_then(decode_hive_amount)
+            else {
+                return HiveOperation::Other;
+            };
+            let Some((min_to_receive_raw, receive_asset)) =
+                val.get("min_to_receive").and_then(decode_hive_amount)
+            else {
+                return HiveOperation::Other;
+            };
+            let fill_or_kill = val
+                .get("fill_or_kill")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            HiveOperation::LimitOrderCreate(L1LimitOrderCreateOp {
+                owner,
+                orderid,
+                amount_to_sell_raw,
+                sell_asset,
+                min_to_receive_raw,
+                receive_asset,
+                fill_or_kill,
+            })
+        }
+        "limit_order_cancel" | "limit_order_cancel_operation" => {
+            let owner = val
+                .get("owner")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let orderid = val.get("orderid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            HiveOperation::LimitOrderCancel(L1LimitOrderCancelOp { owner, orderid })
         }
         _ => HiveOperation::Other,
     }

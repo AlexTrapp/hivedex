@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -10,22 +11,69 @@ use axum::routing::get;
 use axum::{Json, Router};
 use hivedex_engine::{CandleInterval, Engine, EngineError, IntentStatus, OrderStatus};
 use hivedex_protocol::{CLAIM_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, TOKEN_CREATE_FEE_ACCOUNT};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::broadcast;
 use tower::limit::ConcurrencyLimitLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
-use tracing::error;
+use tracing::{debug, error};
+
+/// Maximum simultaneous public WebSocket subscribers per node (DoS guard).
+const MAX_WS_CLIENTS: usize = 512;
+
+/// Real-time push event broadcast over `/v1/ws` whenever a Hive block is indexed.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WsEvent {
+    Hello {
+        protocol_id: String,
+        version: String,
+        synced_block: u64,
+        chain_lib: u64,
+        blocks_behind: u64,
+        state_root: String,
+        op_count: u64,
+        ws_clients: usize,
+    },
+    Block {
+        synced_block: u64,
+        chain_lib: u64,
+        blocks_behind: u64,
+        state_root: String,
+        ops_applied: u64,
+        tx_ids: Vec<String>,
+        event_kinds: Vec<String>,
+        accounts: Vec<String>,
+    },
+}
 
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<Engine>,
     pub chain_lib: Arc<AtomicU64>,
+    pub ws_tx: broadcast::Sender<WsEvent>,
+    pub ws_clients: Arc<AtomicUsize>,
+}
+
+impl AppState {
+    pub fn new(
+        engine: Arc<Engine>,
+        chain_lib: Arc<AtomicU64>,
+        ws_tx: broadcast::Sender<WsEvent>,
+    ) -> Self {
+        Self {
+            engine,
+            chain_lib,
+            ws_tx,
+            ws_clients: Arc::new(AtomicUsize::new(0)),
+        }
+    }
 }
 
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    let rest = Router::new()
         .route("/", get(health))
         .route("/health", get(health))
         .route("/v1/status", get(status))
@@ -49,10 +97,117 @@ pub fn build_router(state: AppState) -> Router {
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(5),
-        ))
+        ));
+
+    // WebSocket endpoint sits outside the 5s HTTP TimeoutLayer & 64-req ConcurrencyLimitLayer,
+    // guarded by its own MAX_WS_CLIENTS atomic cap.
+    Router::new()
+        .route("/v1/ws", get(ws_upgrade))
+        .merge(rest)
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+async fn ws_upgrade(ws: WebSocketUpgrade, State(st): State<AppState>) -> Response {
+    let current = st.ws_clients.load(Ordering::Relaxed);
+    if current >= MAX_WS_CLIENTS {
+        return api_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WS_CAPACITY",
+            "websocket subscriber limit reached",
+        );
+    }
+    ws.max_message_size(4096)
+        .on_upgrade(move |socket| handle_ws(socket, st))
+}
+
+struct WsClientGuard(Arc<AtomicUsize>);
+impl Drop for WsClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+async fn handle_ws(mut socket: WebSocket, st: AppState) {
+    let active_now = st.ws_clients.fetch_add(1, Ordering::Relaxed) + 1;
+    let _guard = WsClientGuard(Arc::clone(&st.ws_clients));
+    debug!(ws_clients = active_now, "websocket client connected");
+
+    // Send immediate hello snapshot so the client has synced state on connect
+    if let Ok(Ok(s)) =
+        tokio::task::spawn_blocking({
+            let eng = Arc::clone(&st.engine);
+            move || eng.status()
+        })
+        .await
+    {
+        let lib = st.chain_lib.load(Ordering::Relaxed);
+        let hello = WsEvent::Hello {
+            protocol_id: s.protocol_id,
+            version: s.version,
+            synced_block: s.synced_block,
+            chain_lib: lib,
+            blocks_behind: lib.saturating_sub(s.synced_block),
+            state_root: s.state_root,
+            op_count: s.op_count,
+            ws_clients: active_now,
+        };
+        if let Ok(txt) = serde_json::to_string(&hello) {
+            if socket.send(Message::Text(txt.into())).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    let mut rx = st.ws_tx.subscribe();
+    let mut ping_iv = tokio::time::interval(Duration::from_secs(25));
+    ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick
+    ping_iv.tick().await;
+
+    loop {
+        tokio::select! {
+            ev = rx.recv() => {
+                match ev {
+                    Ok(event) => {
+                        if let Ok(txt) = serde_json::to_string(&event) {
+                            if socket.send(Message::Text(txt.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Slow client missed older frames; continue seamlessly with latest events
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = ping_iv.tick() => {
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Ping(payload))) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Text(txt))) if txt.trim().eq_ignore_ascii_case("ping") => {
+                        if socket.send(Message::Text("{\"type\":\"pong\"}".into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 fn api_err(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
@@ -129,6 +284,8 @@ async fn status(State(st): State<AppState>) -> Response {
                 "token_create_fee_hive_raw": SYMBOL_RESERVE_HIVE_RAW.to_string(),
                 "token_create_fee_account": TOKEN_CREATE_FEE_ACCOUNT,
                 "claim_fee_account": CLAIM_FEE_ACCOUNT,
+                "ws_supported": true,
+                "ws_clients": st.ws_clients.load(Ordering::Relaxed),
             }))
             .into_response()
         }
@@ -611,10 +768,12 @@ mod tests {
             })
             .unwrap();
 
-        let app = build_router(AppState {
+        let (ws_tx, _) = broadcast::channel(32);
+        let app = build_router(AppState::new(
             engine,
-            chain_lib: Arc::new(AtomicU64::new(101)),
-        });
+            Arc::new(AtomicU64::new(101)),
+            ws_tx,
+        ));
 
         let (st, v) = get_json(&app, "/v1/markets").await;
         assert_eq!(st, StatusCode::OK);

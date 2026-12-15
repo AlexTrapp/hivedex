@@ -97,6 +97,12 @@ pub struct BlockSummary {
     pub state_root: String,
     pub checkpoint_root: Option<String>,
     pub ops_applied: u64,
+    /// Transaction IDs indexed in this block (both L2 consensus ops and non-consensus HiveSwap L1 swaps/directory ops).
+    pub tx_ids: Vec<String>,
+    /// Distinct event/op kinds emitted in this block (e.g. `l1.swap`, `order.filled`, `intent.filled`).
+    pub event_kinds: Vec<String>,
+    /// Distinct accounts involved in ops in this block (for live WebSocket client refresh triggers).
+    pub accounts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1044,16 +1050,39 @@ impl Engine {
         hasher.update(block.block_id.as_bytes());
 
         let mut ops_applied: u64 = 0;
+        let mut block_tx_ids: Vec<String> = Vec::new();
+        let mut block_event_kinds: BTreeSet<String> = BTreeSet::new();
+        let mut block_accounts: BTreeSet<String> = BTreeSet::new();
 
         // 1. Deterministic indexed per-block lifecycle hooks (claims, orders, intents, unstakes).
         let hook_muts = run_block_hooks(&w, block.block_num)?;
         if !hook_muts.is_empty() {
+            for ev in &hook_muts.events {
+                block_event_kinds.insert(ev.0.clone());
+                block_accounts.insert(ev.1.clone());
+            }
             apply_mutations(&w, &hook_muts, block.block_num, "system", 0, &mut hasher)?;
         }
 
         // 2. Execute transactions & operations in canonical Hive block order.
         for tx in &block.transactions {
             let mut tx_results = Vec::new();
+
+            // Pre-scan tx for HiveSwap L1 fee / multi-route markers so `limit_order_create` ops
+            // placed via HiveSwap (HBD <-> HIVE & Multi-Route Leg 1) are logged cleanly in the Explorer.
+            let mut tx_l1_fee: Option<(u128, L1Asset, bool)> = None;
+            let mut tx_has_hivedex_claim = false;
+            for scan_op in &tx.operations {
+                if let HiveOperation::Transfer(tr) = scan_op {
+                    if tr.to == CLAIM_FEE_ACCOUNT && tr.memo.starts_with("hiveswap:l1_fee") {
+                        let is_mr = tr.memo.contains("multiroute");
+                        tx_l1_fee = Some((tr.amount_raw, tr.asset, is_mr));
+                    } else if tr.memo.starts_with("hivedex:claim:") {
+                        tx_has_hivedex_claim = true;
+                    }
+                }
+            }
+
             for (op_idx, op) in tx.operations.iter().enumerate() {
                 let op_idx_u32 = op_idx as u32;
                 match op {
@@ -1061,6 +1090,7 @@ impl Engine {
                         Ok(None) | Err(_) => {}
                         Ok(Some(parsed)) => {
                             let kind = op_kind_name(&parsed.op).to_string();
+                            block_accounts.insert(parsed.sender.as_str().to_string());
                             if matches!(
                                 parsed.op,
                                 ProtocolOp::NodeAnnounce { .. }
@@ -1078,6 +1108,7 @@ impl Engine {
                                     &parsed,
                                 ) {
                                     Ok(event_ids) => {
+                                        block_event_kinds.insert(kind.clone());
                                         tx_results.push(TxOpResult {
                                             block_num: block.block_num,
                                             op_index: op_idx_u32,
@@ -1102,6 +1133,10 @@ impl Engine {
                             }
                             match execute_protocol_op(&w, block.block_num, &parsed) {
                                 Ok(muts) => {
+                                    for ev in &muts.events {
+                                        block_event_kinds.insert(ev.0.clone());
+                                        block_accounts.insert(ev.1.clone());
+                                    }
                                     let event_ids = apply_mutations(
                                         &w,
                                         &muts,
@@ -1136,6 +1171,12 @@ impl Engine {
                     HiveOperation::Transfer(tr) => {
                         match execute_l1_transfer(&w, block.block_num, tr) {
                             Ok(Some((kind, muts, settled_trade))) => {
+                                block_accounts.insert(tr.from.clone());
+                                block_accounts.insert(tr.to.clone());
+                                for ev in &muts.events {
+                                    block_event_kinds.insert(ev.0.clone());
+                                    block_accounts.insert(ev.1.clone());
+                                }
                                 let event_ids = apply_mutations(
                                     &w,
                                     &muts,
@@ -1178,6 +1219,11 @@ impl Engine {
                     HiveOperation::DelegateVestingShares(dv) => {
                         match execute_l1_delegate_vests(&w, block.block_num, dv) {
                             Ok(Some(muts)) => {
+                                block_accounts.insert(dv.delegator.clone());
+                                block_accounts.insert(dv.delegatee.clone());
+                                for ev in &muts.events {
+                                    block_event_kinds.insert(ev.0.clone());
+                                }
                                 let event_ids = apply_mutations(
                                     &w,
                                     &muts,
@@ -1209,10 +1255,106 @@ impl Engine {
                             }
                         }
                     }
+                    HiveOperation::LimitOrderCreate(lo) => {
+                        // Non-consensus HiveSwap L1 Internal Market Explorer logging (never alters `state_root`):
+                        // Matches txs carrying HiveSwap's fee memo (`hiveswap:l1_fee`), multi-route `hivedex:claim:`,
+                        // or HiveSwap's `0x4853xxxx` ("HS") orderid tag (0%-fee swaps & standing L1 limit orders).
+                        const HIVESWAP_ORDERID_MASK: u32 = 0xFFFF_0000;
+                        const HIVESWAP_ORDERID_PREFIX: u32 = 0x4853_0000;
+                        let is_hiveswap_tagged = (lo.orderid & HIVESWAP_ORDERID_MASK) == HIVESWAP_ORDERID_PREFIX;
+                        if tx_l1_fee.is_some() || tx_has_hivedex_claim || is_hiveswap_tagged {
+                            let kind = if lo.fill_or_kill {
+                                "l1.swap".to_string()
+                            } else {
+                                "l1.limit_order".to_string()
+                            };
+                            let sell_asset_str = match lo.sell_asset {
+                                L1Asset::Hive => "HIVE",
+                                L1Asset::Hbd => "HBD",
+                            };
+                            let recv_asset_str = match lo.receive_asset {
+                                L1Asset::Hive => "HIVE",
+                                L1Asset::Hbd => "HBD",
+                            };
+                            let (fee_amount, fee_asset, multiroute) = match tx_l1_fee {
+                                Some((amt, asset, mr)) => (
+                                    amt.to_string(),
+                                    match asset {
+                                        L1Asset::Hive => "HIVE",
+                                        L1Asset::Hbd => "HBD",
+                                    },
+                                    mr || tx_has_hivedex_claim,
+                                ),
+                                None => ("0".to_string(), sell_asset_str, tx_has_hivedex_claim),
+                            };
+                            let details = serde_json::json!({
+                                "owner": lo.owner,
+                                "order_id": lo.orderid,
+                                "sell_amount": lo.amount_to_sell_raw.to_string(),
+                                "sell_asset": sell_asset_str,
+                                "min_receive_amount": lo.min_to_receive_raw.to_string(),
+                                "min_receive_asset": recv_asset_str,
+                                "fee_amount": fee_amount,
+                                "fee_asset": fee_asset,
+                                "fill_or_kill": lo.fill_or_kill,
+                                "multiroute": multiroute,
+                            });
+                            let ev_id = append_non_consensus_event(
+                                &w,
+                                block.block_num,
+                                &tx.tx_id,
+                                op_idx_u32,
+                                &kind,
+                                &lo.owner,
+                                details,
+                            )?;
+                            block_event_kinds.insert(kind.clone());
+                            block_accounts.insert(lo.owner.clone());
+                            tx_results.push(TxOpResult {
+                                block_num: block.block_num,
+                                op_index: op_idx_u32,
+                                op_kind: kind,
+                                ok: true,
+                                error: None,
+                                event_ids: vec![ev_id],
+                            });
+                        }
+                    }
+                    HiveOperation::LimitOrderCancel(lc) => {
+                        const HIVESWAP_ORDERID_MASK: u32 = 0xFFFF_0000;
+                        const HIVESWAP_ORDERID_PREFIX: u32 = 0x4853_0000;
+                        if (lc.orderid & HIVESWAP_ORDERID_MASK) == HIVESWAP_ORDERID_PREFIX {
+                            let kind = "l1.limit_cancel".to_string();
+                            let details = serde_json::json!({
+                                "owner": lc.owner,
+                                "order_id": lc.orderid,
+                            });
+                            let ev_id = append_non_consensus_event(
+                                &w,
+                                block.block_num,
+                                &tx.tx_id,
+                                op_idx_u32,
+                                &kind,
+                                &lc.owner,
+                                details,
+                            )?;
+                            block_event_kinds.insert(kind.clone());
+                            block_accounts.insert(lc.owner.clone());
+                            tx_results.push(TxOpResult {
+                                block_num: block.block_num,
+                                op_index: op_idx_u32,
+                                op_kind: kind,
+                                ok: true,
+                                error: None,
+                                event_ids: vec![ev_id],
+                            });
+                        }
+                    }
                     HiveOperation::Other => {}
                 }
             }
             if !tx_results.is_empty() {
+                block_tx_ids.push(tx.tx_id.clone());
                 let mut tr_tbl = w.open_table(TX_RESULTS)?;
                 let mut tr_idx = w.open_table(TX_RESULTS_BY_BLOCK)?;
                 let bytes = serde_json::to_vec(&tx_results)
@@ -1268,6 +1410,9 @@ impl Engine {
             state_root: new_root.to_hex().to_string(),
             checkpoint_root,
             ops_applied,
+            tx_ids: block_tx_ids,
+            event_kinds: block_event_kinds.into_iter().collect(),
+            accounts: block_accounts.into_iter().collect(),
         })
     }
 }
@@ -2912,6 +3057,29 @@ fn execute_directory_op(
         _ => return Ok(vec![]),
     };
 
+    let ev_id = append_non_consensus_event(
+        w,
+        block_num,
+        tx_id,
+        op_index,
+        &ev_kind,
+        sender,
+        ev_details,
+    )?;
+    Ok(vec![ev_id])
+}
+
+/// Append a non-consensus event (directory ops & HiveSwap L1 internal-market swaps) to `EVENTS`.
+/// Never alters `state_root` or `checkpoint_root`.
+fn append_non_consensus_event(
+    w: &WriteTransaction,
+    block_num: u64,
+    tx_id: &str,
+    op_index: u32,
+    ev_kind: &str,
+    actor: &str,
+    ev_details: serde_json::Value,
+) -> Result<u64, EngineError> {
     let mut next_ev = read_meta_u64_w(w, "next_event_id")?;
     let mut ev_tbl = w.open_table(EVENTS)?;
     let mut ev_idx = w.open_table(EVENTS_BY_BLOCK)?;
@@ -2920,8 +3088,8 @@ fn execute_directory_op(
         block_num,
         tx_id: tx_id.to_string(),
         op_index,
-        kind: ev_kind,
-        actor: sender.to_string(),
+        kind: ev_kind.to_string(),
+        actor: actor.to_string(),
         details: ev_details,
     };
     let b = serde_json::to_vec(&rec).map_err(|e| EngineError::Storage(e.to_string()))?;
@@ -2931,7 +3099,7 @@ fn execute_directory_op(
     next_ev += 1;
     let mut meta = w.open_table(META)?;
     meta.insert("next_event_id", next_ev.to_be_bytes().as_slice())?;
-    Ok(vec![ev_id])
+    Ok(ev_id)
 }
 
 // ---------------------------------------------------------------------------

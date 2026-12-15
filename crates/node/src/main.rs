@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
-use hivedex_api::{build_router, AppState};
+use hivedex_api::{build_router, AppState, WsEvent};
 use hivedex_engine::{Engine, EngineConfig};
 use hivedex_hive_rpc::HiveRpcClient;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tracing::{error, info, warn};
 
 #[derive(Parser, Debug)]
@@ -121,11 +121,13 @@ async fn main() -> Result<()> {
     );
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let (ws_tx, _) = broadcast::channel::<WsEvent>(256);
 
     // Background Hive L1 block sync loop
     let sync_engine = Arc::clone(&engine);
     let sync_rpc = Arc::clone(&rpc);
     let sync_lib = Arc::clone(&chain_lib);
+    let sync_ws_tx = ws_tx.clone();
     let batch_size = cli.batch_size.clamp(1, 1000);
     let poll_dur = Duration::from_millis(cli.poll_ms.max(500));
 
@@ -164,20 +166,37 @@ async fn main() -> Result<()> {
                             Ok(blocks) => {
                                 let engine_ref = Arc::clone(&sync_engine);
                                 let res = tokio::task::spawn_blocking(move || {
-                                    let mut last_summary = None;
+                                    let mut summaries = Vec::with_capacity(blocks.len());
                                     for blk in &blocks {
                                         if blk.block_num > lib {
                                             break;
                                         }
-                                        last_summary = Some(engine_ref.apply_block(blk)?);
+                                        summaries.push(engine_ref.apply_block(blk)?);
                                     }
-                                    Ok::<_, hivedex_engine::EngineError>(last_summary)
+                                    Ok::<_, hivedex_engine::EngineError>(summaries)
                                 })
                                 .await;
 
                                 match res {
-                                    Ok(Ok(Some(sum))) => {
+                                    Ok(Ok(summaries)) if !summaries.is_empty() => {
+                                        let last_idx = summaries.len() - 1;
+                                        for (i, s) in summaries.iter().enumerate() {
+                                            if i == last_idx || s.ops_applied > 0 || !s.tx_ids.is_empty() {
+                                                let _ = sync_ws_tx.send(WsEvent::Block {
+                                                    synced_block: s.block_num,
+                                                    chain_lib: lib,
+                                                    blocks_behind: lib.saturating_sub(s.block_num),
+                                                    state_root: s.state_root.clone(),
+                                                    ops_applied: s.ops_applied,
+                                                    tx_ids: s.tx_ids.clone(),
+                                                    event_kinds: s.event_kinds.clone(),
+                                                    accounts: s.accounts.clone(),
+                                                });
+                                            }
+                                        }
+                                        let sum = &summaries[last_idx];
                                         if sum.ops_applied > 0
+                                            || !sum.tx_ids.is_empty()
                                             || sum.block_num.saturating_sub(logged_block) >= 20
                                             || sum.block_num == lib
                                         {
@@ -186,6 +205,7 @@ async fn main() -> Result<()> {
                                                 block = sum.block_num,
                                                 lib,
                                                 ops = sum.ops_applied,
+                                                txs = sum.tx_ids.len(),
                                                 root = &sum.state_root[..16],
                                                 "synced"
                                             );
@@ -195,7 +215,7 @@ async fn main() -> Result<()> {
                                             continue;
                                         }
                                     }
-                                    Ok(Ok(None)) => {}
+                                    Ok(Ok(_)) => {}
                                     Ok(Err(e)) => {
                                         error!(error = %e, "engine apply_block error");
                                     }
@@ -223,10 +243,11 @@ async fn main() -> Result<()> {
         info!("sync loop exited cleanly");
     });
 
-    let app = build_router(AppState {
-        engine: Arc::clone(&engine),
-        chain_lib: Arc::clone(&chain_lib),
-    });
+    let app = build_router(AppState::new(
+        Arc::clone(&engine),
+        Arc::clone(&chain_lib),
+        ws_tx,
+    ));
 
     let listener = TcpListener::bind(&cli.bind).await?;
     info!(addr = %cli.bind, "HTTP RPC listening");

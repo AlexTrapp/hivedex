@@ -429,4 +429,87 @@ mod tests {
         assert_eq!(nodes[0].last_heartbeat_block, Some(1_041));
         assert_eq!(nodes[0].last_heartbeat_root.as_deref(), Some(root_1041.as_str()));
     }
+
+    #[test]
+    fn hiveswap_l1_swaps_log_to_explorer_without_altering_state_root() {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+        let e_a = Engine::open(dir_a.path().join("a.redb"), 2000).unwrap();
+        let e_b = Engine::open(dir_b.path().join("b.redb"), 2000).unwrap();
+
+        let sum_empty = e_a.apply_block(&mk_block(2000, vec![])).unwrap();
+        let sum_with_l1 = e_b
+            .apply_block(&mk_block(
+                2000,
+                vec![
+                    HiveTransaction {
+                        tx_id: "tx_l1_swap".into(),
+                        operations: vec![
+                            HiveOperation::Transfer(L1TransferOp {
+                                from: "alice".into(),
+                                to: CLAIM_FEE_ACCOUNT.into(),
+                                amount_raw: 10,
+                                asset: L1Asset::Hbd,
+                                memo: "hiveswap:l1_fee".into(),
+                            }),
+                            HiveOperation::LimitOrderCreate(L1LimitOrderCreateOp {
+                                owner: "alice".into(),
+                                orderid: 0x4853_0001,
+                                amount_to_sell_raw: 9_990,
+                                sell_asset: L1Asset::Hbd,
+                                min_to_receive_raw: 300_000,
+                                receive_asset: L1Asset::Hive,
+                                fill_or_kill: true,
+                            }),
+                        ],
+                    },
+                    HiveTransaction {
+                        tx_id: "tx_l1_limit".into(),
+                        operations: vec![
+                            HiveOperation::LimitOrderCreate(L1LimitOrderCreateOp {
+                                owner: "bob".into(),
+                                orderid: 0x4853_0002,
+                                amount_to_sell_raw: 50_000,
+                                sell_asset: L1Asset::Hive,
+                                min_to_receive_raw: 1_700,
+                                receive_asset: L1Asset::Hbd,
+                                fill_or_kill: false,
+                            }),
+                            HiveOperation::LimitOrderCancel(L1LimitOrderCancelOp {
+                                owner: "bob".into(),
+                                orderid: 0x4853_0002,
+                            }),
+                        ],
+                    },
+                    // Random external Hive L1 order (no fee memo, no HS tag) must NOT clutter Explorer
+                    HiveTransaction {
+                        tx_id: "tx_external".into(),
+                        operations: vec![HiveOperation::LimitOrderCreate(L1LimitOrderCreateOp {
+                            owner: "stranger".into(),
+                            orderid: 999,
+                            amount_to_sell_raw: 1_000,
+                            sell_asset: L1Asset::Hive,
+                            min_to_receive_raw: 33,
+                            receive_asset: L1Asset::Hbd,
+                            fill_or_kill: false,
+                        })],
+                    },
+                ],
+            ))
+            .unwrap();
+
+        // Consensus state_root must remain 100% bit-for-bit identical!
+        assert_eq!(sum_empty.state_root, sum_with_l1.state_root);
+        assert_eq!(sum_with_l1.tx_ids, vec!["tx_l1_swap", "tx_l1_limit"]);
+        assert!(e_b.get_tx_results("tx_l1_swap").unwrap().is_some());
+        assert!(e_b.get_tx_results("tx_l1_limit").unwrap().is_some());
+        assert!(e_b.get_tx_results("tx_external").unwrap().is_none());
+
+        let evs = e_b.list_events(None, Some(2000), 10).unwrap();
+        assert_eq!(evs.len(), 3);
+        let kinds: Vec<&str> = evs.iter().map(|e| e.kind.as_str()).collect();
+        assert!(kinds.contains(&"l1.swap"));
+        assert!(kinds.contains(&"l1.limit_order"));
+        assert!(kinds.contains(&"l1.limit_cancel"));
+    }
 }
