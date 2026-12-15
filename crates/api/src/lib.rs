@@ -9,10 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use hivedex_engine::{CandleInterval, Engine, EngineError, IntentStatus, OrderStatus};
-use hivedex_protocol::{
-    CLAIM_FEE_ACCOUNT, FAIR_LAUNCH_PROCEEDS_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW,
-    TOKEN_CREATE_FEE_ACCOUNT,
-};
+use hivedex_protocol::{CLAIM_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, TOKEN_CREATE_FEE_ACCOUNT};
 use serde::Deserialize;
 use serde_json::json;
 use tower::limit::ConcurrencyLimitLayer;
@@ -35,6 +32,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/state-root/{block}", get(get_state_root_at))
         .route("/v1/tokens", get(list_tokens))
         .route("/v1/tokens/{symbol}", get(get_token))
+        .route("/v1/hp-launches/{symbol}/delegators", get(list_hp_launch_delegators))
+        .route("/v1/hp-launches/{symbol}/account/{account}", get(get_hp_launch_account))
         .route("/v1/stakers/{symbol}", get(list_stakers))
         .route("/v1/balances/{account}", get(get_balances))
         .route("/v1/markets", get(list_markets))
@@ -129,7 +128,6 @@ async fn status(State(st): State<AppState>) -> Response {
                 "archive_mode": st.engine.history_days() == 0,
                 "token_create_fee_hive_raw": SYMBOL_RESERVE_HIVE_RAW.to_string(),
                 "token_create_fee_account": TOKEN_CREATE_FEE_ACCOUNT,
-                "fair_launch_proceeds_account": FAIR_LAUNCH_PROCEEDS_ACCOUNT,
                 "claim_fee_account": CLAIM_FEE_ACCOUNT,
             }))
             .into_response()
@@ -189,6 +187,41 @@ async fn get_token(State(st): State<AppState>, Path(symbol): Path<String>) -> Re
     }
 }
 
+async fn list_hp_launch_delegators(
+    State(st): State<AppState>,
+    Path(symbol): Path<String>,
+    Query(q): Query<PageQuery>,
+) -> Response {
+    let sym = symbol.to_ascii_uppercase();
+    let sym_resp = sym.clone();
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    match run_engine("list_hp_launch_delegators", Arc::clone(&st.engine), move |e| {
+        e.list_hp_launch_delegators(&sym, limit)
+    })
+    .await
+    {
+        Ok(delegators) => Json(json!({ "ok": true, "symbol": sym_resp, "delegators": delegators })).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+async fn get_hp_launch_account(
+    State(st): State<AppState>,
+    Path((symbol, account)): Path<(String, String)>,
+) -> Response {
+    let sym = symbol.to_ascii_uppercase();
+    let acct = account.to_ascii_lowercase();
+    match run_engine("get_hp_launch_account", Arc::clone(&st.engine), move |e| {
+        e.get_hp_launch_account(&sym, &acct)
+    })
+    .await
+    {
+        Ok(Some(view)) => Json(json!({ "ok": true, "launch_account": view })).into_response(),
+        Ok(None) => api_err(StatusCode::NOT_FOUND, "NOT_FOUND", "HP launch not found for token"),
+        Err(resp) => resp,
+    }
+}
+
 async fn list_stakers(
     State(st): State<AppState>,
     Path(symbol): Path<String>,
@@ -218,6 +251,7 @@ async fn get_balances(State(st): State<AppState>, Path(account): Path<String>) -
         let delegated_in = e.list_account_delegated_in(&acct_clone)?;
         let pending_unstake = e.list_account_pending_unstake_totals(&acct_clone)?;
         let pending_unstakes = e.list_account_pending_unstakes(&acct_clone, 50)?;
+        let claimable_stake_rewards = e.list_account_claimable_stake_rewards(&acct_clone)?;
         Ok((
             balances,
             staked,
@@ -225,11 +259,12 @@ async fn get_balances(State(st): State<AppState>, Path(account): Path<String>) -
             delegated_in,
             pending_unstake,
             pending_unstakes,
+            claimable_stake_rewards,
         ))
     })
     .await
     {
-        Ok((balances_raw, staked_raw, del_out_raw, del_in_raw, pu_raw, pending_unstakes)) => {
+        Ok((balances_raw, staked_raw, del_out_raw, del_in_raw, pu_raw, pending_unstakes, rewards_raw)) => {
             let to_str_map = |m: BTreeMap<String, u128>| {
                 m.into_iter()
                     .map(|(k, v)| (k, v.to_string()))
@@ -244,6 +279,7 @@ async fn get_balances(State(st): State<AppState>, Path(account): Path<String>) -
                 "delegated_in": to_str_map(del_in_raw),
                 "pending_unstake": to_str_map(pu_raw),
                 "pending_unstakes": pending_unstakes,
+                "claimable_stake_rewards": to_str_map(rewards_raw),
             }))
             .into_response()
         }

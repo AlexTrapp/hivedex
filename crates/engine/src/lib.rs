@@ -289,43 +289,47 @@ mod tests {
         assert_eq!(tokb_orders.len(), 10); // independent per-market quota works!
     }
 
-    #[test]
-    fn fair_launch_curve_creation_immutability_claim_expiry_and_fills() {
-        let d = tempdir().unwrap();
-        let e = Engine::open(d.path().join("fl.redb"), 500).unwrap();
+    fn l1_delegate(delegator: &str, delegatee: &str, vests_raw: u128) -> HiveOperation {
+        HiveOperation::DelegateVestingShares(L1DelegateVestsOp {
+            delegator: delegator.into(),
+            delegatee: delegatee.into(),
+            vesting_shares_raw: vests_raw,
+        })
+    }
 
-        // Block 500: Invalid fair launches rejected (>20% creator alloc, mintable=true), valid 0% fair launch JIMMY succeeds
+    #[test]
+    fn hp_delegation_fair_launch_staker_rewards_and_node_heartbeat() {
+        let d = tempdir().unwrap();
+        let e = Engine::open(d.path().join("hp_launch.redb"), 1_000).unwrap();
+
+        // Block 1000: Reject invalid HP launches (mintable=true, >20% creator alloc); create 100% fair-launch SWAP
         e.apply_block(&mk_block(
-            500,
+            1_000,
             vec![HiveTransaction {
-                tx_id: "tx_fl_init".into(),
+                tx_id: "tx_init".into(),
                 operations: vec![
-                    l1_hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:BADMINT"),
-                    cj("alice", serde_json::json!({
+                    l1_hive("hive-swap.com", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:BADMINT"),
+                    cj("hive-swap.com", serde_json::json!({
                         "op": "token.create", "symbol": "BADMINT", "precision": 3,
-                        "max_supply": "100000000", "initial_supply": "0", "mintable": true,
-                        "fair_launch": { "rungs": 10, "first_rung_hive": "10000", "last_rung_hive": "100000", "curve_shape": "convex" }
+                        "max_supply": "100000000", "mintable": true,
+                        "hp_launch": { "delegatee": "hive-swap.com", "duration_blocks": 28800, "emission_curve": "flat" }
                     })),
-                    l1_hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:BADALLOC"),
-                    cj("alice", serde_json::json!({
-                        "op": "token.create", "symbol": "BADALLOC", "precision": 3,
-                        "max_supply": "100000000", "initial_supply": "25000000", "mintable": false,
-                        "fair_launch": { "rungs": 10, "first_rung_hive": "10000", "last_rung_hive": "100000", "curve_shape": "convex" }
+                    l1_hive("hive-swap.com", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:SWAP"),
+                    cj("hive-swap.com", serde_json::json!({
+                        "op": "token.create", "symbol": "SWAP", "precision": 3,
+                        "max_supply": "28800000", "initial_supply": "0", "mintable": false,
+                        "unstake_cooldown_blocks": 1200,
+                        "hp_launch": {
+                            "delegatee": "hive-swap.com",
+                            "duration_blocks": 28800,
+                            "emission_curve": "flat",
+                            "stake_on_claim": false
+                        }
                     })),
-                    // Valid 100% fair launch JIMMY (21M supply, 8 decimals, 0% creator, 20 convex rungs)
-                    l1_hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:JIMMY"),
-                    cj("alice", serde_json::json!({
-                        "op": "token.create", "symbol": "JIMMY", "precision": 8,
-                        "max_supply": "2100000000000000", "initial_supply": "0", "mintable": false,
-                        "unstake_cooldown_blocks": 201600,
-                        "fair_launch": { "rungs": 20, "first_rung_hive": "25000", "last_rung_hive": "250000", "curve_shape": "convex" }
-                    })),
-                    // Valid 10% creator split fair launch (10 linear rungs)
-                    l1_hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:SPLIT"),
-                    cj("alice", serde_json::json!({
-                        "op": "token.create", "symbol": "SPLIT", "precision": 3,
-                        "max_supply": "1000000000", "initial_supply": "100000000", "mintable": false,
-                        "fair_launch": { "rungs": 10, "first_rung_hive": "10000", "last_rung_hive": "100000", "curve_shape": "linear" }
+                    cj_posting("node1", serde_json::json!({
+                        "op": "node.announce",
+                        "url": "https://rpc.example.com",
+                        "archive": true
                     })),
                 ],
             }],
@@ -333,76 +337,96 @@ mod tests {
         .unwrap();
 
         assert!(e.get_token("BADMINT").unwrap().is_none());
-        assert!(e.get_token("BADALLOC").unwrap().is_none());
+        let swap_tok = e.get_token("SWAP").unwrap().unwrap();
+        assert_eq!(swap_tok.supply, 0);
+        assert_eq!(swap_tok.hp_launch.as_ref().unwrap().launch_supply, 28_800_000);
 
-        let jimmy = e.get_token("JIMMY").unwrap().unwrap();
-        assert_eq!(jimmy.supply, 2_100_000_000_000_000);
-        assert!(!jimmy.mintable);
-        assert_eq!(e.get_balance("alice", "JIMMY").unwrap(), 0);
-        let jfl = jimmy.fair_launch.as_ref().unwrap();
-        assert_eq!(jfl.proceeds_to, FAIR_LAUNCH_PROCEEDS_ACCOUNT);
-        assert_eq!(jfl.rungs, 20);
-        assert_eq!(jfl.creator_alloc, 0);
-        assert_eq!(jfl.curve_supply, 2_100_000_000_000_000);
-        assert_eq!(jfl.first_order_id, 1);
-        assert_eq!(jfl.last_order_id, 20);
-
-        let split = e.get_token("SPLIT").unwrap().unwrap();
-        assert_eq!(e.get_balance("alice", "SPLIT").unwrap(), 100_000_000);
-        assert_eq!(split.fair_launch.as_ref().unwrap().curve_supply, 900_000_000);
-
-        let jimmy_orders = e.list_orders(Some("JIMMY"), Some(OrderStatus::Open), 50).unwrap();
-        assert_eq!(jimmy_orders.len(), 20);
-        assert!(jimmy_orders.iter().all(|o| o.is_launch_curve && o.expiry_block == 0 && o.seller == FAIR_LAUNCH_PROCEEDS_ACCOUNT));
-
-        // Block 501: Even @hive-swap.com CANNOT cancel an immutable curve rung; Bob claims 10 HIVE on rung 1 (order 1)
+        // Idle blocks 1001..=1009 (no delegators yet) -> must NOT waste emission!
+        for b in 1_001..=1_009 {
+            e.apply_block(&mk_block(b, vec![])).unwrap();
+        }
+        // Block 1010: Alice delegates 1,000,000 VESTS to @hive-swap.com
         e.apply_block(&mk_block(
-            501,
+            1_010,
             vec![HiveTransaction {
-                tx_id: "tx_fl_cancel_and_claim".into(),
+                tx_id: "tx_del_a".into(),
+                operations: vec![l1_delegate("alice", "hive-swap.com", 1_000_000)],
+            }],
+        ))
+        .unwrap();
+
+        // Advance 10 blocks (1011..=1020): Alice is sole delegator -> earns 10 * 1,000 = 10,000 raw SWAP
+        for b in 1_011..=1_019 {
+            e.apply_block(&mk_block(b, vec![])).unwrap();
+        }
+        // Block 1020: Bob delegates 3,000,000 VESTS (now 1:3 split between Alice and Bob!)
+        e.apply_block(&mk_block(
+            1_020,
+            vec![HiveTransaction {
+                tx_id: "tx_del_b".into(),
+                operations: vec![l1_delegate("bob", "hive-swap.com", 3_000_000)],
+            }],
+        ))
+        .unwrap();
+
+        // Advance 20 more blocks (1021..=1040): 20,000 raw emitted -> Alice +5,000 (15,000 total), Bob +15,000
+        for b in 1_021..=1_039 {
+            e.apply_block(&mk_block(b, vec![])).unwrap();
+        }
+        // Block 1040: Alice & Bob claim with Posting key!
+        e.apply_block(&mk_block(
+            1_040,
+            vec![HiveTransaction {
+                tx_id: "tx_claim".into(),
                 operations: vec![
-                    cj(FAIR_LAUNCH_PROCEEDS_ACCOUNT, serde_json::json!({ "op": "order.cancel", "order_id": 1 })),
-                    l1_hive("bob", CLAIM_FEE_ACCOUNT, 10, "hivedex:claim:1:10000"),
+                    cj_posting("alice", serde_json::json!({ "op": "token.claim_launch", "symbol": "SWAP" })),
+                    cj_posting("bob", serde_json::json!({ "op": "token.claim_launch", "symbol": "SWAP" })),
                 ],
             }],
         ))
         .unwrap();
-        let ord1 = e.list_orders(Some("JIMMY"), Some(OrderStatus::Open), 50).unwrap().into_iter().find(|o| o.order_id == 1).unwrap();
-        assert_eq!(ord1.status, OrderStatus::Open);
-        assert_eq!(ord1.sell_claimed, 42_000_000_000_000); // 10/25 of 1,050,000 JIMMY = 420,000 JIMMY
+        assert_eq!(e.get_balance("alice", "SWAP").unwrap(), 15_000);
+        assert_eq!(e.get_balance("bob", "SWAP").unwrap(), 15_000);
 
-        // Expire Bob's unpaid claim after 60 blocks -> tokens return to sell_available, NEVER to @hive-swap.com!
-        for b in 502..=561 {
-            e.apply_block(&mk_block(b, vec![])).unwrap();
-        }
-        assert_eq!(e.get_balance(FAIR_LAUNCH_PROCEEDS_ACCOUNT, "JIMMY").unwrap(), 0);
-        let ord1_after = e.list_orders(Some("JIMMY"), Some(OrderStatus::Open), 50).unwrap().into_iter().find(|o| o.order_id == 1).unwrap();
-        assert_eq!(ord1_after.sell_available, ord1_after.sell_total);
-        assert_eq!(ord1_after.sell_claimed, 0);
-
-        // Block 562 & 563: Carol claims & fills the entire first rung (25.000 HIVE -> @hive-swap.com)
+        // Block 1041: Alice stakes 10,000 SWAP & delegates 4,000 SWAP to @node1; Bob stakes 10,000 SWAP.
+        // Then Bob distributes 2,000 SWAP to stakers (O(1) dividend pool) -> 50/50 owned stake => +1,000 each!
         e.apply_block(&mk_block(
-            562,
+            1_041,
             vec![HiveTransaction {
-                tx_id: "tx_carol_claim".into(),
-                operations: vec![l1_hive("carol", CLAIM_FEE_ACCOUNT, 25, "hivedex:claim:1:25000")],
-            }],
-        ))
-        .unwrap();
-        e.apply_block(&mk_block(
-            563,
-            vec![HiveTransaction {
-                tx_id: "tx_carol_fill".into(),
-                operations: vec![l1_hive("carol", FAIR_LAUNCH_PROCEEDS_ACCOUNT, 25_000, "hivedex:fill:2")],
+                tx_id: "tx_stake_div".into(),
+                operations: vec![
+                    cj("alice", serde_json::json!({ "op": "token.stake", "symbol": "SWAP", "amount": "10000" })),
+                    cj("alice", serde_json::json!({ "op": "token.delegate", "symbol": "SWAP", "to": "node1", "amount": "4000" })),
+                    cj("bob", serde_json::json!({ "op": "token.stake", "symbol": "SWAP", "amount": "10000" })),
+                    cj("bob", serde_json::json!({ "op": "token.distribute_stakers", "symbol": "SWAP", "amount": "2000", "memo": "fee-buyback" })),
+                ],
             }],
         ))
         .unwrap();
 
-        assert_eq!(e.get_balance("carol", "JIMMY").unwrap(), 105_000_000_000_000); // 1,050,000 JIMMY
-        let jimmy_after = e.get_token("JIMMY").unwrap().unwrap();
-        let jfl_after = jimmy_after.fair_launch.unwrap();
-        assert_eq!(jfl_after.curve_sold, 105_000_000_000_000);
-        assert_eq!(jfl_after.hive_raised, 25_000);
-        assert_eq!(e.list_orders(Some("JIMMY"), Some(OrderStatus::Open), 50).unwrap().len(), 19);
+        let alice_rew = e.list_account_claimable_stake_rewards("alice").unwrap();
+        let bob_rew = e.list_account_claimable_stake_rewards("bob").unwrap();
+        assert_eq!(alice_rew.get("SWAP").copied(), Some(1_000)); // delegating stake still earns owned-stake dividends!
+        assert_eq!(bob_rew.get("SWAP").copied(), Some(1_000));
+
+        // Block 1042: Alice claims staking rewards via Posting key + node1 submits valid & invalid heartbeats
+        let root_1041 = e.get_state_root_at(1_041).unwrap().unwrap();
+        e.apply_block(&mk_block(
+            1_042,
+            vec![HiveTransaction {
+                tx_id: "tx_claim_hb".into(),
+                operations: vec![
+                    cj_posting("alice", serde_json::json!({ "op": "token.claim_stake_rewards", "symbol": "SWAP" })),
+                    cj_posting("node1", serde_json::json!({ "op": "node.heartbeat", "block_num": 1041, "state_root": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" })),
+                    cj_posting("node1", serde_json::json!({ "op": "node.heartbeat", "block_num": 1041, "state_root": root_1041 })),
+                ],
+            }],
+        ))
+        .unwrap();
+
+        assert_eq!(e.get_balance("alice", "SWAP").unwrap(), 6_000); // 5,000 remaining + 1,000 claimed staking reward
+        let nodes = e.list_nodes().unwrap();
+        assert_eq!(nodes[0].last_heartbeat_block, Some(1_041));
+        assert_eq!(nodes[0].last_heartbeat_root.as_deref(), Some(root_1041.as_str()));
     }
 }

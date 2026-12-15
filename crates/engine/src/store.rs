@@ -29,6 +29,15 @@ pub const ACCOUNT_PENDING_UNSTAKES: TableDefinition<&str, u64> =
 pub const STAKERS_BY_SYMBOL: TableDefinition<(&str, &str), ()> =
     TableDefinition::new("stakers_by_symbol");
 
+/// Active HP Delegation Fair Launches indexed by `(delegatee, symbol) -> ()` for O(1) L1 delegation matching.
+pub const HP_LAUNCHES_BY_DELEGATEE: TableDefinition<(&str, &str), ()> =
+    TableDefinition::new("hp_launches_by_delegatee");
+/// Per-delegator HP Fair Launch accounting keyed by `"{symbol}:{delegator}" -> HpDelegatorRecord JSON`.
+pub const HP_DELEGATORS: TableDefinition<&str, &[u8]> = TableDefinition::new("hp_delegators");
+/// Per-staker O(1) dividend accounting keyed by `"{symbol}:{account}" -> StakeRewardAccountRecord JSON`.
+pub const STAKE_REWARD_ACCOUNTS: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("stake_reward_accounts");
+
 /// Zero-custody Token -> Native L1 HIVE sell orders keyed by `order_id`.
 pub const ORDERS: TableDefinition<u64, &[u8]> = TableDefinition::new("orders");
 /// Secondary expiry index `(expiry_block, order_id) -> ()` for O(K) per-block expiry hooks.
@@ -82,4 +91,8 @@ pub fn balance_key(account: &str, symbol: &str) -> String {
 
 pub fn delegation_key(from: &str, to: &str, symbol: &str) -> String {
     format!("{from}:{to}:{symbol}")
+}
+
+pub fn symbol_account_key(symbol: &str, account: &str) -> String {
+    format!("{symbol}:{account}")
 }

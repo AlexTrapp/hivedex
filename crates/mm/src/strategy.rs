@@ -1,6 +1,5 @@
 use std::cmp::Ordering;
 
-use hivedex_engine::state::{OrderRecord, TokenRecord};
 use hivedex_protocol::constants::{DEFAULT_MIN_FILL_HIVE, MIN_INTENT_HIVE_RAW};
 use ruint::aliases::U256;
 use serde::Serialize;
@@ -286,253 +285,79 @@ pub fn build_market_ladder(
     }
 }
 
-/// Auto-liquidity configuration for Fair-Launch tokens whose curve HIVE routes to this MM account.
-#[derive(Debug, Clone, Copy)]
-pub struct FairLaunchStrategyParams {
-    /// Share of raised curve HIVE recycled into mirrored Green Bids (e.g. `8500` = 85%; 15% permanent protocol margin).
-    pub bid_ratio_bps: u16,
-    /// Spread discount below each sold rung's curve price (e.g. `1000` = 10% below curve).
-    pub bid_discount_bps: u16,
-}
-
-impl Default for FairLaunchStrategyParams {
-    fn default() -> Self {
-        Self {
-            bid_ratio_bps: 8_500,
-            bid_discount_bps: 1_000,
-        }
-    }
-}
-
-/// Hard solvency ceiling in raw HIVE for a Fair-Launch token:
-/// `floor(hive_raised * bid_ratio_bps / 10_000) + floor(ask_hive_received * 95%)`.
-/// Guarantees that even under a 100% bank-run selloff, the MM account remains strictly HIVE-positive.
-pub fn compute_fair_launch_budget_raw(
-    hive_raised_raw: u128,
-    ask_hive_received_raw: u128,
-    bid_ratio_bps: u16,
-) -> u128 {
-    let ratio = (bid_ratio_bps.clamp(1_000, 9_500)) as u128;
-    let curve_part = hive_raised_raw.saturating_mul(ratio) / 10_000;
-    let ask_part = ask_hive_received_raw.saturating_mul(9_500) / 10_000;
-    curve_part.saturating_add(ask_part)
-}
-
-/// Build a mathematically solvent, bottom-up Curve-Mirrored Green Bid Ladder (plus repurchased-token
-/// Ask Ladder) for an auto-discovered Fair-Launch token.
-///
-/// Bottom-up allocation guarantees path-consistency: when traders sell into top bids, `remaining_hive`
-/// drops and top bids disappear naturally rather than refilling above the remaining HIVE reserve.
-pub fn build_fair_launch_ladder(
-    token: &TokenRecord,
-    curve_orders: &[OrderRecord],
-    st: &TokenMarketState,
-    liquid_tokens_raw: u128,
-    params: &FairLaunchStrategyParams,
-    now_unix: u64,
-) -> Option<(LadderPlan, u128)> {
-    let fl = token.fair_launch.as_ref()?;
-    if fl.hive_raised == 0 {
+/// Compute one periodic TWAP buyback slice in raw HIVE (`max(min_hive, floor(bal * pct_bps / 10_000))`),
+/// leaving a small `0.050 HIVE` fee buffer so claim lock fees never fail. Returns `None` if balance is too low.
+pub fn compute_twap_slice_hive_raw(
+    liquid_hive_raw: u128,
+    pct_bps: u16,
+    min_hive_raw: u128,
+) -> Option<u128> {
+    let fee_buffer = 50u128; // 0.050 HIVE reserve for claim-lock fees
+    let spendable = liquid_hive_raw.saturating_sub(fee_buffer);
+    let min_req = min_hive_raw.max(DEFAULT_MIN_FILL_HIVE);
+    if spendable < min_req {
         return None;
     }
+    let pct_slice = liquid_hive_raw.saturating_mul(pct_bps.clamp(10, 5_000) as u128) / 10_000;
+    Some(pct_slice.max(min_req).min(spendable))
+}
 
-    let ratio_bps = params.bid_ratio_bps.clamp(1_000, 9_500);
-    let base_discount_bps = params.bid_discount_bps.clamp(100, 3_000);
-    let total_budget_raw =
-        compute_fair_launch_budget_raw(fl.hive_raised, st.ask_hive_received_raw, ratio_bps);
-    let remaining_hive_raw = total_budget_raw.saturating_sub(st.net_hive_spent_raw);
+/// Split acquired protocol tokens (e.g. `SWAP`) into `(burn_raw, staker_raw, node_payouts)` using
+/// configurable basis points (default `7500` burn / `1000` stakers / `1500` active verified nodes).
+/// Any unused staker share (if 0 stakers) or unused node share (if 0 verified staked nodes) rolls into burn.
+pub fn compute_twap_buyback_split(
+    total_tokens_raw: u128,
+    burn_bps: u16,
+    staker_bps: u16,
+    node_bps: u16,
+    has_stakers: bool,
+    active_node_weights: &[(String, u128)],
+) -> (u128, u128, Vec<(String, u128)>) {
+    if total_tokens_raw == 0 {
+        return (0, 0, vec![]);
+    }
+    let sum_bps = (burn_bps as u128) + (staker_bps as u128) + (node_bps as u128);
+    if sum_bps == 0 {
+        return (total_tokens_raw, 0, vec![]);
+    }
 
-    let tok_scale = 10f64.powi(token.precision as i32);
+    let staker_raw = if has_stakers && staker_bps > 0 {
+        (U256::from(total_tokens_raw) * U256::from(staker_bps)) / U256::from(sum_bps)
+    } else {
+        U256::ZERO
+    };
+    let staker_u128 = u128::try_from(staker_raw).unwrap_or(0);
 
-    // Sort curve orders ascending by rung index (0 = cheapest, N-1 = highest)
-    let mut sorted_rungs: Vec<&OrderRecord> = curve_orders
+    let total_node_weight: u128 = active_node_weights
         .iter()
-        .filter(|o| o.is_launch_curve && o.token == token.symbol)
-        .collect();
-    sorted_rungs.sort_by_key(|o| o.curve_rung.unwrap_or(u8::MAX));
+        .map(|(_, w)| *w)
+        .fold(0u128, |a, b| a.saturating_add(b));
+    let mut node_payouts = Vec::new();
+    let mut node_distributed: u128 = 0;
 
-    let velocity_sell_15m_hive_raw = rolling_sell_flow_hive(&st.recent_flows, now_unix, 900);
-    let cb_limit = (total_budget_raw / 2).max(5_000); // 50% of token budget or 5.000 HIVE min
-    let circuit_breaker_active = st.circuit_breaker_until_unix > now_unix
-        || (total_budget_raw >= 10_000 && velocity_sell_15m_hive_raw >= cb_limit);
-
-    let vel_ratio = if total_budget_raw > 0 {
-        ((velocity_sell_15m_hive_raw as f64) / (total_budget_raw as f64)).min(1.0)
-    } else {
-        0.0
-    };
-    let effective_discount_bps = (base_discount_bps as f64 + vel_ratio * 500.0)
-        .round()
-        .clamp(base_discount_bps as f64, 3_500.0) as u16;
-
-    // Inspect each rung bottom-up to gather sold amounts and prices
-    struct SoldRungInfo {
-        rung_idx: u8,
-        curve_price_hive: f64,
-        bid_cap_hive_raw: u128,
-    }
-    let mut sold_rungs = Vec::new();
-    let mut highest_sold_price_hive = 0.0f64;
-    let mut next_unsold_price_hive: Option<f64> = None;
-
-    for ord in &sorted_rungs {
-        if ord.sell_total == 0 {
-            continue;
-        }
-        let rung_price = ((ord.want_hive as f64) / 1_000.0) / ((ord.sell_total as f64) / tok_scale);
-        if !rung_price.is_finite() || rung_price <= 0.0 {
-            continue;
-        }
-        let sold_tok = ord
-            .sell_total
-            .saturating_sub(ord.sell_available)
-            .saturating_sub(ord.sell_claimed);
-        if sold_tok == 0 {
-            if next_unsold_price_hive.is_none() {
-                next_unsold_price_hive = Some(rung_price);
+    if total_node_weight > 0 && node_bps > 0 {
+        let node_pool_u256 =
+            (U256::from(total_tokens_raw) * U256::from(node_bps)) / U256::from(sum_bps);
+        let node_pool = u128::try_from(node_pool_u256).unwrap_or(0);
+        for (acct, weight) in active_node_weights {
+            if *weight == 0 {
+                continue;
             }
-            continue;
-        }
-        highest_sold_price_hive = rung_price;
-        if ord.sell_available > 0 && next_unsold_price_hive.is_none() {
-            next_unsold_price_hive = Some(rung_price);
-        }
-        let raised_u256 = (U256::from(sold_tok) * U256::from(ord.want_hive)) / U256::from(ord.sell_total);
-        let raised_r = u128::try_from(raised_u256).unwrap_or(0);
-        let cap_r = raised_r.saturating_mul(ratio_bps as u128) / 10_000;
-        if cap_r >= MIN_INTENT_HIVE_RAW {
-            sold_rungs.push(SoldRungInfo {
-                rung_idx: ord.curve_rung.unwrap_or(0),
-                curve_price_hive: rung_price,
-                bid_cap_hive_raw: cap_r,
-            });
+            let share_u256 =
+                (U256::from(node_pool) * U256::from(*weight)) / U256::from(total_node_weight);
+            let share = u128::try_from(share_u256).unwrap_or(0);
+            if share > 0 {
+                node_distributed = node_distributed.saturating_add(share);
+                node_payouts.push((acct.clone(), share));
+            }
         }
     }
 
-    let fair_price = if highest_sold_price_hive > 0.0 {
-        highest_sold_price_hive
-    } else {
-        st.fair_price_hive.max(1e-9)
-    };
-
-    // Bottom-up allocation from rung 0 -> top sold rung (path-consistent anti-drain!)
-    let mut bid_rungs = Vec::new();
-    let mut top_bid_price = 0.0f64;
-    if !circuit_breaker_active && remaining_hive_raw >= MIN_INTENT_HIVE_RAW {
-        let mut avail_hive = remaining_hive_raw;
-        for info in &sold_rungs {
-            if avail_hive < MIN_INTENT_HIVE_RAW {
-                break;
-            }
-            let alloc_hive = avail_hive.min(info.bid_cap_hive_raw);
-            if alloc_hive < MIN_INTENT_HIVE_RAW {
-                continue;
-            }
-            let bid_price =
-                info.curve_price_hive * (1.0 - (effective_discount_bps as f64) / 10_000.0);
-            if bid_price <= 0.0 || !bid_price.is_finite() {
-                continue;
-            }
-            let rung_tokens_raw = (((alloc_hive as f64 / 1_000.0) / bid_price) * tok_scale).ceil() as u128;
-            if rung_tokens_raw == 0 {
-                continue;
-            }
-            avail_hive = avail_hive.saturating_sub(alloc_hive);
-            top_bid_price = bid_price;
-            bid_rungs.push(LimitBidRecord {
-                bid_id: STRATEGY_BID_ID_BASE + (info.rung_idx as u64),
-                token: token.symbol.clone(),
-                token_precision: token.precision,
-                total_tokens_raw: rung_tokens_raw,
-                remaining_tokens_raw: rung_tokens_raw,
-                total_hive_raw: alloc_hive,
-                remaining_hive_raw: alloc_hive,
-                created_at_unix: now_unix,
-                expires_at_unix: now_unix + 300,
-            });
-        }
-        // Display highest price bid first
-        bid_rungs.reverse();
-    }
-
-    // Build gentle Ask Ladder for any tokens repurchased via bids (recycles HIVE back into bids!)
-    let mut ask_rungs = Vec::new();
-    if liquid_tokens_raw > 0 && fair_price > 0.0 {
-        let ask_anchor = if top_bid_price > 0.0 {
-            (top_bid_price * 1.05).max(fair_price * 0.96)
-        } else {
-            fair_price * 0.98
-        };
-        let ask_ceiling = next_unsold_price_hive
-            .map(|p| (p * 0.995).max(ask_anchor * 1.02))
-            .unwrap_or(ask_anchor * 1.20);
-        let levels = 5usize;
-        let weights = progressive_rung_weights(levels, 0.8);
-        let mut allocated_tok: u128 = 0;
-
-        for (i, &w) in weights.iter().enumerate() {
-            let avail_tok = liquid_tokens_raw.saturating_sub(allocated_tok);
-            if avail_tok == 0 {
-                break;
-            }
-            let t = if levels > 1 {
-                (i as f64) / ((levels - 1) as f64)
-            } else {
-                0.0
-            };
-            let ask_price = ask_anchor + (ask_ceiling - ask_anchor) * t;
-            if !ask_price.is_finite() || ask_price <= 0.0 {
-                continue;
-            }
-            let min_tok_for_1_hive =
-                (((DEFAULT_MIN_FILL_HIVE as f64) / 1_000.0) / ask_price * tok_scale).ceil() as u128;
-            let raw_tok = (((liquid_tokens_raw as f64) * w).floor() as u128).max(min_tok_for_1_hive);
-            let rung_tok = raw_tok.min(avail_tok);
-            if rung_tok == 0 {
-                continue;
-            }
-            let want_hive_raw = (((rung_tok as f64) / tok_scale) * ask_price * 1_000.0).ceil() as u128;
-            if want_hive_raw < DEFAULT_MIN_FILL_HIVE {
-                continue;
-            }
-            allocated_tok = allocated_tok.saturating_add(rung_tok);
-            ask_rungs.push(TargetAskRung {
-                level: i,
-                offset_bps: (((ask_price / fair_price - 1.0).max(0.0)) * 10_000.0).round() as u16,
-                price_hive: ask_price,
-                sell_tokens_raw: rung_tok,
-                want_hive_raw,
-            });
-        }
-    }
-
-    let tok_val_hive = ((liquid_tokens_raw as f64) / tok_scale) * fair_price;
-    let rem_hive_f = (remaining_hive_raw as f64) / 1_000.0;
-    let inv_ratio = if tok_val_hive + rem_hive_f > 0.0 {
-        (tok_val_hive / (tok_val_hive + rem_hive_f)).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-
-    Some((
-        LadderPlan {
-            fair_price_hive: fair_price,
-            reservation_price_hive: if top_bid_price > 0.0 {
-                top_bid_price
-            } else {
-                fair_price
-            },
-            inventory_ratio: inv_ratio,
-            skew_bps: 0.0,
-            realized_vol_bps: 0.0,
-            velocity_sell_15m_hive_raw,
-            effective_min_spread_bps: effective_discount_bps,
-            circuit_breaker_active,
-            bid_rungs,
-            ask_rungs,
-        },
-        total_budget_raw,
-    ))
+    // Remainder (target burn_bps + any unused staker/node slice + integer dust) goes cleanly to burn!
+    let burn_u128 = total_tokens_raw
+        .saturating_sub(staker_u128)
+        .saturating_sub(node_distributed);
+    (burn_u128, staker_u128, node_payouts)
 }
 
 /// Compare two Limit Buy bids by exact HIVE-per-token unit price descending (best bid for seller first).
@@ -735,7 +560,6 @@ mod tests {
         let balanced = TokenMarketState {
             fair_price_hive: 0.01,
             net_hive_spent_raw: 0,
-            ask_hive_received_raw: 0,
             circuit_breaker_until_unix: 0,
             recent_flows: vec![],
         };
@@ -751,7 +575,6 @@ mod tests {
         let stressed = TokenMarketState {
             fair_price_hive: 0.01,
             net_hive_spent_raw: 60_000,
-            ask_hive_received_raw: 0,
             circuit_breaker_until_unix: 0,
             recent_flows: vec![FlowSample {
                 ts_unix: 950,
@@ -789,7 +612,6 @@ mod tests {
         let st = TokenMarketState {
             fair_price_hive: 0.01,
             net_hive_spent_raw: 0,
-            ask_hive_received_raw: 0,
             circuit_breaker_until_unix: 0,
             recent_flows: vec![],
         };
@@ -804,101 +626,27 @@ mod tests {
     }
 
     #[test]
-    fn fair_launch_bottom_up_bids_are_path_consistent_and_strictly_solvent() {
-        use hivedex_engine::state::{FairLaunchState, OrderStatus};
-        use hivedex_protocol::{CurveShape, TokenMetadata};
+    fn twap_buyback_sizing_and_75_10_15_split_are_exact() {
+        // 500.000 HIVE liquid => 1% = 5.000 HIVE slice
+        assert_eq!(compute_twap_slice_hive_raw(500_000, 100, 1_000), Some(5_000));
+        // 10.000 HIVE liquid => 1% = 0.100 HIVE -> floored to min 1.000 HIVE
+        assert_eq!(compute_twap_slice_hive_raw(10_000, 100, 1_000), Some(1_000));
+        // 0.900 HIVE liquid => below 1.000 HIVE + buffer => None
+        assert_eq!(compute_twap_slice_hive_raw(900, 100, 1_000), None);
 
-        // 3 sold rungs: 100 HIVE @ 0.01, 150 HIVE @ 0.015, 200 HIVE @ 0.02 (total raised = 450 HIVE)
-        let tok = TokenRecord {
-            symbol: "JIMMY".into(),
-            issuer: "alice".into(),
-            precision: 3,
-            max_supply: 50_000_000,
-            supply: 50_000_000,
-            mintable: false,
-            unstake_cooldown_blocks: 0,
-            created_block: 100,
-            last_meta_block: 100,
-            metadata: TokenMetadata::default(),
-            fair_launch: Some(FairLaunchState {
-                proceeds_to: "hive-swap.com".into(),
-                rungs: 5,
-                curve_shape: CurveShape::Linear,
-                first_rung_hive: 100_000,
-                last_rung_hive: 300_000,
-                creator_alloc: 0,
-                curve_supply: 50_000_000,
-                curve_sold: 30_000_000,
-                total_target_hive: 1_000_000,
-                hive_raised: 450_000,
-                first_order_id: 1,
-                last_order_id: 5,
-            }),
-        };
-        let mk_ord = |oid: u64, rung: u8, want_hive: u128, sold: bool| OrderRecord {
-            order_id: oid,
-            seller: "hive-swap.com".into(),
-            token: "JIMMY".into(),
-            sell_total: 10_000_000, // 10,000 TOK per rung
-            sell_available: if sold { 0 } else { 10_000_000 },
-            sell_claimed: 0,
-            want_hive,
-            min_fill_hive: 1_000,
-            created_block: 100,
-            expiry_block: 0,
-            status: if sold { OrderStatus::Filled } else { OrderStatus::Open },
-            is_launch_curve: true,
-            curve_rung: Some(rung),
-        };
-        let orders = vec![
-            mk_ord(1, 0, 100_000, true),
-            mk_ord(2, 1, 150_000, true),
-            mk_ord(3, 2, 200_000, true),
-            mk_ord(4, 3, 250_000, false),
-            mk_ord(5, 4, 300_000, false),
-        ];
+        // 100,000 raw SWAP split 75% burn / 10% stakers / 15% active nodes (1:2 stake weights)
+        let nodes = vec![("node1".to_string(), 10_000u128), ("node2".to_string(), 20_000u128)];
+        let (burn, stakers, payouts) =
+            compute_twap_buyback_split(100_000, 7_500, 1_000, 1_500, true, &nodes);
+        assert_eq!(burn, 75_000);
+        assert_eq!(stakers, 10_000);
+        assert_eq!(payouts, vec![("node1".into(), 5_000), ("node2".into(), 10_000)]);
 
-        let params = FairLaunchStrategyParams {
-            bid_ratio_bps: 8_500,    // 85% -> 382.500 HIVE hard solvency ceiling
-            bid_discount_bps: 1_000, // 10% below each sold rung
-        };
-        let st_fresh = TokenMarketState {
-            fair_price_hive: 0.02,
-            net_hive_spent_raw: 0,
-            ask_hive_received_raw: 0,
-            circuit_breaker_until_unix: 0,
-            recent_flows: vec![],
-        };
-        let (plan0, budget0) =
-            build_fair_launch_ladder(&tok, &orders, &st_fresh, 0, &params, 1000).unwrap();
-        assert_eq!(budget0, 382_500); // 85% of 450 HIVE
-        assert_eq!(plan0.bid_rungs.len(), 3);
-        // Total HIVE across all bids NEVER exceeds 85% of raised HIVE (strictly solvent in 100% bank run!)
-        let total_bid_hive: u128 = plan0.bid_rungs.iter().map(|b| b.remaining_hive_raw).sum();
-        assert_eq!(total_bid_hive, 382_500);
-        assert!(total_bid_hive < 450_000);
-        // Top bid is 90% of rung 2 (0.02 * 0.90 = 0.018)
-        assert!((limit_bid_unit_price_hive(&plan0.bid_rungs[0]) - 0.018).abs() < 1e-4);
-
-        // Simulate whale dumping 170.000 HIVE into rung 2's bid!
-        // Remaining reserve = 382.5 - 170 = 212.5 HIVE => bottom-up allocation MUST drop rung 2 bid completely
-        // and leave only rung 1 (0.0135) and rung 0 (0.009)!
-        let st_after_dump = TokenMarketState {
-            fair_price_hive: 0.018,
-            net_hive_spent_raw: 170_000,
-            ask_hive_received_raw: 0,
-            circuit_breaker_until_unix: 0,
-            recent_flows: vec![],
-        };
-        let (plan1, _) =
-            build_fair_launch_ladder(&tok, &orders, &st_after_dump, 9_444_444, &params, 1000)
-                .unwrap();
-        assert_eq!(plan1.bid_rungs.len(), 2);
-        assert!((limit_bid_unit_price_hive(&plan1.bid_rungs[0]) - 0.0135).abs() < 1e-4);
-        assert!((limit_bid_unit_price_hive(&plan1.bid_rungs[1]) - 0.009).abs() < 1e-4);
-        let rem_bid_hive: u128 = plan1.bid_rungs.iter().map(|b| b.remaining_hive_raw).sum();
-        assert_eq!(rem_bid_hive, 212_500);
-        // Repurchased tokens automatically populate a recycling Ask ladder!
-        assert!(!plan1.ask_rungs.is_empty());
+        // If no external nodes qualify yet, the 15% node share rolls cleanly into burn (90% burn / 10% stakers)
+        let (burn2, stakers2, payouts2) =
+            compute_twap_buyback_split(100_000, 7_500, 1_000, 1_500, true, &[]);
+        assert_eq!(burn2, 90_000);
+        assert_eq!(stakers2, 10_000);
+        assert!(payouts2.is_empty());
     }
 }

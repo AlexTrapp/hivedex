@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use hivedex_protocol::{
-    parse_hive_l1_amount, CustomJsonOp, HiveBlock, HiveOperation, HiveTransaction, L1Asset,
-    L1TransferOp,
+    parse_hive_l1_amount, parse_hive_vests_amount, CustomJsonOp, HiveBlock, HiveOperation,
+    HiveTransaction, L1Asset, L1DelegateVestsOp, L1TransferOp,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -377,6 +377,27 @@ fn decode_operation(op: &Value) -> HiveOperation {
                 memo,
             })
         }
+        "delegate_vesting_shares" | "delegate_vesting_shares_operation" => {
+            let delegator = val
+                .get("delegator")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let delegatee = val
+                .get("delegatee")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let Some(vesting_shares_raw) = val.get("vesting_shares").and_then(decode_vests_amount)
+            else {
+                return HiveOperation::Other;
+            };
+            HiveOperation::DelegateVestingShares(L1DelegateVestsOp {
+                delegator,
+                delegatee,
+                vesting_shares_raw,
+            })
+        }
         _ => HiveOperation::Other,
     }
 }
@@ -401,6 +422,22 @@ fn decode_hive_amount(v: &Value) -> Option<(u128, L1Asset)> {
     };
     let amount_raw = amt_str.parse::<u128>().ok()?;
     Some((amount_raw, asset))
+}
+
+fn decode_vests_amount(v: &Value) -> Option<u128> {
+    // Legacy string: "12345.678901 VESTS"
+    if let Some(s) = v.as_str() {
+        return parse_hive_vests_amount(s).ok();
+    }
+    // HF26 NAI object: { "amount": "12345678901", "precision": 6, "nai": "@@000000037" }
+    let obj = v.as_object()?;
+    let amt_str = obj.get("amount")?.as_str()?;
+    let precision = obj.get("precision")?.as_u64()?;
+    let nai = obj.get("nai")?.as_str()?;
+    if precision != 6 || nai != "@@000000037" {
+        return None;
+    }
+    amt_str.parse::<u128>().ok()
 }
 
 fn parse_str_vec(v: Option<&Value>) -> Vec<String> {

@@ -36,6 +36,17 @@ pub enum HiveOperation {
         id: String,
         json: String,
     },
+    /// Hive L1 `limit_order_create` operation (Graphene op id = 5) for HBD <-> HIVE conversion.
+    LimitOrderCreate {
+        owner: String,
+        orderid: u32,
+        amount_to_sell_raw: u128,
+        sell_is_hbd: bool,
+        min_to_receive_raw: u128,
+        receive_is_hbd: bool,
+        fill_or_kill: bool,
+        expiration_unix: u32,
+    },
 }
 
 /// Decoded Hive WIF Active (or Posting) private key.
@@ -145,6 +156,13 @@ pub fn format_hive_l1(raw: u128) -> String {
     format!("{whole}.{frac:03} HIVE")
 }
 
+/// Format raw milli-HBD (`u128`) as `"X.YYY HBD"`.
+pub fn format_hbd_l1(raw: u128) -> String {
+    let whole = raw / 1_000;
+    let frac = raw % 1_000;
+    format!("{whole}.{frac:03} HBD")
+}
+
 /// Unsigned LEB128 varint encoding used by Graphene / Hive FC serialization.
 fn write_varint(out: &mut Vec<u8>, mut v: u64) {
     loop {
@@ -173,11 +191,15 @@ fn write_string_vec(out: &mut Vec<u8>, list: &[String]) {
 }
 
 /// Serialize a legacy Hive Asset (`i64 amount` LE + `u8 precision` + 7-byte NUL-padded symbol).
-fn write_hive_asset(out: &mut Vec<u8>, amount_hive_raw: u128) -> Result<()> {
-    let amt_i64 = i64::try_from(amount_hive_raw).context("HIVE amount overflows i64")?;
+fn write_l1_asset(out: &mut Vec<u8>, amount_raw: u128, is_hbd: bool) -> Result<()> {
+    let amt_i64 = i64::try_from(amount_raw).context("L1 amount overflows i64")?;
     out.extend_from_slice(&amt_i64.to_le_bytes());
-    out.push(3u8); // HIVE precision = 3
-    out.extend_from_slice(b"HIVE\0\0\0");
+    out.push(3u8);
+    if is_hbd {
+        out.extend_from_slice(b"HBD\0\0\0\0");
+    } else {
+        out.extend_from_slice(b"HIVE\0\0\0");
+    }
     Ok(())
 }
 
@@ -193,7 +215,7 @@ pub fn serialize_operation(out: &mut Vec<u8>, op: &HiveOperation) -> Result<()> 
             write_varint(out, 2); // transfer op id = 2
             write_string(out, from);
             write_string(out, to);
-            write_hive_asset(out, *amount_hive_raw)?;
+            write_l1_asset(out, *amount_hive_raw, false)?;
             write_string(out, memo);
         }
         HiveOperation::CustomJson {
@@ -207,6 +229,24 @@ pub fn serialize_operation(out: &mut Vec<u8>, op: &HiveOperation) -> Result<()> 
             write_string_vec(out, required_posting_auths);
             write_string(out, id);
             write_string(out, json);
+        }
+        HiveOperation::LimitOrderCreate {
+            owner,
+            orderid,
+            amount_to_sell_raw,
+            sell_is_hbd,
+            min_to_receive_raw,
+            receive_is_hbd,
+            fill_or_kill,
+            expiration_unix,
+        } => {
+            write_varint(out, 5); // limit_order_create op id = 5
+            write_string(out, owner);
+            out.extend_from_slice(&orderid.to_le_bytes());
+            write_l1_asset(out, *amount_to_sell_raw, *sell_is_hbd)?;
+            write_l1_asset(out, *min_to_receive_raw, *receive_is_hbd)?;
+            out.push(if *fill_or_kill { 1u8 } else { 0u8 });
+            out.extend_from_slice(&expiration_unix.to_le_bytes());
         }
     }
     Ok(())
@@ -241,6 +281,26 @@ pub fn operation_to_json(op: &HiveOperation) -> Value {
                 "required_posting_auths": required_posting_auths,
                 "id": id,
                 "json": payload,
+            }
+        ]),
+        HiveOperation::LimitOrderCreate {
+            owner,
+            orderid,
+            amount_to_sell_raw,
+            sell_is_hbd,
+            min_to_receive_raw,
+            receive_is_hbd,
+            fill_or_kill,
+            expiration_unix,
+        } => json!([
+            "limit_order_create",
+            {
+                "owner": owner,
+                "orderid": orderid,
+                "amount_to_sell": if *sell_is_hbd { format_hbd_l1(*amount_to_sell_raw) } else { format_hive_l1(*amount_to_sell_raw) },
+                "min_to_receive": if *receive_is_hbd { format_hbd_l1(*min_to_receive_raw) } else { format_hive_l1(*min_to_receive_raw) },
+                "fill_or_kill": fill_or_kill,
+                "expiration": format_hive_utc_time(*expiration_unix as u64),
             }
         ]),
     }
@@ -482,6 +542,45 @@ impl HiveBroadcaster {
             }
         }
         Ok(keys)
+    }
+
+    /// Fetch live native L1 `(hive_raw, hbd_raw)` liquid balances for `account`.
+    pub async fn get_account_l1_balances(&self, account: &str) -> Result<(u128, u128)> {
+        let accounts: Vec<Value> = self
+            .call("condenser_api.get_accounts", json!([[account]]))
+            .await?;
+        let Some(acct) = accounts.first() else {
+            bail!("Hive account @{account} not found");
+        };
+        let hive_str = acct
+            .get("balance")
+            .and_then(|v| v.as_str())
+            .unwrap_or("0.000 HIVE");
+        let hbd_str = acct
+            .get("hbd_balance")
+            .and_then(|v| v.as_str())
+            .unwrap_or("0.000 HBD");
+        let (hive_raw, _) = hivedex_protocol::parse_hive_l1_amount(hive_str)
+            .map_err(|e| anyhow!("invalid HIVE balance {hive_str}: {e}"))?;
+        let (hbd_raw, _) = hivedex_protocol::parse_hive_l1_amount(hbd_str)
+            .map_err(|e| anyhow!("invalid HBD balance {hbd_str}: {e}"))?;
+        Ok((hive_raw, hbd_raw))
+    }
+
+    /// Fetch current Hive L1 Internal Market lowest Ask price (`HBD per 1 HIVE`).
+    pub async fn get_l1_lowest_ask_hbd_per_hive(&self) -> Result<f64> {
+        let ticker: Value = self
+            .call("market_history_api.get_ticker", json!({}))
+            .await?;
+        let ask_str = ticker
+            .get("lowest_ask")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("ticker missing lowest_ask"))?;
+        let price: f64 = ask_str.parse().context("invalid lowest_ask")?;
+        if !price.is_finite() || price <= 0.0 {
+            bail!("non-positive lowest_ask: {ask_str}");
+        }
+        Ok(price)
     }
 
     /// Check live Hive L1 account history for an already-sent transfer with exact `(from, to, memo)`.

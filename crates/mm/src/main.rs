@@ -16,10 +16,17 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
-use hivedex_engine::state::{CandleRecord, EventRecord, IntentRecord, OrderRecord, TokenRecord};
-use hivedex_protocol::constants::MIN_INTENT_HIVE_RAW;
+use hivedex_engine::state::{
+    CandleRecord, ClaimRecord, ClaimStatus, IntentRecord, NodeRecord, OrderRecord, StakerSummary,
+    TokenRecord,
+};
+use hivedex_protocol::constants::{
+    CLAIM_FEE_ACCOUNT, DEFAULT_MIN_FILL_HIVE, MIN_INTENT_HIVE_RAW, PROTOCOL_ID,
+};
+use hivedex_protocol::math::required_claim_burn;
 use hivedex_protocol::types::{AccountName, Symbol};
 use reqwest::Client;
+use ruint::aliases::U256;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::RwLock;
@@ -35,9 +42,9 @@ use crate::hive_tx::{
 };
 use crate::ledger::{FlowSample, IntentFillCommit, LimitBidRecord, MmLedger, TokenMarketState};
 use crate::strategy::{
-    build_fair_launch_ladder, build_market_ladder, limit_bid_unit_price_hive, parse_decimal_to_raw,
-    quote_combined_bids, rolling_sell_flow_hive, BidBookMatch, FairLaunchStrategyParams,
-    LadderPlan, STRATEGY_BID_ID_BASE,
+    build_market_ladder, compute_twap_buyback_split, compute_twap_slice_hive_raw,
+    limit_bid_unit_price_hive, parse_decimal_to_raw, quote_combined_bids, rolling_sell_flow_hive,
+    BidBookMatch, LadderPlan, STRATEGY_BID_ID_BASE,
 };
 
 /// Open-source, self-hosted Rust Multi-Token Market Maker & Personal Limit Buy Engine (`hivedex-mm`).
@@ -84,21 +91,41 @@ struct Args {
     #[arg(long, env = "MM_TOKENS", default_value = "")]
     tokens: String,
 
-    /// Enable automated 10-level Market Maker ladder (set `false` for pure Limit-Buy-Only mode)
+    /// Enable automated 10-level Market Maker ladder (set `false` for pure Limit-Buy-Only or Buyback-Only mode)
     #[arg(long, env = "MM_CURVE_ENABLED", default_value_t = true)]
     curve_enabled: bool,
 
-    /// Automatically provide curve-mirrored Green Bids for Fair-Launch tokens whose proceeds route to this account
-    #[arg(long, env = "MM_AUTO_FAIR_LAUNCH", default_value_t = true)]
-    auto_fair_launch: bool,
+    /// Optional TWAP Buyback target token symbol (e.g. `SWAP` for `@hive-swap-fees`; empty disables buyback worker)
+    #[arg(long, env = "MM_BUYBACK_TOKEN", default_value = "")]
+    buyback_token: String,
 
-    /// Share of Fair-Launch curve-raised HIVE recycled into Green Bids in bps (default 8500 = 85%)
-    #[arg(long, env = "MM_FAIR_LAUNCH_BID_RATIO_BPS", default_value_t = 8500)]
-    fair_launch_bid_ratio_bps: u16,
+    /// Periodic TWAP buyback interval in seconds (default 300 = 5 minutes)
+    #[arg(long, env = "MM_BUYBACK_INTERVAL_SECS", default_value_t = 300)]
+    buyback_interval_secs: u64,
 
-    /// Discount below each sold Fair-Launch curve rung's price for mirrored bids in bps (default 1000 = 10%)
-    #[arg(long, env = "MM_FAIR_LAUNCH_BID_DISCOUNT_BPS", default_value_t = 1000)]
-    fair_launch_bid_discount_bps: u16,
+    /// Share of liquid HIVE balance deployed per TWAP buyback tick in bps (default 100 = 1.00%)
+    #[arg(long, env = "MM_BUYBACK_PCT_BPS", default_value_t = 100)]
+    buyback_pct_bps: u16,
+
+    /// Minimum HIVE per TWAP buyback claim (decimal HIVE, default `"1.000"`)
+    #[arg(long, env = "MM_BUYBACK_MIN_HIVE", default_value = "1.000")]
+    buyback_min_hive: String,
+
+    /// Anti-manipulation ceiling: skip buyback if cheapest Ask exceeds recent 1h TWAP by more than this bps (default 500 = +5%)
+    #[arg(long, env = "MM_BUYBACK_MAX_PREMIUM_BPS", default_value_t = 500)]
+    buyback_max_premium_bps: u16,
+
+    /// Share of bought-back tokens permanently burned via `token.burn` in bps (default 7500 = 75%)
+    #[arg(long, env = "MM_BUYBACK_BURN_BPS", default_value_t = 7500)]
+    buyback_burn_bps: u16,
+
+    /// Share of bought-back tokens distributed to stakers via `token.distribute_stakers` in bps (default 1000 = 10%)
+    #[arg(long, env = "MM_BUYBACK_STAKER_BPS", default_value_t = 1000)]
+    buyback_staker_bps: u16,
+
+    /// Share of bought-back tokens distributed to verified active `hivedexd` RPC nodes in bps (default 1500 = 15%)
+    #[arg(long, env = "MM_BUYBACK_NODE_BPS", default_value_t = 1500)]
+    buyback_node_bps: u16,
 
     /// Number of bid & ask ladder rungs per market (default 10, max 20)
     #[arg(long, env = "MM_LADDER_LEVELS", default_value_t = 10)]
@@ -170,6 +197,18 @@ struct CachedAuthKeys {
     fetched_unix: u64,
 }
 
+#[derive(Debug, Clone)]
+struct BuybackConfig {
+    token: String,
+    interval_secs: u64,
+    pct_bps: u16,
+    min_hive_raw: u128,
+    max_premium_bps: u16,
+    burn_bps: u16,
+    staker_bps: u16,
+    node_bps: u16,
+}
+
 struct SharedState {
     account: String,
     config_path: Option<PathBuf>,
@@ -178,15 +217,12 @@ struct SharedState {
     allowed_tokens: RwLock<BTreeSet<String>>,
     allow_all_tokens: bool,
     curve_enabled: bool,
-    auto_fair_launch: bool,
-    fair_launch_params: FairLaunchStrategyParams,
+    buyback: Option<BuybackConfig>,
     dry_run: bool,
     global_max_single_buy_hive_raw: u128,
     global_daily_cap_hive_raw: u128,
-    /// Latest live computed 10-level / Fair-Launch LadderPlan per token (updated every poll tick).
+    /// Latest live computed 10-level LadderPlan per token (updated every poll tick).
     live_ladders: RwLock<BTreeMap<String, LadderPlan>>,
-    /// Hard solvency HIVE budget ceilings for auto-discovered Fair-Launch tokens.
-    fair_launch_budgets: RwLock<BTreeMap<String, u128>>,
     /// Cached token precisions from `/v1/tokens/{symbol}`.
     token_precisions: RwLock<BTreeMap<String, u8>>,
     ledger: Arc<MmLedger>,
@@ -201,6 +237,8 @@ struct SharedState {
 struct StatusResp {
     synced_block: u64,
     blocks_behind: u64,
+    #[serde(default)]
+    state_root: String,
 }
 
 #[derive(Deserialize)]
@@ -209,15 +247,25 @@ struct TokenResp {
 }
 
 #[derive(Deserialize)]
-struct TokensListResp {
+struct NodesResp {
     #[serde(default)]
-    tokens: Vec<TokenRecord>,
+    nodes: Vec<NodeRecord>,
 }
 
 #[derive(Deserialize)]
-struct EventsListResp {
+struct StakersResp {
     #[serde(default)]
-    events: Vec<EventRecord>,
+    stakers: Vec<StakerSummary>,
+}
+
+#[derive(Deserialize)]
+struct NodeHealthProbe {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    blocks_behind: u64,
+    #[serde(default)]
+    state_root: String,
 }
 
 #[derive(Deserialize)]
@@ -236,6 +284,8 @@ struct IntentsResp {
 struct OrdersResp {
     #[serde(default)]
     orders: Vec<OrderRecord>,
+    #[serde(default)]
+    active_claims: Vec<ClaimRecord>,
 }
 
 #[derive(Deserialize)]
@@ -334,10 +384,7 @@ async fn is_token_allowed(st: &SharedState, sym: &str) -> bool {
     if st.allowed_tokens.read().await.contains(sym) {
         return true;
     }
-    if st.markets.read().await.contains_key(sym) {
-        return true;
-    }
-    st.fair_launch_budgets.read().await.contains_key(sym)
+    st.markets.read().await.contains_key(sym)
 }
 
 async fn verify_operator_signature(
@@ -496,17 +543,19 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Response {
         .map(|v| v.len())
         .unwrap_or(0);
 
-    let fl_count = st.fair_launch_budgets.read().await.len();
-
     Json(json!({
         "ok": true,
         "engine": "hivedex-mm-rust-v2",
         "account": st.account,
         "curve_enabled": st.curve_enabled,
-        "auto_fair_launch": st.auto_fair_launch,
-        "fair_launch_bid_ratio_bps": st.fair_launch_params.bid_ratio_bps,
-        "fair_launch_bid_discount_bps": st.fair_launch_params.bid_discount_bps,
-        "fair_launch_markets": fl_count,
+        "buyback": st.buyback.as_ref().map(|b| json!({
+            "token": b.token,
+            "interval_secs": b.interval_secs,
+            "pct_bps": b.pct_bps,
+            "burn_bps": b.burn_bps,
+            "staker_bps": b.staker_bps,
+            "node_bps": b.node_bps,
+        })),
         "limit_bids_supported": true,
         "custom_limit_bids": custom_bids,
         "spot_price_hive": first_spot,
@@ -920,6 +969,420 @@ async fn reconcile_ask_ladder(
     Ok(())
 }
 
+/// Periodic TWAP Buyback & 75/10/15 Distribution Worker (e.g. `@hive-swap-fees` -> `SWAP`).
+///
+/// 1. Distributes/burns any already-acquired liquid buyback tokens (`75%` burn, `10%` staker pool, `15%` verified active nodes).
+/// 2. Completes L1 HIVE payment for any active buyback claim opened by this account (crash-safe anti-double-pay).
+/// 3. Auto-converts accumulated L1 HBD fees (`>= 1.000 HBD`) to HIVE on the native Hive L1 Internal Market (`fill_or_kill`).
+/// 4. Every `bb.interval_secs` (default 5 min), claims `bb.pct_bps` (default 1%) of liquid HIVE against the cheapest Ask,
+///    subject to a `+max_premium_bps` (default +5%) 1h TWAP anti-spike ceiling.
+async fn run_buyback_tick(
+    st: &Arc<SharedState>,
+    bb: &BuybackConfig,
+    status: &StatusResp,
+    bal_map: &BTreeMap<String, String>,
+    now: u64,
+) -> Result<()> {
+    // ── Step A: Distribute / burn any already-acquired buyback tokens ──
+    let acquired_raw: u128 = bal_map
+        .get(&bb.token)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+
+    if acquired_raw > 0 {
+        let tok_resp: TokenResp = match st
+            .rpc_client
+            .get(format!("{}/v1/tokens/{}", st.hivedex_rpc_url, bb.token))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r.json().await?,
+            _ => return Ok(()),
+        };
+        let has_stakers = tok_resp.token.unstake_cooldown_blocks > 0
+            && tok_resp.token.stake_rewards.total_owned_stake > 0;
+
+        let mut active_node_weights: Vec<(String, u128)> = Vec::new();
+        if bb.node_bps > 0 && has_stakers {
+            let staker_weights: BTreeMap<String, u128> = match st
+                .rpc_client
+                .get(format!(
+                    "{}/v1/stakers/{}?limit=500",
+                    st.hivedex_rpc_url, bb.token
+                ))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r
+                    .json::<StakersResp>()
+                    .await
+                    .map(|sr| {
+                        sr.stakers
+                            .into_iter()
+                            .filter(|s| s.effective_stake > 0)
+                            .map(|s| (s.account, s.effective_stake))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                _ => BTreeMap::new(),
+            };
+
+            let nodes: Vec<NodeRecord> = match st
+                .rpc_client
+                .get(format!("{}/v1/nodes", st.hivedex_rpc_url))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r
+                    .json::<NodesResp>()
+                    .await
+                    .map(|nr| nr.nodes)
+                    .unwrap_or_default(),
+                _ => vec![],
+            };
+
+            let mut seen_accts = BTreeSet::new();
+            for node in nodes {
+                let Some(&weight) = staker_weights.get(&node.account) else {
+                    continue;
+                };
+                if weight == 0 || !seen_accts.insert(node.account.clone()) {
+                    continue;
+                }
+                // Require an on-chain verified `node.heartbeat` within the last 24h (~28,800 blocks)
+                let recent_hb = node
+                    .last_heartbeat_block
+                    .is_some_and(|hb| status.synced_block.saturating_sub(hb) <= 28_800);
+                if !recent_hb {
+                    continue;
+                }
+                let base_url = node.url.trim().trim_end_matches('/');
+                if !(base_url.starts_with("https://") || base_url.starts_with("http://")) {
+                    continue;
+                }
+                let health_url = format!("{base_url}/health");
+                let live_ok = match st
+                    .rpc_client
+                    .get(&health_url)
+                    .timeout(Duration::from_secs(4))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => resp
+                        .json::<NodeHealthProbe>()
+                        .await
+                        .map(|p| {
+                            p.ok && p.blocks_behind <= 20
+                                && !status.state_root.is_empty()
+                                && p.state_root == status.state_root
+                        })
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if live_ok {
+                    active_node_weights.push((node.account, weight));
+                }
+            }
+        }
+
+        let (burn_raw, staker_raw, node_payouts) = compute_twap_buyback_split(
+            acquired_raw,
+            bb.burn_bps,
+            bb.staker_bps,
+            bb.node_bps,
+            has_stakers,
+            &active_node_weights,
+        );
+
+        let mut ops: Vec<HiveOperation> = Vec::new();
+        if burn_raw > 0 {
+            let payload = json!({
+                "op": "token.burn",
+                "symbol": bb.token,
+                "amount": burn_raw.to_string(),
+            });
+            ops.push(HiveOperation::CustomJson {
+                required_auths: vec![st.account.clone()],
+                required_posting_auths: vec![],
+                id: PROTOCOL_ID.to_string(),
+                json: payload.to_string(),
+            });
+        }
+        if staker_raw > 0 {
+            let payload = json!({
+                "op": "token.distribute_stakers",
+                "symbol": bb.token,
+                "amount": staker_raw.to_string(),
+                "memo": "HiveSwap TWAP buyback staker yield",
+            });
+            ops.push(HiveOperation::CustomJson {
+                required_auths: vec![st.account.clone()],
+                required_posting_auths: vec![],
+                id: PROTOCOL_ID.to_string(),
+                json: payload.to_string(),
+            });
+        }
+        for (acct, amt) in &node_payouts {
+            let payload = json!({
+                "op": "token.transfer",
+                "symbol": bb.token,
+                "to": acct,
+                "amount": amt.to_string(),
+                "memo": "HiveSwap verified node reward",
+            });
+            ops.push(HiveOperation::CustomJson {
+                required_auths: vec![st.account.clone()],
+                required_posting_auths: vec![],
+                id: PROTOCOL_ID.to_string(),
+                json: payload.to_string(),
+            });
+        }
+
+        if !ops.is_empty() {
+            if st.dry_run {
+                info!(
+                    token = %bb.token,
+                    burn_raw,
+                    staker_raw,
+                    nodes_paid = node_payouts.len(),
+                    "[DRY-RUN] would distribute/burn TWAP buyback tokens"
+                );
+            } else if let Some(key) = st.active_key.as_ref() {
+                let tx_id = st.hive.broadcast_ops(&ops, key).await?;
+                info!(
+                    token = %bb.token,
+                    burn_raw,
+                    staker_raw,
+                    nodes_paid = node_payouts.len(),
+                    tx_id = %tx_id,
+                    "distributed & burned TWAP buyback tokens"
+                );
+            }
+            return Ok(());
+        }
+    }
+
+    // ── Step B: Pay any open buyback claim initiated by this account ──
+    let orders_resp: OrdersResp = match st
+        .rpc_client
+        .get(format!(
+            "{}/v1/orders?token={}&status=open&limit=100",
+            st.hivedex_rpc_url, bb.token
+        ))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r.json().await?,
+        _ => return Ok(()),
+    };
+
+    for claim in &orders_resp.active_claims {
+        if claim.status != ClaimStatus::Active || claim.buyer != st.account {
+            continue;
+        }
+        if st.ledger.is_buyback_claim_paid(claim.claim_id)? {
+            return Ok(());
+        }
+        let memo = format!("hivedex:fill:{}", claim.claim_id);
+        if let Some(existing_tx) = st
+            .hive
+            .find_sent_transfer_by_memo(&st.account, &claim.seller, &memo, 100)
+            .await?
+        {
+            st.ledger
+                .mark_buyback_claim_paid(claim.claim_id, &existing_tx)?;
+            return Ok(());
+        }
+        if st.dry_run {
+            info!(
+                claim_id = claim.claim_id,
+                seller = %claim.seller,
+                pay_hive = %format_hive_l1(claim.expected_hive),
+                "[DRY-RUN] would pay TWAP buyback claim"
+            );
+            return Ok(());
+        }
+        if let Some(key) = st.active_key.as_ref() {
+            let op = HiveOperation::Transfer {
+                from: st.account.clone(),
+                to: claim.seller.clone(),
+                amount_hive_raw: claim.expected_hive,
+                memo,
+            };
+            let tx_id = st.hive.broadcast_ops(&[op], key).await?;
+            st.ledger.mark_buyback_claim_paid(claim.claim_id, &tx_id)?;
+            info!(
+                claim_id = claim.claim_id,
+                seller = %claim.seller,
+                pay_hive = %format_hive_l1(claim.expected_hive),
+                tx_id = %tx_id,
+                "paid TWAP buyback claim on Hive L1"
+            );
+        }
+        return Ok(());
+    }
+
+    // ── Step C: Auto-convert accumulated L1 HBD fees -> HIVE via Hive L1 Internal Market ──
+    let (hive_raw, hbd_raw) = st.hive.get_account_l1_balances(&st.account).await?;
+    if hbd_raw >= 1_000 {
+        let ask_hbd_per_hive = st.hive.get_l1_lowest_ask_hbd_per_hive().await?;
+        let min_hive_raw = (((hbd_raw as f64) / ask_hbd_per_hive) * 0.995)
+            .floor()
+            .max(1.0) as u128;
+        if st.dry_run {
+            info!(
+                hbd_raw,
+                min_hive_raw,
+                ask_hbd_per_hive,
+                "[DRY-RUN] would convert L1 HBD fees to HIVE on internal market"
+            );
+            return Ok(());
+        }
+        if let Some(key) = st.active_key.as_ref() {
+            let op = HiveOperation::LimitOrderCreate {
+                owner: st.account.clone(),
+                orderid: (now & 0xFFFF_FFFF) as u32,
+                amount_to_sell_raw: hbd_raw,
+                sell_is_hbd: true,
+                min_to_receive_raw: min_hive_raw,
+                receive_is_hbd: false,
+                fill_or_kill: true,
+                expiration_unix: u32::try_from(now.saturating_add(60)).unwrap_or(u32::MAX),
+            };
+            let tx_id = st.hive.broadcast_ops(&[op], key).await?;
+            info!(
+                hbd_raw,
+                min_hive_raw,
+                tx_id = %tx_id,
+                "converted L1 HBD fees to HIVE on Hive Internal Market"
+            );
+            return Ok(());
+        }
+    }
+
+    // ── Step D: Periodic 1% TWAP Buyback Claim against cheapest Ask ──
+    let last_ts = st.ledger.last_buyback_unix()?;
+    if now < last_ts.saturating_add(bb.interval_secs) {
+        return Ok(());
+    }
+    let Some(slice_hive_raw) = compute_twap_slice_hive_raw(hive_raw, bb.pct_bps, bb.min_hive_raw)
+    else {
+        return Ok(());
+    };
+
+    let Ok(prec) = fetch_token_precision(st, &bb.token).await else {
+        return Ok(());
+    };
+    let tok_scale = 10f64.powi(prec as i32);
+
+    // Pick cheapest open Ask order not owned by this account with enough remaining depth
+    let mut best: Option<(&OrderRecord, u128, f64)> = None;
+    for ord in &orders_resp.orders {
+        if ord.seller == st.account || ord.sell_available == 0 || ord.sell_total == 0 || ord.want_hive == 0 {
+            continue;
+        }
+        let rem_hive_u256 =
+            (U256::from(ord.sell_available) * U256::from(ord.want_hive)) / U256::from(ord.sell_total);
+        let rem_hive = u128::try_from(rem_hive_u256).unwrap_or(0);
+        let min_req = ord.min_fill_hive.max(DEFAULT_MIN_FILL_HIVE);
+        if rem_hive < min_req {
+            continue;
+        }
+        let price_hive =
+            ((ord.want_hive as f64) / 1_000.0) / ((ord.sell_total as f64) / tok_scale);
+        if !price_hive.is_finite() || price_hive <= 0.0 {
+            continue;
+        }
+        if best.map_or(true, |(_, _, bp)| price_hive < bp) {
+            best = Some((ord, rem_hive, price_hive));
+        }
+    }
+
+    let Some((best_ord, best_rem_hive, best_price_hive)) = best else {
+        return Ok(());
+    };
+
+    // Anti-spike guard: compare best Ask against recent 1h TWAP candles (skip if > +max_premium_bps)
+    let candles: Vec<CandleRecord> = match st
+        .rpc_client
+        .get(format!(
+            "{}/v1/markets/{}/candles?interval=1h&limit=6",
+            st.hivedex_rpc_url, bb.token
+        ))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r
+            .json::<CandlesResp>()
+            .await
+            .map(|c| c.candles)
+            .unwrap_or_default(),
+        _ => vec![],
+    };
+    let valid_closes: Vec<f64> = candles
+        .iter()
+        .map(|c| c.close)
+        .filter(|p| p.is_finite() && *p > 0.0)
+        .collect();
+    if !valid_closes.is_empty() {
+        let twap = valid_closes.iter().sum::<f64>() / (valid_closes.len() as f64);
+        let max_allowed = twap * (1.0 + (bb.max_premium_bps as f64) / 10_000.0);
+        if best_price_hive > max_allowed {
+            warn!(
+                token = %bb.token,
+                best_price_hive,
+                twap,
+                max_allowed,
+                "skipping TWAP buyback: cheapest Ask exceeds TWAP anti-spike ceiling"
+            );
+            return Ok(());
+        }
+    }
+
+    let min_req = best_ord.min_fill_hive.max(DEFAULT_MIN_FILL_HIVE);
+    let buy_hive = slice_hive_raw.min(best_rem_hive);
+    if buy_hive < min_req {
+        return Ok(());
+    }
+    let lock_fee = required_claim_burn(buy_hive)?;
+    if hive_raw < buy_hive.saturating_add(lock_fee) {
+        return Ok(());
+    }
+
+    let memo = format!("hivedex:claim:{}:{buy_hive}", best_ord.order_id);
+    if st.dry_run {
+        info!(
+            token = %bb.token,
+            order_id = best_ord.order_id,
+            buy_hive = %format_hive_l1(buy_hive),
+            lock_fee = %format_hive_l1(lock_fee),
+            "[DRY-RUN] would open TWAP buyback claim"
+        );
+        return Ok(());
+    }
+
+    if let Some(key) = st.active_key.as_ref() {
+        let op = HiveOperation::Transfer {
+            from: st.account.clone(),
+            to: CLAIM_FEE_ACCOUNT.to_string(),
+            amount_hive_raw: lock_fee,
+            memo,
+        };
+        let tx_id = st.hive.broadcast_ops(&[op], key).await?;
+        st.ledger.set_last_buyback_unix(now)?;
+        info!(
+            token = %bb.token,
+            order_id = best_ord.order_id,
+            buy_hive = %format_hive_l1(buy_hive),
+            lock_fee = %format_hive_l1(lock_fee),
+            tx_id = %tx_id,
+            "opened periodic TWAP buyback claim on Hive L1"
+        );
+    }
+
+    Ok(())
+}
+
 async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
     hot_reload_toml_if_changed(st).await;
 
@@ -1009,13 +1472,19 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 .send()
                 .await
             {
-                Ok(r) if r.status().is_success() => r.json().await.unwrap_or(OrdersResp { orders: vec![] }),
-                _ => OrdersResp { orders: vec![] },
+                Ok(r) if r.status().is_success() => r.json().await.unwrap_or(OrdersResp {
+                    orders: vec![],
+                    active_claims: vec![],
+                }),
+                _ => OrdersResp {
+                    orders: vec![],
+                    active_claims: vec![],
+                },
             };
             let my_orders: Vec<OrderRecord> = orders_resp
                 .orders
                 .into_iter()
-                .filter(|o| o.seller == st.account && !o.is_launch_curve)
+                .filter(|o| o.seller == st.account)
                 .collect();
             let locked_in_asks: u128 = my_orders.iter().map(|o| o.sell_available).sum();
             let total_tok_inv = liquid_raw.saturating_add(locked_in_asks);
@@ -1037,171 +1506,14 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 warn!(token = %cfg.symbol, error = %e, "ask ladder reconciliation error");
             }
         }
-
-        // 1b. Auto-discover Fair-Launch tokens whose curve HIVE routes to this account
-        let mut next_fl_budgets = BTreeMap::new();
-        if st.auto_fair_launch {
-            // Sync any recent non-curve Ask fills by our account so recycled HIVE replenishes token budgets
-            if let Ok(resp) = st
-                .rpc_client
-                .get(format!(
-                    "{}/v1/events?kind=order.filled&limit=50",
-                    st.hivedex_rpc_url
-                ))
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(ev_list) = resp.json::<EventsListResp>().await {
-                        for ev in ev_list.events {
-                            let seller = ev.details.get("seller").and_then(|v| v.as_str()).unwrap_or("");
-                            let is_curve = ev
-                                .details
-                                .get("is_launch_curve")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            if seller == st.account && !is_curve {
-                                let cid = ev.details.get("claim_id").and_then(|v| v.as_u64()).unwrap_or(0);
-                                let tok = ev.details.get("token").and_then(|v| v.as_str()).unwrap_or("");
-                                let hive_raw = ev
-                                    .details
-                                    .get("hive_amount")
-                                    .and_then(|v| v.as_str())
-                                    .and_then(|s| s.parse::<u128>().ok())
-                                    .unwrap_or(0);
-                                if cid > 0 && !tok.is_empty() && hive_raw > 0 {
-                                    let _ = st.ledger.record_ask_fill_if_new(cid, tok, hive_raw, 0.001);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if let Ok(resp) = st
-                .rpc_client
-                .get(format!("{}/v1/tokens?limit=200", st.hivedex_rpc_url))
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(tlist) = resp.json::<TokensListResp>().await {
-                        let manual_syms: BTreeSet<String> =
-                            st.markets.read().await.keys().cloned().collect();
-                        for tok in tlist.tokens {
-                            if manual_syms.contains(&tok.symbol) {
-                                continue;
-                            }
-                            let Some(ref fl) = tok.fair_launch else {
-                                continue;
-                            };
-                            if fl.proceeds_to != st.account || fl.hive_raised == 0 {
-                                continue;
-                            }
-                            st.token_precisions
-                                .write()
-                                .await
-                                .insert(tok.symbol.clone(), tok.precision);
-
-                            let orders_all: OrdersResp = match st
-                                .rpc_client
-                                .get(format!(
-                                    "{}/v1/orders?token={}&status=all&limit=100",
-                                    st.hivedex_rpc_url, tok.symbol
-                                ))
-                                .send()
-                                .await
-                            {
-                                Ok(r) if r.status().is_success() => {
-                                    r.json().await.unwrap_or(OrdersResp { orders: vec![] })
-                                }
-                                _ => OrdersResp { orders: vec![] },
-                            };
-                            let curve_orders: Vec<OrderRecord> = orders_all
-                                .orders
-                                .iter()
-                                .filter(|o| o.is_launch_curve)
-                                .cloned()
-                                .collect();
-                            let my_non_curve_open: Vec<OrderRecord> = orders_all
-                                .orders
-                                .into_iter()
-                                .filter(|o| {
-                                    o.seller == st.account
-                                        && !o.is_launch_curve
-                                        && o.status == hivedex_engine::state::OrderStatus::Open
-                                })
-                                .collect();
-
-                            let liquid_raw: u128 = bal_map
-                                .get(&tok.symbol)
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(0);
-                            let locked_raw: u128 =
-                                my_non_curve_open.iter().map(|o| o.sell_available).sum();
-                            let total_repurchased_raw = liquid_raw.saturating_add(locked_raw);
-
-                            let mut tok_st = st
-                                .ledger
-                                .load_or_init_token_state(&tok.symbol, 0.001)?;
-                            tok_st
-                                .recent_flows
-                                .retain(|f| f.ts_unix >= now.saturating_sub(3_600));
-
-                            if let Some((plan, budget_raw)) = build_fair_launch_ladder(
-                                &tok,
-                                &curve_orders,
-                                &tok_st,
-                                total_repurchased_raw,
-                                &st.fair_launch_params,
-                                now,
-                            ) {
-                                next_fl_budgets.insert(tok.symbol.clone(), budget_raw);
-                                next_ladders.insert(tok.symbol.clone(), plan.clone());
-
-                                // Reconcile recycling Ask Ladder if we hold repurchased tokens
-                                if !plan.ask_rungs.is_empty() {
-                                    let synthetic_cfg = ResolvedMarketConfig {
-                                        symbol: tok.symbol.clone(),
-                                        initial_price_hive: plan.fair_price_hive,
-                                        hive_budget_raw: budget_raw,
-                                        token_budget_str: "0".into(),
-                                        ladder_levels: 5,
-                                        min_spread_bps: st.fair_launch_params.bid_discount_bps,
-                                        max_range_bps: 2_000,
-                                        max_spread_bps: 3_500,
-                                        size_curve_power: 0.8,
-                                        inventory_skew_bps: 0,
-                                        reprice_drift_bps: 250,
-                                        velocity_window_secs: 900,
-                                        circuit_breaker_15m_hive_raw: (budget_raw / 2).max(5_000),
-                                        circuit_cooldown_secs: 300,
-                                        max_single_buy_hive_raw: st.global_max_single_buy_hive_raw,
-                                        daily_buy_cap_hive_raw: 0,
-                                        post_ask_ladder: true,
-                                        post_bid_ladder: true,
-                                    };
-                                    if let Err(e) = reconcile_ask_ladder(
-                                        st,
-                                        &synthetic_cfg,
-                                        &plan,
-                                        tok.precision,
-                                        status.synced_block,
-                                        &my_non_curve_open,
-                                    )
-                                    .await
-                                    {
-                                        warn!(token = %tok.symbol, error = %e, "fair-launch ask recycle error");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        *st.fair_launch_budgets.write().await = next_fl_budgets;
         *st.live_ladders.write().await = next_ladders;
+    }
+
+    // 1b. Optional periodic TWAP Buyback & 75/10/15 Distribution Engine (e.g. @hive-swap-fees -> SWAP)
+    if let Some(ref bb) = st.buyback {
+        if let Err(e) = run_buyback_tick(st, bb, &status, &bal_map, now).await {
+            warn!(token = %bb.token, error = %e, "TWAP buyback tick error");
+        }
     }
 
     // 2. Fill open 1-click sell intents designated to this solver across all allowed tokens
@@ -1260,7 +1572,6 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
 
         // Enforce strict per-token isolated budget & daily cap & circuit breaker
         let mcfg_opt = st.markets.read().await.get(&intent.token).cloned();
-        let fl_budget_opt = st.fair_launch_budgets.read().await.get(&intent.token).copied();
         let mut updated_tok_state: Option<TokenMarketState> = None;
         if let Some(ref mcfg) = mcfg_opt {
             let mut tok_st = st
@@ -1310,42 +1621,6 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                     token = %intent.token,
                     cooldown_secs = mcfg.circuit_cooldown_secs,
                     "15m sell velocity circuit breaker tripped; pausing buys for cooldown"
-                );
-            }
-            updated_tok_state = Some(tok_st);
-        } else if let Some(fl_budget_raw) = fl_budget_opt {
-            let mut tok_st = st
-                .ledger
-                .load_or_init_token_state(&intent.token, matched.quote.price_hive.max(1e-9))?;
-            if matched.used_strategy_ladder
-                && tok_st.net_hive_spent_raw.saturating_add(intent.min_hive) > fl_budget_raw
-            {
-                warn!(
-                    intent_id = intent.intent_id,
-                    token = %intent.token,
-                    "fair-launch solvency budget exhausted; holding buy"
-                );
-                continue;
-            }
-            tok_st.net_hive_spent_raw = tok_st.net_hive_spent_raw.saturating_add(intent.min_hive);
-            tok_st.recent_flows.push(FlowSample {
-                ts_unix: now,
-                is_sell_into_bot: true,
-                hive_raw: intent.min_hive,
-            });
-            tok_st
-                .recent_flows
-                .retain(|f| f.ts_unix >= now.saturating_sub(3_600));
-            if matched.quote.price_hive > 0.0 && matched.quote.price_hive.is_finite() {
-                tok_st.fair_price_hive = matched.quote.price_hive;
-            }
-            let recent_15m = rolling_sell_flow_hive(&tok_st.recent_flows, now, 900);
-            let cb_limit = (fl_budget_raw / 2).max(5_000);
-            if fl_budget_raw >= 10_000 && recent_15m >= cb_limit {
-                tok_st.circuit_breaker_until_unix = now + 300;
-                warn!(
-                    token = %intent.token,
-                    "fair-launch 15m sell velocity circuit breaker tripped"
                 );
             }
             updated_tok_state = Some(tok_st);
@@ -1489,8 +1764,30 @@ async fn main() -> Result<()> {
             allowed_tokens.insert(sym.as_str().to_string());
         }
     }
+    let buyback = if !args.buyback_token.trim().is_empty() {
+        let sym = Symbol::parse(&args.buyback_token.trim().to_ascii_uppercase())
+            .map_err(|e| anyhow::anyhow!("invalid MM_BUYBACK_TOKEN: {e}"))?
+            .as_str()
+            .to_string();
+        let min_hive_raw = parse_decimal_to_raw(&args.buyback_min_hive, 3)
+            .map_err(|e| anyhow::anyhow!("invalid MM_BUYBACK_MIN_HIVE: {e}"))?
+            .max(DEFAULT_MIN_FILL_HIVE);
+        Some(BuybackConfig {
+            token: sym,
+            interval_secs: args.buyback_interval_secs.max(30),
+            pct_bps: args.buyback_pct_bps.clamp(10, 5_000),
+            min_hive_raw,
+            max_premium_bps: args.buyback_max_premium_bps.clamp(50, 5_000),
+            burn_bps: args.buyback_burn_bps,
+            staker_bps: args.buyback_staker_bps,
+            node_bps: args.buyback_node_bps,
+        })
+    } else {
+        None
+    };
+
     if !allow_all_tokens && allowed_tokens.is_empty() {
-        if !args.curve_enabled {
+        if !args.curve_enabled || buyback.is_some() {
             allow_all_tokens = true;
         } else {
             bail!("Configure MM_CONFIG (mm.toml) or MM_TOKEN when MM_CURVE_ENABLED=true");
@@ -1528,16 +1825,11 @@ async fn main() -> Result<()> {
         allowed_tokens: RwLock::new(allowed_tokens),
         allow_all_tokens,
         curve_enabled: args.curve_enabled,
-        auto_fair_launch: args.auto_fair_launch,
-        fair_launch_params: FairLaunchStrategyParams {
-            bid_ratio_bps: args.fair_launch_bid_ratio_bps.clamp(1_000, 9_500),
-            bid_discount_bps: args.fair_launch_bid_discount_bps.clamp(100, 3_000),
-        },
+        buyback,
         dry_run: args.dry_run,
         global_max_single_buy_hive_raw: global_max_single_raw,
         global_daily_cap_hive_raw: global_daily_cap_raw,
         live_ladders: RwLock::new(BTreeMap::new()),
-        fair_launch_budgets: RwLock::new(BTreeMap::new()),
         token_precisions: RwLock::new(BTreeMap::new()),
         ledger,
         rpc_client,

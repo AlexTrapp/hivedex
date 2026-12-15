@@ -6,31 +6,37 @@ use crate::types::{
     validate_opt_node_field, AccountName, CustomJsonOp, ProtocolError, Symbol, TokenMetadata,
 };
 
-/// Bonding curve price progression shape for Fair-Launch staircase rungs.
+/// Block-by-block emission schedule for zero-custody Hive Power (HP) Delegation Fair Launches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CurveShape {
-    Linear,
+pub enum EmissionCurve {
+    /// Constant tokens per block across `duration_blocks`.
+    Flat,
+    /// Smooth linear ramp-down (2x initial rate tapering to 0 at end — 75% emitted in first half).
     #[default]
-    Convex,
+    Decay,
+    /// 4-stage geometric halving across `duration_blocks` (53.33% / 26.67% / 13.33% / 6.67% — 1 halving per year on a 4-year launch).
+    Halving,
 }
 
-/// Consensus configuration for atomic Fair-Launch bonding curve creation inside `token.create`.
-/// Spawns `rungs` immutable, non-cancellable, non-expiring ascending Ask rungs whose L1 HIVE
-/// proceeds flow to `FAIR_LAUNCH_PROCEEDS_ACCOUNT` (`@hive-swap.com`) to back live mirrored bids.
+/// Consensus configuration for a 100% zero-custody Hive Power (HP) Delegation Fair Launch inside `token.create`.
+/// Delegators keep 100% of their Hive Power in their own wallet (`delegate_vesting_shares` -> `delegatee`) and
+/// earn tokens every Hive block along `emission_curve`, claimable anytime via `token.claim_launch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FairLaunchConfig {
-    /// Number of immutable ascending curve rungs (`5..=20`).
-    pub rungs: u8,
-    /// Total L1 HIVE required to buy the entire first rung (`>= 1.000 HIVE` = `1_000` raw).
-    #[serde(with = "u128_str")]
-    pub first_rung_hive: u128,
-    /// Total L1 HIVE required to buy the entire last rung (`>= first_rung_hive`, `<= 1000x`).
-    #[serde(with = "u128_str")]
-    pub last_rung_hive: u128,
-    /// Price progression shape (`linear` or `convex`; defaults to `convex`).
+pub struct HpLaunchConfig {
+    /// Hive account receiving HP delegations (`sender` by default; earns Hive curation APR without touching delegator principal).
+    pub delegatee: AccountName,
+    /// Distribution duration in Hive blocks (`28_800` [1d] ..= `52_560_000` [~5y]; 4 years = `42_048_000`).
+    pub duration_blocks: u64,
+    /// Optional start delay in Hive blocks (`0..=201_600` [up to 7 days]).
     #[serde(default)]
-    pub curve_shape: CurveShape,
+    pub start_delay_blocks: u64,
+    /// Emission curve shape (`flat`, `decay`, or `halving`).
+    #[serde(default)]
+    pub emission_curve: EmissionCurve,
+    /// If `true`, claimed HP-launch tokens are credited directly to staked balance (requires `unstake_cooldown_blocks > 0`).
+    #[serde(default)]
+    pub stake_on_claim: bool,
 }
 
 /// All `custom_json` operations supported by HiveDEX v1 (100% Zero-Custody Native L1 HIVE).
@@ -44,8 +50,7 @@ pub enum ProtocolOp {
         #[serde(with = "u128_str")]
         max_supply: u128,
         mintable: bool,
-        /// Optional initial supply minted directly to creator on creation (prevents bricking fixed-supply tokens;
-        /// on Fair Launch tokens, capped at `0%..=20%` of `max_supply` with `0%` default).
+        /// Optional initial supply minted directly to creator on creation (on HP Delegation Fair Launches, capped at `0%..=20%` with `0%` default).
         #[serde(default, with = "opt_u128_str")]
         initial_supply: Option<u128>,
         /// Immutable unstake/undelegate cooldown in blocks (`0` = staking disabled; or `1_200..=806_400`).
@@ -53,10 +58,25 @@ pub enum ProtocolOp {
         unstake_cooldown_blocks: Option<u64>,
         #[serde(default)]
         metadata: Option<TokenMetadata>,
-        /// Optional Fair-Launch bonding curve config (forces `mintable = false` and places remaining supply on immutable rungs).
+        /// Optional 100% zero-custody HP Delegation Fair-Launch config (forces `mintable = false` and distributes remaining supply to HP delegators).
         #[serde(default)]
-        fair_launch: Option<FairLaunchConfig>,
+        hp_launch: Option<HpLaunchConfig>,
     },
+    /// Claim accrued tokens from an HP Delegation Fair Launch (free; accepts Posting OR Active authority).
+    #[serde(rename = "token.claim_launch")]
+    TokenClaimLaunch { symbol: Symbol },
+    /// Distribute liquid tokens pro-rata to all owned stakers of `symbol` in O(1) (requires Active authority & staking enabled).
+    #[serde(rename = "token.distribute_stakers")]
+    TokenDistributeStakers {
+        symbol: Symbol,
+        #[serde(with = "u128_str")]
+        amount: u128,
+        #[serde(default)]
+        memo: Option<String>,
+    },
+    /// Claim accrued O(1) staker reward dividends for `symbol` into sender's liquid balance (free; accepts Posting OR Active authority).
+    #[serde(rename = "token.claim_stake_rewards")]
+    TokenClaimStakeRewards { symbol: Symbol },
     #[serde(rename = "token.issue")]
     TokenIssue {
         symbol: Symbol,
@@ -177,6 +197,9 @@ pub enum ProtocolOp {
     /// Remove the sender's announced HiveDEX RPC / indexer endpoint (Active or Posting auth).
     #[serde(rename = "node.remove")]
     NodeRemove,
+    /// Prove live consensus sync for an announced `hivedexd` RPC node by submitting `(block_num, state_root)` (Active or Posting auth).
+    #[serde(rename = "node.heartbeat")]
+    NodeHeartbeat { block_num: u64, state_root: String },
     /// Announce or update a public Market Maker / Liquidity Solver quote endpoint (non-consensus directory; free; Active or Posting auth).
     #[serde(rename = "solver.announce")]
     SolverAnnounce {
@@ -215,19 +238,23 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
     let mut op: ProtocolOp =
         serde_json::from_str(&cj.json).map_err(|_| ProtocolError::InvalidPayload("invalid json"))?;
 
-    // Directory ops (`node.*` / `solver.*`) accept either 1 Active OR 1 Posting authority
-    // so operators never need to place an Active key on a server just to announce an endpoint.
-    // All financial / token / order / intent / stake ops strictly require exactly 1 Active authority.
-    let is_directory_op = matches!(
+    // Directory ops (`node.*` / `solver.*`) and self-credit reward claim ops (`token.claim_launch` /
+    // `token.claim_stake_rewards`) accept either 1 Active OR 1 Posting authority so operators never need
+    // an Active key on an RPC node and users can claim their own rewards with 1 click.
+    // All value-spending / token / order / intent / stake / distribute ops strictly require 1 Active authority.
+    let allows_posting = matches!(
         op,
         ProtocolOp::NodeAnnounce { .. }
             | ProtocolOp::NodeRemove
+            | ProtocolOp::NodeHeartbeat { .. }
             | ProtocolOp::SolverAnnounce { .. }
             | ProtocolOp::SolverRemove
+            | ProtocolOp::TokenClaimLaunch { .. }
+            | ProtocolOp::TokenClaimStakeRewards { .. }
     );
     let sender = if cj.required_auths.len() == 1 && cj.required_posting_auths.is_empty() {
         AccountName::parse(&cj.required_auths[0])?
-    } else if is_directory_op
+    } else if allows_posting
         && cj.required_auths.is_empty()
         && cj.required_posting_auths.len() == 1
     {
@@ -246,7 +273,16 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
         ProtocolOp::TokenSetMeta { metadata, .. } => metadata.validate()?,
         ProtocolOp::TokenIssue { memo, .. }
         | ProtocolOp::TokenTransfer { memo, .. }
-        | ProtocolOp::TokenBurn { memo, .. } => validate_opt_memo(memo)?,
+        | ProtocolOp::TokenBurn { memo, .. }
+        | ProtocolOp::TokenDistributeStakers { memo, .. } => validate_opt_memo(memo)?,
+        ProtocolOp::NodeHeartbeat { state_root, .. } => {
+            *state_root = state_root.trim().to_ascii_lowercase();
+            if state_root.len() != 64 || !state_root.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ProtocolError::InvalidPayload(
+                    "node.heartbeat state_root must be 64 hex characters",
+                ));
+            }
+        }
         ProtocolOp::NodeAnnounce {
             url,
             label,

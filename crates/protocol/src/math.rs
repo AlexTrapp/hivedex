@@ -3,12 +3,8 @@
 
 use ruint::aliases::U256;
 
-use crate::constants::{
-    BPS_DENOM, CLAIM_BURN_BPS, DEFAULT_MIN_FILL_HIVE, FAIR_LAUNCH_MAX_PRICE_MULTIPLE,
-    FAIR_LAUNCH_MAX_RUNG_HIVE_RAW, MAX_FAIR_LAUNCH_RUNGS, MIN_CLAIM_BURN_RAW,
-    MIN_FAIR_LAUNCH_RUNGS,
-};
-use crate::ops::{CurveShape, FairLaunchConfig};
+use crate::constants::{BPS_DENOM, CLAIM_BURN_BPS, MIN_CLAIM_BURN_RAW};
+use crate::ops::EmissionCurve;
 use crate::types::ProtocolError;
 
 #[inline]
@@ -87,85 +83,108 @@ pub fn required_claim_burn(hive_amount: u128) -> Result<u128, ProtocolError> {
     Ok(scaled.max(MIN_CLAIM_BURN_RAW))
 }
 
-/// Deterministically compute `(sell_tokens_raw, want_hive_raw)` for each Fair-Launch bonding curve rung.
-/// Uses pure integer `U256` math (zero floating point) so all HiveDEX nodes reach identical consensus state.
-pub fn compute_fair_launch_rungs(
-    curve_supply: u128,
-    cfg: &FairLaunchConfig,
-) -> Result<Vec<(u128, u128)>, ProtocolError> {
-    if !(MIN_FAIR_LAUNCH_RUNGS..=MAX_FAIR_LAUNCH_RUNGS).contains(&cfg.rungs) {
-        return Err(ProtocolError::InvalidPayload(
-            "fair_launch.rungs must be between 5 and 20",
-        ));
+/// Pure-integer `U256` cumulative tokens emitted by an HP Delegation Fair Launch after `elapsed_blocks`
+/// active blocks out of `duration_blocks`.
+///
+/// Always satisfies:
+/// - `F(0) == 0`
+/// - `F(duration_blocks) == launch_supply` (100% exact telescope sum, zero dust lost)
+/// - Monotonically non-decreasing across `[0, duration_blocks]`.
+pub fn cumulative_hp_launch_emission(
+    launch_supply: u128,
+    duration_blocks: u64,
+    curve: EmissionCurve,
+    elapsed_blocks: u64,
+) -> Result<u128, ProtocolError> {
+    if duration_blocks == 0 {
+        return Err(ProtocolError::DivisionByZero);
     }
-    let n_rungs = cfg.rungs as u128;
-    if curve_supply < n_rungs {
-        return Err(ProtocolError::InvalidPayload(
-            "curve_supply must be at least equal to fair_launch.rungs",
-        ));
+    if elapsed_blocks == 0 || launch_supply == 0 {
+        return Ok(0);
     }
-    if cfg.first_rung_hive < DEFAULT_MIN_FILL_HIVE {
-        return Err(ProtocolError::InvalidPayload(
-            "fair_launch.first_rung_hive must be >= 1.000 HIVE (1000 raw)",
-        ));
-    }
-    if cfg.last_rung_hive < cfg.first_rung_hive {
-        return Err(ProtocolError::InvalidPayload(
-            "fair_launch.last_rung_hive must be >= first_rung_hive",
-        ));
-    }
-    if cfg.last_rung_hive > FAIR_LAUNCH_MAX_RUNG_HIVE_RAW {
-        return Err(ProtocolError::InvalidPayload(
-            "fair_launch.last_rung_hive exceeds 10,000,000 HIVE per-rung ceiling",
-        ));
-    }
-    let max_allowed_last = cfg
-        .first_rung_hive
-        .saturating_mul(FAIR_LAUNCH_MAX_PRICE_MULTIPLE);
-    if cfg.last_rung_hive > max_allowed_last {
-        return Err(ProtocolError::InvalidPayload(
-            "fair_launch price multiple cannot exceed 1000x",
-        ));
+    if elapsed_blocks >= duration_blocks {
+        return Ok(launch_supply);
     }
 
-    let base_tokens = curve_supply / n_rungs;
-    let rem_tokens = curve_supply % n_rungs;
-    let delta = cfg.last_rung_hive - cfg.first_rung_hive;
-    let denom = n_rungs - 1; // >= 4 since rungs >= 5
-    let denom_sq = denom * denom;
+    let s = to_u256(launch_supply);
+    let d = U256::from(duration_blocks);
+    let t = U256::from(elapsed_blocks);
 
-    let mut out = Vec::with_capacity(cfg.rungs as usize);
-    for idx in 0..cfg.rungs {
-        let i = idx as u128;
-        let rung_tokens = if idx == cfg.rungs - 1 {
-            base_tokens
-                .checked_add(rem_tokens)
-                .ok_or(ProtocolError::Overflow)?
-        } else {
-            base_tokens
-        };
+    match curve {
+        EmissionCurve::Flat => {
+            let num = s.checked_mul(t).ok_or(ProtocolError::Overflow)?;
+            try_to_u128(floor_div(num, d)?)
+        }
+        EmissionCurve::Decay => {
+            // F(t) = S * (2 * D * t - t^2) / D^2  (2x rate at t=0 tapering linearly to 0 at t=D; 75% at midpoint)
+            let two_d_t = U256::from(2u8)
+                .checked_mul(d)
+                .and_then(|v| v.checked_mul(t))
+                .ok_or(ProtocolError::Overflow)?;
+            let t_sq = t.checked_mul(t).ok_or(ProtocolError::Overflow)?;
+            let factor = two_d_t.checked_sub(t_sq).ok_or(ProtocolError::Overflow)?;
+            let num = s.checked_mul(factor).ok_or(ProtocolError::Overflow)?;
+            let den = d.checked_mul(d).ok_or(ProtocolError::Overflow)?;
+            try_to_u128(floor_div(num, den)?)
+        }
+        EmissionCurve::Halving => {
+            // 4 equal epochs across `duration_blocks` with weights 8/15, 4/15, 2/15, 1/15 (sum = 15/15).
+            // Exact integer boundaries: e0 = 0, e1 = D/4, e2 = D/2, e3 = 3D/4, e4 = D.
+            let e1 = duration_blocks / 4;
+            let e2 = duration_blocks / 2;
+            let e3 = (duration_blocks.saturating_mul(3)) / 4;
+            let e4 = duration_blocks;
 
-        let step = match cfg.curve_shape {
-            CurveShape::Linear => {
-                let num = to_u256(delta)
-                    .checked_mul(to_u256(i))
+            let (prev_weight, cur_weight, seg_start, seg_end): (u128, u128, u64, u64) =
+                if elapsed_blocks < e1 {
+                    (0, 8, 0, e1)
+                } else if elapsed_blocks < e2 {
+                    (8, 4, e1, e2)
+                } else if elapsed_blocks < e3 {
+                    (12, 2, e2, e3)
+                } else {
+                    (14, 1, e3, e4)
+                };
+
+            let seg_len = seg_end.saturating_sub(seg_start);
+            let seg_elapsed = elapsed_blocks.saturating_sub(seg_start);
+            // Total weight fraction = (prev_weight * seg_len + cur_weight * seg_elapsed) / (15 * seg_len)
+            if seg_len == 0 {
+                let num = s
+                    .checked_mul(U256::from(prev_weight))
                     .ok_or(ProtocolError::Overflow)?;
-                try_to_u128(floor_div(num, to_u256(denom))?)?
+                return try_to_u128(floor_div(num, U256::from(15u8))?);
             }
-            CurveShape::Convex => {
-                let num = to_u256(delta)
-                    .checked_mul(to_u256(i * i))
-                    .ok_or(ProtocolError::Overflow)?;
-                try_to_u128(floor_div(num, to_u256(denom_sq))?)?
-            }
-        };
-
-        let want_hive = cfg
-            .first_rung_hive
-            .checked_add(step)
-            .ok_or(ProtocolError::Overflow)?;
-        out.push((rung_tokens, want_hive));
+            let w_num = U256::from(prev_weight)
+                .checked_mul(U256::from(seg_len))
+                .and_then(|v| {
+                    v.checked_add(
+                        U256::from(cur_weight)
+                            .checked_mul(U256::from(seg_elapsed))?,
+                    )
+                })
+                .ok_or(ProtocolError::Overflow)?;
+            let num = s.checked_mul(w_num).ok_or(ProtocolError::Overflow)?;
+            let den = U256::from(15u8)
+                .checked_mul(U256::from(seg_len))
+                .ok_or(ProtocolError::Overflow)?;
+            try_to_u128(floor_div(num, den)?)
+        }
     }
+}
 
-    Ok(out)
+/// Exact delta emitted between `prev_elapsed` and `next_elapsed` active blocks (zero cumulative drift).
+pub fn compute_hp_launch_emission_delta(
+    launch_supply: u128,
+    duration_blocks: u64,
+    curve: EmissionCurve,
+    prev_elapsed: u64,
+    next_elapsed: u64,
+) -> Result<u128, ProtocolError> {
+    if next_elapsed <= prev_elapsed {
+        return Ok(0);
+    }
+    let a = cumulative_hp_launch_emission(launch_supply, duration_blocks, curve, prev_elapsed)?;
+    let b = cumulative_hp_launch_emission(launch_supply, duration_blocks, curve, next_elapsed)?;
+    Ok(b.saturating_sub(a))
 }

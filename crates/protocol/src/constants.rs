@@ -6,24 +6,24 @@ pub const PROTOCOL_VERSION: &str = "1.0.0";
 /// Hive's native burn account.
 pub const NULL_ACCOUNT: &str = "null";
 
-/// Token creation fee destination (`50.000 HIVE` symbol reservation -> `@hive-swap.com` to help fund initial MM liquidity).
+/// Token creation fee destination (`50.000 HIVE` symbol reservation -> `@hive-swap.com`).
 pub const TOKEN_CREATE_FEE_ACCOUNT: &str = "hive-swap.com";
 
-/// Native L1 HIVE destination for all Fair-Launch bonding curve buys (backs automated curve-mirrored Green Bids).
-pub const FAIR_LAUNCH_PROCEEDS_ACCOUNT: &str = "hive-swap.com";
+/// Minimum and maximum Hive Power (HP) Delegation Fair-Launch duration in Hive blocks (1 day to ~5 years; 4 years = 42,048,000 blocks).
+pub const MIN_HP_LAUNCH_DURATION_BLOCKS: u64 = 28_800;
+pub const MAX_HP_LAUNCH_DURATION_BLOCKS: u64 = 52_560_000;
 
-/// Minimum and maximum immutable ascending staircase rungs for Fair-Launch bonding curves.
-pub const MIN_FAIR_LAUNCH_RUNGS: u8 = 5;
-pub const MAX_FAIR_LAUNCH_RUNGS: u8 = 20;
+/// Maximum optional start delay for an HP Delegation Fair Launch (~7 days).
+pub const MAX_HP_LAUNCH_START_DELAY_BLOCKS: u64 = 201_600;
 
-/// Maximum optional creator/treasury allocation on a Fair-Launch token (20.00% = 2_000 bps; 0% = 100% Fair Launch).
-pub const FAIR_LAUNCH_MAX_CREATOR_BPS: u16 = 2_000;
+/// Maximum optional creator/treasury allocation on an HP Delegation Fair-Launch token (20.00% = 2_000 bps; 0% = 100% Fair Launch).
+pub const HP_LAUNCH_MAX_CREATOR_BPS: u16 = 2_000;
 
-/// Maximum price ramp multiple between first and last curve rung (`last_rung_hive <= first_rung_hive * 1000`).
-pub const FAIR_LAUNCH_MAX_PRICE_MULTIPLE: u128 = 1_000;
+/// Maximum simultaneous active HP Delegation Fair Launches per Hive `delegatee` account (keeps L1 delegation indexing O(1)).
+pub const MAX_ACTIVE_HP_LAUNCHES_PER_DELEGATEE: usize = 3;
 
-/// Sanity ceiling per single Fair-Launch curve rung (10,000,000.000 HIVE = 10_000_000_000 raw).
-pub const FAIR_LAUNCH_MAX_RUNG_HIVE_RAW: u128 = 10_000_000_000;
+/// Fixed-point accumulator scale (`10^18`) used by O(1) HP Delegation Launch and Staker Reward pools.
+pub const REWARD_ACC_SCALE: u128 = 1_000_000_000_000_000_000;
 
 /// Anti-griefing order claim-lock fee destination (`max(0.010, 0.10%)` HIVE -> `@hive-swap-fees`).
 pub const CLAIM_FEE_ACCOUNT: &str = "hive-swap-fees";

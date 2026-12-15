@@ -5,7 +5,7 @@ use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 const PAID_INTENTS: TableDefinition<u64, &str> = TableDefinition::new("paid_intents");
-const PAID_ASK_CLAIMS: TableDefinition<u64, &str> = TableDefinition::new("paid_ask_claims");
+const PAID_BUYBACK_CLAIMS: TableDefinition<u64, &str> = TableDefinition::new("paid_buyback_claims");
 const DAILY_SPENT_HIVE: TableDefinition<&str, u128> = TableDefinition::new("daily_spent_hive");
 const TOKEN_DAILY_SPENT_HIVE: TableDefinition<&str, u128> =
     TableDefinition::new("token_daily_spent_hive");
@@ -15,6 +15,7 @@ const META_U64: TableDefinition<&str, u64> = TableDefinition::new("meta_u64");
 const USED_NONCES: TableDefinition<&str, u64> = TableDefinition::new("used_nonces");
 
 const KEY_NEXT_BID_ID: &str = "next_bid_id";
+const KEY_LAST_BUYBACK_UNIX: &str = "last_buyback_unix";
 
 /// A resting Limit Buy order (either operator Keychain-signed or strategy-generated).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,9 +47,6 @@ pub struct TokenMarketState {
     pub fair_price_hive: f64,
     /// Cumulative HIVE spent buying this token (net of replenishments).
     pub net_hive_spent_raw: u128,
-    /// Cumulative HIVE received from our own non-curve Ask order fills (safely recyclable into bids).
-    #[serde(default)]
-    pub ask_hive_received_raw: u128,
     /// Timestamp until which buys are paused if the 15-min velocity circuit breaker tripped.
     pub circuit_breaker_until_unix: u64,
     /// Rolling recent fills (pruned to last 1 hour).
@@ -82,7 +80,7 @@ impl MmLedger {
         let w = db.begin_write()?;
         {
             let _ = w.open_table(PAID_INTENTS)?;
-            let _ = w.open_table(PAID_ASK_CLAIMS)?;
+            let _ = w.open_table(PAID_BUYBACK_CLAIMS)?;
             let _ = w.open_table(DAILY_SPENT_HIVE)?;
             let _ = w.open_table(TOKEN_DAILY_SPENT_HIVE)?;
             let _ = w.open_table(TOKEN_STATE)?;
@@ -134,7 +132,6 @@ impl MmLedger {
         let fresh = TokenMarketState {
             fair_price_hive: initial_price_hive,
             net_hive_spent_raw: 0,
-            ask_hive_received_raw: 0,
             circuit_breaker_until_unix: 0,
             recent_flows: Vec::new(),
         };
@@ -217,41 +214,36 @@ impl MmLedger {
         Ok(())
     }
 
-    /// Idempotently credit HIVE received from one of our own non-curve Ask fills (`claim_id`) into `TokenMarketState`.
-    pub fn record_ask_fill_if_new(
-        &self,
-        claim_id: u64,
-        token: &str,
-        hive_received_raw: u128,
-        initial_price_hive: f64,
-    ) -> Result<bool> {
+    pub fn is_buyback_claim_paid(&self, claim_id: u64) -> Result<bool> {
+        let r = self.db.begin_read()?;
+        let t = r.open_table(PAID_BUYBACK_CLAIMS)?;
+        Ok(t.get(claim_id)?.is_some())
+    }
+
+    pub fn mark_buyback_claim_paid(&self, claim_id: u64, tx_id: &str) -> Result<()> {
         let w = self.db.begin_write()?;
-        let credited = {
-            let mut paid_asks = w.open_table(PAID_ASK_CLAIMS)?;
-            if paid_asks.get(claim_id)?.is_some() {
-                false
-            } else {
-                paid_asks.insert(claim_id, token)?;
-                let mut ts = w.open_table(TOKEN_STATE)?;
-                let mut st = ts
-                    .get(token)?
-                    .and_then(|v| serde_json::from_str::<TokenMarketState>(v.value()).ok())
-                    .unwrap_or(TokenMarketState {
-                        fair_price_hive: initial_price_hive.max(1e-9),
-                        net_hive_spent_raw: 0,
-                        ask_hive_received_raw: 0,
-                        circuit_breaker_until_unix: 0,
-                        recent_flows: Vec::new(),
-                    });
-                st.ask_hive_received_raw =
-                    st.ask_hive_received_raw.saturating_add(hive_received_raw);
-                let encoded = serde_json::to_string(&st)?;
-                ts.insert(token, encoded.as_str())?;
-                true
-            }
-        };
+        {
+            let mut t = w.open_table(PAID_BUYBACK_CLAIMS)?;
+            t.insert(claim_id, tx_id)?;
+        }
         w.commit()?;
-        Ok(credited)
+        Ok(())
+    }
+
+    pub fn last_buyback_unix(&self) -> Result<u64> {
+        let r = self.db.begin_read()?;
+        let t = r.open_table(META_U64)?;
+        Ok(t.get(KEY_LAST_BUYBACK_UNIX)?.map(|v| v.value()).unwrap_or(0))
+    }
+
+    pub fn set_last_buyback_unix(&self, ts: u64) -> Result<()> {
+        let w = self.db.begin_write()?;
+        {
+            let mut t = w.open_table(META_U64)?;
+            t.insert(KEY_LAST_BUYBACK_UNIX, ts)?;
+        }
+        w.commit()?;
+        Ok(())
     }
 
     /// Replay-protection nonce check (rejects reused nonces and prunes nonces older than 10 min).

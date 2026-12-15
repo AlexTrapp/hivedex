@@ -149,44 +149,50 @@ mod tests {
     }
 
     #[test]
-    fn fair_launch_curve_rungs_deterministic_and_zero_dust() {
-        let supply = 21_000_000u128 * 100_000_000u128 + 7; // non-divisible by 20 to verify remainder handling
-        let convex = FairLaunchConfig {
-            rungs: 20,
-            first_rung_hive: 25_000,
-            last_rung_hive: 250_000,
-            curve_shape: CurveShape::Convex,
-        };
-        let rungs = compute_fair_launch_rungs(supply, &convex).unwrap();
-        assert_eq!(rungs.len(), 20);
-        assert_eq!(rungs.iter().map(|(t, _)| *t).sum::<u128>(), supply);
-        assert_eq!(rungs[0].1, 25_000);
-        assert_eq!(rungs[19].1, 250_000);
-        for w in rungs.windows(2) {
-            assert!(w[1].1 >= w[0].1);
+    fn hp_launch_emission_curves_and_vests_parsing() {
+        assert_eq!(parse_hive_vests_amount("12345.678901 VESTS").unwrap(), 12_345_678_901);
+        assert_eq!(parse_hive_vests_amount("0.000000 VESTS").unwrap(), 0);
+        assert!(parse_hive_vests_amount("10.000 HIVE").is_err());
+
+        let supply = 21_000_000u128 * 100_000_000u128;
+        let dur = 42_048_000u64; // 4 years
+
+        for curve in [EmissionCurve::Flat, EmissionCurve::Decay, EmissionCurve::Halving] {
+            let mut sum = 0u128;
+            let step = dur / 16;
+            let mut prev = 0u64;
+            while prev < dur {
+                let next = (prev + step).min(dur);
+                let delta = compute_hp_launch_emission_delta(supply, dur, curve, prev, next).unwrap();
+                sum += delta;
+                prev = next;
+            }
+            assert_eq!(sum, supply, "curve {curve:?} must telescope to exact launch_supply");
         }
 
-        let linear = FairLaunchConfig {
-            rungs: 10,
-            first_rung_hive: 10_000,
-            last_rung_hive: 100_000,
-            curve_shape: CurveShape::Linear,
-        };
-        let lin_rungs = compute_fair_launch_rungs(1_000_000, &linear).unwrap();
-        assert_eq!(lin_rungs.len(), 10);
-        assert_eq!(lin_rungs[0].1, 10_000);
-        assert_eq!(lin_rungs[9].1, 100_000);
-        assert_eq!(lin_rungs.iter().map(|(_, h)| *h).sum::<u128>(), 550_000);
+        // Decay emits 75% in the first half
+        let mid_decay = cumulative_hp_launch_emission(supply, dur, EmissionCurve::Decay, dur / 2).unwrap();
+        assert_eq!(mid_decay, (supply * 3) / 4);
 
-        // Bounds validation
-        let bad_rungs = FairLaunchConfig { rungs: 4, ..convex.clone() };
-        assert!(compute_fair_launch_rungs(supply, &bad_rungs).is_err());
-        let bad_mult = FairLaunchConfig {
-            rungs: 10,
-            first_rung_hive: 1_000,
-            last_rung_hive: 1_000_001,
-            curve_shape: CurveShape::Convex,
-        };
-        assert!(compute_fair_launch_rungs(supply, &bad_mult).is_err());
+        // Halving emits 8/15 in year 1 and 12/15 (80%) by year 2
+        let y1_halv = cumulative_hp_launch_emission(supply, dur, EmissionCurve::Halving, dur / 4).unwrap();
+        let y2_halv = cumulative_hp_launch_emission(supply, dur, EmissionCurve::Halving, dur / 2).unwrap();
+        assert_eq!(y1_halv, (supply * 8) / 15);
+        assert_eq!(y2_halv, (supply * 12) / 15);
+
+        // Posting auth allowed on token.claim_launch, token.claim_stake_rewards, and node.heartbeat
+        for payload in [
+            r#"{"op":"token.claim_launch","symbol":"SWAP"}"#,
+            r#"{"op":"token.claim_stake_rewards","symbol":"SWAP"}"#,
+            r#"{"op":"node.heartbeat","block_num":1000,"state_root":"0000000000000000000000000000000000000000000000000000000000000000"}"#,
+        ] {
+            let cj = CustomJsonOp {
+                id: PROTOCOL_ID.into(),
+                required_auths: vec![],
+                required_posting_auths: vec!["alice".into()],
+                json: payload.into(),
+            };
+            assert!(parse_custom_json(&cj).unwrap().is_some());
+        }
     }
 }

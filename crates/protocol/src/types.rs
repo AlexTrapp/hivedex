@@ -228,6 +228,29 @@ pub fn parse_hive_l1_amount(raw: &str) -> Result<(u128, L1Asset), ProtocolError>
     Ok((total, asset))
 }
 
+/// Parse a Hive L1 VESTS amount string such as `"12345.678901 VESTS"` into raw `u128` base units (6 decimals).
+pub fn parse_hive_vests_amount(raw: &str) -> Result<u128, ProtocolError> {
+    let mut parts = raw.split_whitespace();
+    let num = parts.next().ok_or(ProtocolError::InvalidAmount)?;
+    let asset_str = parts.next().ok_or(ProtocolError::InvalidAmount)?;
+    if parts.next().is_some() || asset_str != "VESTS" {
+        return Err(ProtocolError::InvalidAmount);
+    }
+    let (whole, frac) = num.split_once('.').ok_or(ProtocolError::InvalidAmount)?;
+    if frac.len() != 6
+        || whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(ProtocolError::InvalidAmount);
+    }
+    let w: u128 = whole.parse().map_err(|_| ProtocolError::InvalidAmount)?;
+    let f: u128 = frac.parse().map_err(|_| ProtocolError::InvalidAmount)?;
+    w.checked_mul(1_000_000)
+        .and_then(|v| v.checked_add(f))
+        .ok_or(ProtocolError::Overflow)
+}
+
 fn has_unsafe_text_chars(s: &str) -> bool {
     s.chars().any(|c| {
         c.is_control()
@@ -386,6 +409,7 @@ pub struct HiveTransaction {
 pub enum HiveOperation {
     CustomJson(CustomJsonOp),
     Transfer(L1TransferOp),
+    DelegateVestingShares(L1DelegateVestsOp),
     Other,
 }
 
@@ -404,4 +428,12 @@ pub struct L1TransferOp {
     pub amount_raw: u128,
     pub asset: L1Asset,
     pub memo: String,
+}
+
+/// Native Hive L1 `delegate_vesting_shares` op (`vesting_shares_raw` is 6-decimal raw VESTS; 0 = undelegate).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct L1DelegateVestsOp {
+    pub delegator: String,
+    pub delegatee: String,
+    pub vesting_shares_raw: u128,
 }

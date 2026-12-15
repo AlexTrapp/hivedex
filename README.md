@@ -17,7 +17,9 @@ A minimal, auditable, **100% zero-custody** Layer-2 token, native staking, and *
   - **Sell `TOKEN → HIVE` (Market or Limit):** Instant Market sells via designated-solver `intent.sell` filled in ~3–6 seconds with real native L1 HIVE straight to your wallet, or Limit sell orders on the Order Book.
 - **Native HIVE OHLCV Candles:** Built-in `5m / 15m / 1h / 4h / 1d` candlesticks & market stats recorded from every settled HIVE trade.
 - **Token Launches (`50.000 HIVE` → `@hive-swap.com`):** Anti-spam symbol reservation (`hivedex:reserve:<SYMBOL>`) batched with `token.create` in one atomic tx; fees help seed initial native L1 HIVE liquidity.
-- **Native Token Staking & Delegation:** Optional immutable cooldown unstaking (`1h–28d`), instant staking, delegation without ownership transfer, and `GET /v1/stakers/{symbol}` snapshots.
+- **HP Delegation Fair Launches (100% Zero-Custody):** Creators can optionally attach a Holozing-style Hive Power (`VESTS`) delegation emission schedule (`1 day – 5 years`, `Flat / Decay / Halving`, `0%–20%` creator split). Delegators keep 100% of their HP in their own wallet and claim earned tokens anytime with a Posting key.
+- **Native Token Staking, Delegation & O(1) Staker Yield Pool:** Optional immutable cooldown unstaking (`1h–28d`), instant staking, delegation without ownership transfer, `GET /v1/stakers/{symbol}` snapshots, and `token.distribute_stakers` / `token.claim_stake_rewards` O(1) MasterChef dividend pools.
+- **Proof-of-Sync Node Heartbeats:** Community RPC nodes can broadcast `node.heartbeat` (`{ block_num, state_root }`, verified against consensus `STATE_ROOTS`) to prove live sync and qualify for node rewards.
 
 ## Quickstart (Run Your Own Indexer in 60 Seconds)
 
@@ -37,10 +39,10 @@ A minimal, auditable, **100% zero-custody** Layer-2 token, native staking, and *
 ```bash
 cp Caddyfile.example Caddyfile
 # Light community node (7-day rolling tx/event history + daily compaction)
-HIVEDEX_GENESIS_BLOCK=112545800 docker compose up -d --build
+HIVEDEX_GENESIS_BLOCK=112546900 docker compose up -d --build
 
 # Or Full Archive Mode (keep 100% of events, tx results, and all candle timeframes since genesis)
-HIVEDEX_GENESIS_BLOCK=112545800 HIVEDEX_HISTORY_DAYS=0 docker compose up -d --build
+HIVEDEX_GENESIS_BLOCK=112546900 HIVEDEX_HISTORY_DAYS=0 docker compose up -d --build
 curl http://localhost/v1/status
 ```
 
@@ -50,6 +52,7 @@ Run our native Rust `hivedex-mm` binary (~8 MiB RAM, embedded `redb`, exact `U25
 - **Limit-Only Mode (`MM_CURVE_ENABLED=false`):** Place and cancel exact resting **Buy Limit** orders straight from [hive-swap.com/swap](https://www.hive-swap.com/swap) using your Hive **Posting key** via Keychain — your bot displays green bids on the Order Book and auto-fills sellers 24/7 with real L1 HIVE!
 - **Multi-Token 10-Level Market Maker (`mm.toml`, hot-reloaded live):** Copy `mm.toml.example` → `mm.toml` to manage dozens/hundreds of tokens from one binary with **isolated per-token HIVE budgets**, **10-level geometric Bid & Ask ladders** (`1% → 20%` configurable), **Avellaneda-Stoikov inventory skew**, **velocity/volatility dynamic spreads**, **15-minute circuit breakers**, and **smart drift-threshold repricing**.
 - **Hybrid Mode (Both):** Runs custom frontend Limit Buys alongside your 10-level ladders (best bid fills first).
+- **Optional TWAP Buyback & 75/10/15 Distribution Worker (`MM_BUYBACK_TOKEN`):** Periodically converts accumulated L1 HBD fees to HIVE, buys `1%` of liquid HIVE every 5 minutes against the cheapest Ask (with `+5%` 1h TWAP spike guard), and splits acquired tokens into `75%` permanent `token.burn`, `10%` `token.distribute_stakers`, and `15%` to verified active `hivedexd` nodes weighted by stake.
 
 ```env
 MM_ACCOUNT=your-mm-account

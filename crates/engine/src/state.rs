@@ -1,28 +1,94 @@
-use hivedex_protocol::{u128_str, CurveShape, TokenMetadata};
+use hivedex_protocol::{u128_str, EmissionCurve, TokenMetadata};
 use serde::{Deserialize, Serialize};
 
-/// Immutable on-chain state for a Fair-Launch bonding curve attached to a token.
+/// Consensus state for a 100% zero-custody Hive Power (HP) Delegation Fair Launch attached to a token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FairLaunchState {
-    pub proceeds_to: String,
-    pub rungs: u8,
-    pub curve_shape: CurveShape,
-    #[serde(with = "u128_str")]
-    pub first_rung_hive: u128,
-    #[serde(with = "u128_str")]
-    pub last_rung_hive: u128,
+pub struct HpLaunchState {
+    pub delegatee: String,
+    pub start_block: u64,
+    pub duration_blocks: u64,
+    pub active_blocks_elapsed: u64,
+    pub last_reward_block: u64,
+    pub emission_curve: EmissionCurve,
+    pub stake_on_claim: bool,
     #[serde(with = "u128_str")]
     pub creator_alloc: u128,
     #[serde(with = "u128_str")]
-    pub curve_supply: u128,
+    pub launch_supply: u128,
     #[serde(with = "u128_str")]
-    pub curve_sold: u128,
+    pub total_emitted: u128,
     #[serde(with = "u128_str")]
-    pub total_target_hive: u128,
+    pub claimed_total: u128,
     #[serde(with = "u128_str")]
-    pub hive_raised: u128,
-    pub first_order_id: u64,
-    pub last_order_id: u64,
+    pub total_delegated_vests: u128,
+    /// `U256` base-10 string scaled by `REWARD_ACC_SCALE` (`10^18`).
+    pub acc_tokens_per_vest: String,
+}
+
+/// Per-delegator HP Delegation Fair Launch state persisted in `HP_DELEGATORS`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HpDelegatorRecord {
+    pub account: String,
+    pub symbol: String,
+    #[serde(with = "u128_str")]
+    pub delegated_vests: u128,
+    /// `U256` base-10 string: `delegated_vests * acc_tokens_per_vest / 10^18`.
+    pub reward_debt: String,
+    #[serde(with = "u128_str")]
+    pub pending_claimable: u128,
+    #[serde(with = "u128_str")]
+    pub total_claimed: u128,
+}
+
+/// Live RPC view for an account's HP Delegation Fair Launch status (computed up to `synced_block`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HpLaunchAccountView {
+    pub account: String,
+    pub symbol: String,
+    #[serde(with = "u128_str")]
+    pub delegated_vests: u128,
+    #[serde(with = "u128_str")]
+    pub claimable_now: u128,
+    #[serde(with = "u128_str")]
+    pub total_claimed: u128,
+    pub synced_block: u64,
+}
+
+/// Consensus O(1) Staker Reward Pool state embedded on stakeable `TokenRecord`s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StakeRewardPoolState {
+    #[serde(with = "u128_str")]
+    pub total_owned_stake: u128,
+    /// `U256` base-10 string scaled by `REWARD_ACC_SCALE` (`10^18`).
+    pub acc_reward_per_share: String,
+    #[serde(with = "u128_str")]
+    pub total_distributed: u128,
+    #[serde(with = "u128_str")]
+    pub total_claimed: u128,
+}
+
+impl Default for StakeRewardPoolState {
+    fn default() -> Self {
+        Self {
+            total_owned_stake: 0,
+            acc_reward_per_share: "0".into(),
+            total_distributed: 0,
+            total_claimed: 0,
+        }
+    }
+}
+
+/// Per-staker O(1) dividend state persisted in `STAKE_REWARD_ACCOUNTS`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StakeRewardAccountRecord {
+    pub account: String,
+    pub symbol: String,
+    /// `U256` base-10 string: `owned_stake * acc_reward_per_share / 10^18`.
+    pub reward_debt: String,
+    #[serde(with = "u128_str")]
+    pub pending_claimable: u128,
+    #[serde(with = "u128_str")]
+    pub total_claimed: u128,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,7 +109,9 @@ pub struct TokenRecord {
     pub last_meta_block: u64,
     pub metadata: TokenMetadata,
     #[serde(default)]
-    pub fair_launch: Option<FairLaunchState>,
+    pub hp_launch: Option<HpLaunchState>,
+    #[serde(default)]
+    pub stake_rewards: StakeRewardPoolState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,12 +196,6 @@ pub struct OrderRecord {
     pub created_block: u64,
     pub expiry_block: u64,
     pub status: OrderStatus,
-    /// `true` for immutable, non-cancellable, non-expiring Fair-Launch bonding curve rungs.
-    #[serde(default)]
-    pub is_launch_curve: bool,
-    /// 0-indexed ascending rung number (`0..rungs`) when `is_launch_curve == true`.
-    #[serde(default)]
-    pub curve_rung: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +291,10 @@ pub struct NodeRecord {
     pub contact: Option<String>,
     pub announced_block: u64,
     pub updated_block: u64,
+    #[serde(default)]
+    pub last_heartbeat_block: Option<u64>,
+    #[serde(default)]
+    pub last_heartbeat_root: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +307,10 @@ pub struct SolverRecord {
     pub contact: Option<String>,
     pub announced_block: u64,
     pub updated_block: u64,
+    #[serde(default)]
+    pub last_heartbeat_block: Option<u64>,
+    #[serde(default)]
+    pub last_heartbeat_root: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

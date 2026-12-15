@@ -5,6 +5,7 @@ use std::sync::RwLock;
 
 use hivedex_protocol::*;
 use redb::{Database, ReadableTable, ReadableTableMetadata, WriteTransaction};
+use ruint::aliases::U256;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -112,6 +113,9 @@ struct OpMutations {
     account_pending_unstakes: BTreeMap<String, u64>,
     stakers_by_symbol_add: BTreeSet<(String, String)>,
     stakers_by_symbol_del: BTreeSet<(String, String)>,
+    hp_launches_by_delegatee_add: BTreeSet<(String, String)>,
+    hp_delegators: BTreeMap<String, HpDelegatorRecord>,
+    stake_reward_accounts: BTreeMap<String, StakeRewardAccountRecord>,
     tokens: BTreeMap<String, TokenRecord>,
     reservations_set: BTreeMap<String, ReservationRecord>,
     reservations_del: BTreeSet<String>,
@@ -154,6 +158,9 @@ impl OpMutations {
             && self.account_pending_unstakes.is_empty()
             && self.stakers_by_symbol_add.is_empty()
             && self.stakers_by_symbol_del.is_empty()
+            && self.hp_launches_by_delegatee_add.is_empty()
+            && self.hp_delegators.is_empty()
+            && self.stake_reward_accounts.is_empty()
             && self.tokens.is_empty()
             && self.reservations_set.is_empty()
             && self.reservations_del.is_empty()
@@ -339,6 +346,127 @@ impl Engine {
         let key = balance_key(account, symbol);
         let res = t.get(key.as_str())?.map(|v| v.value()).unwrap_or(0);
         Ok(res)
+    }
+
+    pub fn get_hp_launch_account(
+        &self,
+        symbol: &str,
+        account: &str,
+    ) -> Result<Option<HpLaunchAccountView>, EngineError> {
+        let r = self.begin_read()?;
+        let tok_tbl = r.open_table(TOKENS)?;
+        let Some(tv) = tok_tbl.get(symbol)? else {
+            return Ok(None);
+        };
+        let tok: TokenRecord =
+            serde_json::from_slice(tv.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
+        let Some(mut hp) = tok.hp_launch else {
+            return Ok(None);
+        };
+        let meta = r.open_table(META)?;
+        let synced_block = read_u64_meta(&meta, "synced_block")?;
+        advance_hp_launch_pool(&mut hp, synced_block)?;
+
+        let dk = symbol_account_key(symbol, account);
+        let del_tbl = r.open_table(HP_DELEGATORS)?;
+        let rec = match del_tbl.get(dk.as_str())? {
+            Some(v) => serde_json::from_slice::<HpDelegatorRecord>(v.value())
+                .map_err(|e| EngineError::Storage(e.to_string()))?,
+            None => HpDelegatorRecord {
+                account: account.to_string(),
+                symbol: symbol.to_string(),
+                delegated_vests: 0,
+                reward_debt: "0".into(),
+                pending_claimable: 0,
+                total_claimed: 0,
+            },
+        };
+        let acc = parse_u256_str(&hp.acc_tokens_per_vest)?;
+        let debt = parse_u256_str(&rec.reward_debt)?;
+        let entitled = (U256::from(rec.delegated_vests) * acc) / U256::from(REWARD_ACC_SCALE);
+        let newly_earned = u128::try_from(entitled.saturating_sub(debt)).unwrap_or(0);
+        let claimable_now = rec.pending_claimable.saturating_add(newly_earned);
+
+        Ok(Some(HpLaunchAccountView {
+            account: account.to_string(),
+            symbol: symbol.to_string(),
+            delegated_vests: rec.delegated_vests,
+            claimable_now,
+            total_claimed: rec.total_claimed,
+            synced_block,
+        }))
+    }
+
+    pub fn list_hp_launch_delegators(
+        &self,
+        symbol: &str,
+        limit: usize,
+    ) -> Result<Vec<HpDelegatorRecord>, EngineError> {
+        let r = self.begin_read()?;
+        let t = r.open_table(HP_DELEGATORS)?;
+        let prefix = format!("{symbol}:");
+        let mut out = Vec::new();
+        for entry in t.range(prefix.as_str()..)? {
+            let (k, v) = entry?;
+            if !k.value().starts_with(&prefix) {
+                break;
+            }
+            let rec: HpDelegatorRecord = serde_json::from_slice(v.value())
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+            if rec.delegated_vests > 0 || rec.pending_claimable > 0 {
+                out.push(rec);
+            }
+        }
+        out.sort_by_key(|a| std::cmp::Reverse(a.delegated_vests));
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    pub fn list_account_claimable_stake_rewards(
+        &self,
+        account: &str,
+    ) -> Result<BTreeMap<String, u128>, EngineError> {
+        let staked = self.list_account_staked(account)?;
+        let del_out = self.list_account_delegated_out(account)?;
+        let mut syms: BTreeSet<String> = staked.keys().cloned().collect();
+        syms.extend(del_out.keys().cloned());
+
+        let r = self.begin_read()?;
+        let tok_tbl = r.open_table(TOKENS)?;
+        let sr_tbl = r.open_table(STAKE_REWARD_ACCOUNTS)?;
+        let mut out = BTreeMap::new();
+        for sym in syms {
+            let Some(tv) = tok_tbl.get(sym.as_str())? else {
+                continue;
+            };
+            let tok: TokenRecord = serde_json::from_slice(tv.value())
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+            let owned = staked
+                .get(&sym)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(del_out.get(&sym).copied().unwrap_or(0));
+            let sk = symbol_account_key(&sym, account);
+            let rec = match sr_tbl.get(sk.as_str())? {
+                Some(v) => Some(
+                    serde_json::from_slice::<StakeRewardAccountRecord>(v.value())
+                        .map_err(|e| EngineError::Storage(e.to_string()))?,
+                ),
+                None => None,
+            };
+            let acc = parse_u256_str(&tok.stake_rewards.acc_reward_per_share)?;
+            let debt = match &rec {
+                Some(r_rec) => parse_u256_str(&r_rec.reward_debt)?,
+                None => U256::ZERO,
+            };
+            let pend = rec.map(|r_rec| r_rec.pending_claimable).unwrap_or(0);
+            let entitled = (U256::from(owned) * acc) / U256::from(REWARD_ACC_SCALE);
+            let claimable = pend.saturating_add(u128::try_from(entitled.saturating_sub(debt)).unwrap_or(0));
+            if claimable > 0 {
+                out.insert(sym, claimable);
+            }
+        }
+        Ok(out)
     }
 
     fn list_account_u128_prefix(
@@ -937,6 +1065,7 @@ impl Engine {
                                 parsed.op,
                                 ProtocolOp::NodeAnnounce { .. }
                                     | ProtocolOp::NodeRemove
+                                    | ProtocolOp::NodeHeartbeat { .. }
                                     | ProtocolOp::SolverAnnounce { .. }
                                     | ProtocolOp::SolverRemove
                             ) {
@@ -1046,6 +1175,40 @@ impl Engine {
                             }
                         }
                     }
+                    HiveOperation::DelegateVestingShares(dv) => {
+                        match execute_l1_delegate_vests(&w, block.block_num, dv) {
+                            Ok(Some(muts)) => {
+                                let event_ids = apply_mutations(
+                                    &w,
+                                    &muts,
+                                    block.block_num,
+                                    &tx.tx_id,
+                                    op_idx_u32,
+                                    &mut hasher,
+                                )?;
+                                ops_applied += 1;
+                                tx_results.push(TxOpResult {
+                                    block_num: block.block_num,
+                                    op_index: op_idx_u32,
+                                    op_kind: "l1.delegate_vesting_shares".into(),
+                                    ok: true,
+                                    error: None,
+                                    event_ids,
+                                });
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                tx_results.push(TxOpResult {
+                                    block_num: block.block_num,
+                                    op_index: op_idx_u32,
+                                    op_kind: "l1.delegate_vesting_shares".into(),
+                                    ok: false,
+                                    error: Some(truncate_err(&e.to_string())),
+                                    event_ids: vec![],
+                                });
+                            }
+                        }
+                    }
                     HiveOperation::Other => {}
                 }
             }
@@ -1126,6 +1289,9 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
         let _ = w.open_table(PENDING_UNSTAKES_BY_UNLOCK)?;
         let _ = w.open_table(ACCOUNT_PENDING_UNSTAKES)?;
         let _ = w.open_table(STAKERS_BY_SYMBOL)?;
+        let _ = w.open_table(HP_LAUNCHES_BY_DELEGATEE)?;
+        let _ = w.open_table(HP_DELEGATORS)?;
+        let _ = w.open_table(STAKE_REWARD_ACCOUNTS)?;
         let _ = w.open_table(ORDERS)?;
         let _ = w.open_table(OPEN_ORDERS_BY_EXPIRY)?;
         let _ = w.open_table(ACCOUNT_OPEN_ORDERS)?;
@@ -1212,9 +1378,7 @@ fn run_block_hooks(w: &WriteTransaction, block_num: u64) -> Result<OpMutations, 
 
         if let Some(mut order) = staged_order(w, &m, oid)? {
             order.sell_claimed = order.sell_claimed.saturating_sub(tok_amt);
-            if order.status == OrderStatus::Open
-                && (order.expiry_block == 0 || order.expiry_block > block_num)
-            {
+            if order.status == OrderStatus::Open && order.expiry_block > block_num {
                 order.sell_available = order
                     .sell_available
                     .checked_add(tok_amt)
@@ -1369,6 +1533,10 @@ fn run_block_hooks(w: &WriteTransaction, block_num: u64) -> Result<OpMutations, 
                 ));
             }
             UnstakeKind::Undelegate => {
+                if let Some(mut tok) = staged_token(w, &m, &sym)? {
+                    adjust_owned_stake_for_rewards(w, &mut m, &mut tok, &acct, amt, 0)?;
+                    m.tokens.insert(sym.clone(), tok);
+                }
                 let stk = staged_staked(w, &m, &acct, &sym)?
                     .checked_add(amt)
                     .ok_or(ProtocolError::Overflow)?;
@@ -1569,7 +1737,7 @@ fn execute_protocol_op(
             initial_supply,
             unstake_cooldown_blocks,
             metadata,
-            fair_launch,
+            hp_launch,
         } => {
             if *precision > MAX_TOKEN_PRECISION {
                 return Err(EngineError::Rejected("precision exceeds 8".into()));
@@ -1599,77 +1767,79 @@ fn execute_protocol_op(
                 ));
             }
 
-            let (total_supply, fl_state) = if let Some(fl_cfg) = fair_launch {
+            let hp_state = if let Some(cfg) = hp_launch {
                 if *mintable {
                     return Err(EngineError::Rejected(
-                        "fair-launch tokens must have mintable=false".into(),
+                        "HP-launch tokens must have mintable=false".into(),
                     ));
                 }
-                let max_creator = compute_bps_floor(*max_supply, FAIR_LAUNCH_MAX_CREATOR_BPS)?;
+                if cfg.delegatee.as_str() == NULL_ACCOUNT {
+                    return Err(EngineError::Rejected("hp_launch delegatee cannot be @null".into()));
+                }
+                if !(MIN_HP_LAUNCH_DURATION_BLOCKS..=MAX_HP_LAUNCH_DURATION_BLOCKS)
+                    .contains(&cfg.duration_blocks)
+                {
+                    return Err(EngineError::Rejected(
+                        "hp_launch duration_blocks must be 28800 (1d) ..= 52560000 (~5y)".into(),
+                    ));
+                }
+                if cfg.start_delay_blocks > MAX_HP_LAUNCH_START_DELAY_BLOCKS {
+                    return Err(EngineError::Rejected(
+                        "hp_launch start_delay_blocks exceeds 201600 (~7d)".into(),
+                    ));
+                }
+                if cfg.stake_on_claim && cooldown == 0 {
+                    return Err(EngineError::Rejected(
+                        "hp_launch stake_on_claim requires unstake_cooldown_blocks > 0".into(),
+                    ));
+                }
+                let max_creator = compute_bps_floor(*max_supply, HP_LAUNCH_MAX_CREATOR_BPS)?;
                 if init_supply > max_creator {
                     return Err(EngineError::Rejected(
-                        "fair-launch creator allocation cannot exceed 20% of max_supply".into(),
+                        "HP-launch creator allocation cannot exceed 20% of max_supply".into(),
                     ));
                 }
-                let curve_supply = max_supply
+                let launch_supply = max_supply
                     .checked_sub(init_supply)
                     .ok_or(ProtocolError::Overflow)?;
-                let rungs = compute_fair_launch_rungs(curve_supply, fl_cfg)?;
-                let mut total_target_hive: u128 = 0;
-                for (_, want_hive) in &rungs {
-                    total_target_hive = total_target_hive
-                        .checked_add(*want_hive)
-                        .ok_or(ProtocolError::Overflow)?;
+                if launch_supply == 0 {
+                    return Err(EngineError::Rejected(
+                        "hp_launch requires launch_supply > 0".into(),
+                    ));
                 }
-
-                let first_order_id = read_meta_u64_w(w, "next_order_id")?;
-                let mut oid = first_order_id;
-                for (idx, (sell_tok, want_hive)) in rungs.iter().enumerate() {
-                    m.orders.insert(
-                        oid,
-                        OrderRecord {
-                            order_id: oid,
-                            seller: FAIR_LAUNCH_PROCEEDS_ACCOUNT.to_string(),
-                            token: symbol.as_str().to_string(),
-                            sell_total: *sell_tok,
-                            sell_available: *sell_tok,
-                            sell_claimed: 0,
-                            want_hive: *want_hive,
-                            min_fill_hive: DEFAULT_MIN_FILL_HIVE,
-                            created_block: block_num,
-                            expiry_block: 0,
-                            status: OrderStatus::Open,
-                            is_launch_curve: true,
-                            curve_rung: Some(idx as u8),
-                        },
-                    );
-                    oid = oid.checked_add(1).ok_or(ProtocolError::Overflow)?;
+                let active_for_del = count_active_hp_launches_for_delegatee(w, &m, cfg.delegatee.as_str())?;
+                if active_for_del >= MAX_ACTIVE_HP_LAUNCHES_PER_DELEGATEE {
+                    return Err(EngineError::Rejected(
+                        "max 3 simultaneous HP launches per delegatee account".into(),
+                    ));
                 }
-                let last_order_id = oid - 1;
-                m.next_order_id = Some(oid);
-
-                let fl = FairLaunchState {
-                    proceeds_to: FAIR_LAUNCH_PROCEEDS_ACCOUNT.to_string(),
-                    rungs: fl_cfg.rungs,
-                    curve_shape: fl_cfg.curve_shape,
-                    first_rung_hive: fl_cfg.first_rung_hive,
-                    last_rung_hive: fl_cfg.last_rung_hive,
+                let start_block = block_num
+                    .checked_add(cfg.start_delay_blocks)
+                    .ok_or(ProtocolError::Overflow)?;
+                m.hp_launches_by_delegatee_add
+                    .insert((cfg.delegatee.as_str().to_string(), symbol.as_str().to_string()));
+                Some(HpLaunchState {
+                    delegatee: cfg.delegatee.as_str().to_string(),
+                    start_block,
+                    duration_blocks: cfg.duration_blocks,
+                    active_blocks_elapsed: 0,
+                    last_reward_block: start_block,
+                    emission_curve: cfg.emission_curve,
+                    stake_on_claim: cfg.stake_on_claim,
                     creator_alloc: init_supply,
-                    curve_supply,
-                    curve_sold: 0,
-                    total_target_hive,
-                    hive_raised: 0,
-                    first_order_id,
-                    last_order_id,
-                };
-                (*max_supply, Some(fl))
+                    launch_supply,
+                    total_emitted: 0,
+                    claimed_total: 0,
+                    total_delegated_vests: 0,
+                    acc_tokens_per_vest: "0".into(),
+                })
             } else {
                 if !*mintable && init_supply == 0 {
                     return Err(EngineError::Rejected(
                         "non-mintable token requires initial_supply > 0".into(),
                     ));
                 }
-                (init_supply, None)
+                None
             };
 
             let rec = TokenRecord {
@@ -1677,13 +1847,14 @@ fn execute_protocol_op(
                 issuer: sender.to_string(),
                 precision: *precision,
                 max_supply: *max_supply,
-                supply: total_supply,
+                supply: init_supply,
                 mintable: *mintable,
                 unstake_cooldown_blocks: cooldown,
                 created_block: block_num,
                 last_meta_block: block_num,
                 metadata: metadata.clone().unwrap_or_default(),
-                fair_launch: fl_state.clone(),
+                hp_launch: hp_state.clone(),
+                stake_rewards: StakeRewardPoolState::default(),
             };
             m.tokens.insert(symbol.as_str().to_string(), rec);
             m.reservations_del.insert(symbol.as_str().to_string());
@@ -1702,15 +1873,200 @@ fn execute_protocol_op(
                     "max_supply": max_supply.to_string(),
                     "initial_supply": init_supply.to_string(),
                     "unstake_cooldown_blocks": cooldown,
-                    "fair_launch": fl_state.as_ref().map(|fl| serde_json::json!({
-                        "proceeds_to": fl.proceeds_to,
-                        "rungs": fl.rungs,
-                        "curve_shape": fl.curve_shape,
-                        "curve_supply": fl.curve_supply.to_string(),
-                        "total_target_hive": fl.total_target_hive.to_string(),
-                        "first_order_id": fl.first_order_id,
-                        "last_order_id": fl.last_order_id,
+                    "hp_launch": hp_state.as_ref().map(|hp| serde_json::json!({
+                        "delegatee": hp.delegatee,
+                        "start_block": hp.start_block,
+                        "duration_blocks": hp.duration_blocks,
+                        "emission_curve": hp.emission_curve,
+                        "launch_supply": hp.launch_supply.to_string(),
+                        "stake_on_claim": hp.stake_on_claim,
                     })),
+                }),
+            ));
+        }
+
+        ProtocolOp::TokenClaimLaunch { symbol } => {
+            let mut tok = read_token_w(w, symbol.as_str())?
+                .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
+            let Some(mut hp) = tok.hp_launch.clone() else {
+                return Err(EngineError::Rejected("token does not have an HP delegation launch".into()));
+            };
+            advance_hp_launch_pool(&mut hp, block_num)?;
+
+            let dk = symbol_account_key(symbol.as_str(), sender);
+            let mut del_rec = read_hp_delegator_w(w, &dk)?.unwrap_or(HpDelegatorRecord {
+                account: sender.to_string(),
+                symbol: symbol.as_str().to_string(),
+                delegated_vests: 0,
+                reward_debt: "0".into(),
+                pending_claimable: 0,
+                total_claimed: 0,
+            });
+            let acc = parse_u256_str(&hp.acc_tokens_per_vest)?;
+            let debt = parse_u256_str(&del_rec.reward_debt)?;
+            let entitled = (U256::from(del_rec.delegated_vests) * acc) / U256::from(REWARD_ACC_SCALE);
+            let newly_earned = u128::try_from(entitled.saturating_sub(debt))
+                .map_err(|_| ProtocolError::Overflow)?;
+            let total_payout = del_rec
+                .pending_claimable
+                .checked_add(newly_earned)
+                .ok_or(ProtocolError::Overflow)?;
+            // Cap strictly at remaining unminted launch supply as an extra safety invariant
+            let rem_launch = hp.launch_supply.saturating_sub(hp.claimed_total);
+            let payout = total_payout.min(rem_launch);
+            if payout == 0 {
+                return Err(EngineError::Rejected("no claimable HP-launch rewards yet".into()));
+            }
+            let new_supply = tok
+                .supply
+                .checked_add(payout)
+                .ok_or(ProtocolError::Overflow)?;
+            if new_supply > tok.max_supply {
+                return Err(EngineError::Rejected("claim exceeds token max_supply".into()));
+            }
+
+            del_rec.pending_claimable = 0;
+            del_rec.total_claimed = del_rec
+                .total_claimed
+                .checked_add(payout)
+                .ok_or(ProtocolError::Overflow)?;
+            del_rec.reward_debt = entitled.to_string();
+            hp.claimed_total = hp
+                .claimed_total
+                .checked_add(payout)
+                .ok_or(ProtocolError::Overflow)?;
+            tok.supply = new_supply;
+            let stake_on_claim = hp.stake_on_claim;
+            tok.hp_launch = Some(hp);
+
+            if stake_on_claim {
+                adjust_owned_stake_for_rewards(w, &mut m, &mut tok, sender, payout, 0)?;
+                let cur_stk = staged_staked(w, &m, sender, symbol.as_str())?;
+                let new_stk = cur_stk.checked_add(payout).ok_or(ProtocolError::Overflow)?;
+                m.staked_balances
+                    .insert(balance_key(sender, symbol.as_str()), new_stk);
+                sync_staker_index(w, &mut m, sender, symbol.as_str())?;
+            } else {
+                let bal = staged_balance(w, &m, sender, symbol.as_str())?
+                    .checked_add(payout)
+                    .ok_or(ProtocolError::Overflow)?;
+                m.balances.insert(balance_key(sender, symbol.as_str()), bal);
+            }
+            m.hp_delegators.insert(dk, del_rec);
+            m.tokens.insert(symbol.as_str().to_string(), tok);
+            m.events.push((
+                "token.launch_claimed".into(),
+                sender.to_string(),
+                serde_json::json!({
+                    "symbol": symbol.as_str(),
+                    "amount": payout.to_string(),
+                    "staked": stake_on_claim,
+                }),
+            ));
+        }
+
+        ProtocolOp::TokenDistributeStakers {
+            symbol,
+            amount,
+            memo,
+        } => {
+            if *amount == 0 {
+                return Err(EngineError::Rejected("amount must be > 0".into()));
+            }
+            let mut tok = read_token_w(w, symbol.as_str())?
+                .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
+            if tok.unstake_cooldown_blocks == 0 {
+                return Err(EngineError::Rejected("staking is disabled for this token".into()));
+            }
+            if tok.stake_rewards.total_owned_stake == 0 {
+                return Err(EngineError::Rejected("no active stakers to distribute rewards to".into()));
+            }
+            let from_bal = staged_balance(w, &m, sender, symbol.as_str())?;
+            if from_bal < *amount {
+                return Err(EngineError::Rejected("insufficient liquid balance".into()));
+            }
+            m.balances
+                .insert(balance_key(sender, symbol.as_str()), from_bal - *amount);
+
+            let prev_acc = parse_u256_str(&tok.stake_rewards.acc_reward_per_share)?;
+            let delta = (U256::from(*amount) * U256::from(REWARD_ACC_SCALE))
+                / U256::from(tok.stake_rewards.total_owned_stake);
+            let next_acc = prev_acc.checked_add(delta).ok_or(ProtocolError::Overflow)?;
+            tok.stake_rewards.acc_reward_per_share = next_acc.to_string();
+            tok.stake_rewards.total_distributed = tok
+                .stake_rewards
+                .total_distributed
+                .checked_add(*amount)
+                .ok_or(ProtocolError::Overflow)?;
+            m.tokens.insert(symbol.as_str().to_string(), tok);
+            m.events.push((
+                "token.stakers_distributed".into(),
+                sender.to_string(),
+                serde_json::json!({
+                    "symbol": symbol.as_str(),
+                    "amount": amount.to_string(),
+                    "memo": memo,
+                }),
+            ));
+        }
+
+        ProtocolOp::TokenClaimStakeRewards { symbol } => {
+            let mut tok = read_token_w(w, symbol.as_str())?
+                .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
+            if tok.unstake_cooldown_blocks == 0 {
+                return Err(EngineError::Rejected("staking is disabled for this token".into()));
+            }
+            let owned = staged_owned_stake(w, &m, sender, symbol.as_str())?;
+            let sk = symbol_account_key(symbol.as_str(), sender);
+            let mut sr_rec = read_stake_reward_acct_w(w, &sk)?.unwrap_or(StakeRewardAccountRecord {
+                account: sender.to_string(),
+                symbol: symbol.as_str().to_string(),
+                reward_debt: "0".into(),
+                pending_claimable: 0,
+                total_claimed: 0,
+            });
+            let acc = parse_u256_str(&tok.stake_rewards.acc_reward_per_share)?;
+            let debt = parse_u256_str(&sr_rec.reward_debt)?;
+            let entitled = (U256::from(owned) * acc) / U256::from(REWARD_ACC_SCALE);
+            let newly_earned = u128::try_from(entitled.saturating_sub(debt))
+                .map_err(|_| ProtocolError::Overflow)?;
+            let rem_pool = tok
+                .stake_rewards
+                .total_distributed
+                .saturating_sub(tok.stake_rewards.total_claimed);
+            let payout = sr_rec
+                .pending_claimable
+                .checked_add(newly_earned)
+                .ok_or(ProtocolError::Overflow)?
+                .min(rem_pool);
+            if payout == 0 {
+                return Err(EngineError::Rejected("no claimable staking rewards".into()));
+            }
+
+            sr_rec.pending_claimable = 0;
+            sr_rec.total_claimed = sr_rec
+                .total_claimed
+                .checked_add(payout)
+                .ok_or(ProtocolError::Overflow)?;
+            sr_rec.reward_debt = entitled.to_string();
+            tok.stake_rewards.total_claimed = tok
+                .stake_rewards
+                .total_claimed
+                .checked_add(payout)
+                .ok_or(ProtocolError::Overflow)?;
+
+            let bal = staged_balance(w, &m, sender, symbol.as_str())?
+                .checked_add(payout)
+                .ok_or(ProtocolError::Overflow)?;
+            m.balances.insert(balance_key(sender, symbol.as_str()), bal);
+            m.stake_reward_accounts.insert(sk, sr_rec);
+            m.tokens.insert(symbol.as_str().to_string(), tok);
+            m.events.push((
+                "token.stake_rewards_claimed".into(),
+                sender.to_string(),
+                serde_json::json!({
+                    "symbol": symbol.as_str(),
+                    "amount": payout.to_string(),
                 }),
             ));
         }
@@ -1887,7 +2243,7 @@ fn execute_protocol_op(
             if *amount == 0 {
                 return Err(EngineError::Rejected("amount must be > 0".into()));
             }
-            let tok = read_token_w(w, symbol.as_str())?
+            let mut tok = read_token_w(w, symbol.as_str())?
                 .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
             if tok.unstake_cooldown_blocks == 0 {
                 return Err(EngineError::Rejected("staking is disabled for this token".into()));
@@ -1900,6 +2256,8 @@ fn execute_protocol_op(
             if bal < *amount {
                 return Err(EngineError::Rejected("insufficient liquid balance".into()));
             }
+            adjust_owned_stake_for_rewards(w, &mut m, &mut tok, target, *amount, 0)?;
+            m.tokens.insert(symbol.as_str().to_string(), tok);
             m.balances
                 .insert(balance_key(sender, symbol.as_str()), bal - *amount);
             let cur_stk = staged_staked(w, &m, target, symbol.as_str())?;
@@ -1922,7 +2280,7 @@ fn execute_protocol_op(
             if *amount == 0 {
                 return Err(EngineError::Rejected("amount must be > 0".into()));
             }
-            let tok = read_token_w(w, symbol.as_str())?
+            let mut tok = read_token_w(w, symbol.as_str())?
                 .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
             if tok.unstake_cooldown_blocks == 0 {
                 return Err(EngineError::Rejected("staking is disabled for this token".into()));
@@ -1939,6 +2297,8 @@ fn execute_protocol_op(
             let unlock_block = block_num
                 .checked_add(tok.unstake_cooldown_blocks)
                 .ok_or(ProtocolError::Overflow)?;
+            adjust_owned_stake_for_rewards(w, &mut m, &mut tok, sender, 0, *amount)?;
+            m.tokens.insert(symbol.as_str().to_string(), tok);
             let bk = balance_key(sender, symbol.as_str());
             m.staked_balances.insert(bk.clone(), stk - *amount);
             let cur_pend = staged_u128_table(w, &m.pending_unstake_totals, PENDING_UNSTAKE_TOTALS, &bk)?;
@@ -1998,6 +2358,10 @@ fn execute_protocol_op(
             let cur_cnt = staged_pending_unstake_count(w, &m, sender, &sym)?;
             m.account_pending_unstakes
                 .insert(bk.clone(), cur_cnt.saturating_sub(1));
+            if let Some(mut tok) = read_token_w(w, &sym)? {
+                adjust_owned_stake_for_rewards(w, &mut m, &mut tok, sender, amt, 0)?;
+                m.tokens.insert(sym.clone(), tok);
+            }
             let stk = staged_staked(w, &m, sender, &sym)?
                 .checked_add(amt)
                 .ok_or(ProtocolError::Overflow)?;
@@ -2058,7 +2422,7 @@ fn execute_protocol_op(
             if *amount == 0 {
                 return Err(EngineError::Rejected("amount must be > 0".into()));
             }
-            let tok = read_token_w(w, symbol.as_str())?
+            let mut tok = read_token_w(w, symbol.as_str())?
                 .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
             let dk = delegation_key(sender, from.as_str(), symbol.as_str());
             let cur_del = staged_u128_table(w, &m.delegations, DELEGATIONS, &dk)?;
@@ -2073,6 +2437,8 @@ fn execute_protocol_op(
             let unlock_block = block_num
                 .checked_add(tok.unstake_cooldown_blocks)
                 .ok_or(ProtocolError::Overflow)?;
+            adjust_owned_stake_for_rewards(w, &mut m, &mut tok, sender, 0, *amount)?;
+            m.tokens.insert(symbol.as_str().to_string(), tok);
 
             let sender_bk = balance_key(sender, symbol.as_str());
             let from_bk = balance_key(from.as_str(), symbol.as_str());
@@ -2182,8 +2548,6 @@ fn execute_protocol_op(
                     created_block: block_num,
                     expiry_block: *expiry_block,
                     status: OrderStatus::Open,
-                    is_launch_curve: false,
-                    curve_rung: None,
                 },
             );
             m.open_orders_expiry_add.insert((*expiry_block, order_id));
@@ -2206,11 +2570,6 @@ fn execute_protocol_op(
         ProtocolOp::OrderCancel { order_id } => {
             let mut order = read_order_w(w, *order_id)?
                 .ok_or_else(|| EngineError::Rejected("order not found".into()))?;
-            if order.is_launch_curve {
-                return Err(EngineError::Rejected(
-                    "fair-launch curve orders are immutable and cannot be cancelled".into(),
-                ));
-            }
             if order.seller != sender {
                 return Err(EngineError::Rejected("only seller can cancel".into()));
             }
@@ -2368,6 +2727,7 @@ fn execute_protocol_op(
 
         ProtocolOp::NodeAnnounce { .. }
         | ProtocolOp::NodeRemove
+        | ProtocolOp::NodeHeartbeat { .. }
         | ProtocolOp::SolverAnnounce { .. }
         | ProtocolOp::SolverRemove => {}
     }
@@ -2424,6 +2784,8 @@ fn execute_directory_op(
                 contact: clean_opt(contact),
                 announced_block: existing.as_ref().map(|e| e.announced_block).unwrap_or(block_num),
                 updated_block: block_num,
+                last_heartbeat_block: existing.as_ref().and_then(|e| e.last_heartbeat_block),
+                last_heartbeat_root: existing.as_ref().and_then(|e| e.last_heartbeat_root.clone()),
             };
             let bytes =
                 serde_json::to_vec(&rec).map_err(|e| EngineError::Storage(e.to_string()))?;
@@ -2439,6 +2801,55 @@ fn execute_directory_op(
                 return Err(EngineError::Rejected("no announced node found".into()));
             }
             ("node.removed".to_string(), serde_json::json!({ "account": sender }))
+        }
+        ProtocolOp::NodeHeartbeat {
+            block_num: hb_block,
+            state_root,
+        } => {
+            let mut tbl = w.open_table(NODES)?;
+            let mut rec = match tbl.get(sender)? {
+                Some(v) => serde_json::from_slice::<NodeRecord>(v.value())
+                    .map_err(|e| EngineError::Storage(e.to_string()))?,
+                None => {
+                    return Err(EngineError::Rejected(
+                        "announce node before submitting heartbeat".into(),
+                    ))
+                }
+            };
+            if let Some(prev_hb) = rec.last_heartbeat_block {
+                if block_num < prev_hb.saturating_add(DIR_UPDATE_COOLDOWN_BLOCKS) {
+                    return Err(EngineError::Rejected(
+                        "node.heartbeat cooldown: wait 20 blocks between heartbeats".into(),
+                    ));
+                }
+            }
+            if *hb_block > block_num {
+                return Err(EngineError::Rejected("heartbeat block is in the future".into()));
+            }
+            let roots = w.open_table(STATE_ROOTS)?;
+            let expected = roots
+                .get(*hb_block)?
+                .map(|v| hex::encode(v.value()))
+                .ok_or_else(|| {
+                    EngineError::Rejected("state_root for heartbeat block not retained".into())
+                })?;
+            if expected != *state_root {
+                return Err(EngineError::Rejected("heartbeat state_root mismatch".into()));
+            }
+            rec.last_heartbeat_block = Some(*hb_block);
+            rec.last_heartbeat_root = Some(state_root.clone());
+            rec.updated_block = block_num;
+            let bytes =
+                serde_json::to_vec(&rec).map_err(|e| EngineError::Storage(e.to_string()))?;
+            tbl.insert(sender, bytes.as_slice())?;
+            (
+                "node.heartbeat".to_string(),
+                serde_json::json!({
+                    "account": sender,
+                    "block_num": hb_block,
+                    "state_root": state_root,
+                }),
+            )
         }
         ProtocolOp::SolverAnnounce {
             url,
@@ -2480,6 +2891,8 @@ fn execute_directory_op(
                 contact: clean_opt(contact),
                 announced_block: existing.as_ref().map(|e| e.announced_block).unwrap_or(block_num),
                 updated_block: block_num,
+                last_heartbeat_block: existing.as_ref().and_then(|e| e.last_heartbeat_block),
+                last_heartbeat_root: existing.as_ref().and_then(|e| e.last_heartbeat_root.clone()),
             };
             let bytes =
                 serde_json::to_vec(&rec).map_err(|e| EngineError::Storage(e.to_string()))?;
@@ -2590,9 +3003,7 @@ fn execute_l1_transfer(
             if order.status != OrderStatus::Open {
                 return Err(EngineError::Rejected("order is not open".into()));
             }
-            if order.expiry_block != 0
-                && order.expiry_block < block_num.saturating_add(MIN_CLAIM_REMAINING_ORDER_BLOCKS)
-            {
+            if order.expiry_block < block_num.saturating_add(MIN_CLAIM_REMAINING_ORDER_BLOCKS) {
                 return Err(EngineError::Rejected("order too close to expiry to claim".into()));
             }
             if tr.from == order.seller {
@@ -2715,42 +3126,20 @@ fn execute_l1_transfer(
                 }
             }
 
-            let mut filled_is_curve = false;
-            let mut filled_curve_rung: Option<u8> = None;
             if let Some(mut order) = read_order_w(w, oid)? {
-                filled_is_curve = order.is_launch_curve;
-                filled_curve_rung = order.curve_rung;
                 order.sell_claimed = order.sell_claimed.saturating_sub(tok_amt);
                 if order.sell_available == 0 && order.sell_claimed == 0 && order.status == OrderStatus::Open {
                     order.status = OrderStatus::Filled;
-                    if !order.is_launch_curve {
-                        m.open_orders_expiry_del.insert((order.expiry_block, oid));
-                        let open_global = staged_open_order_count(w, &m, &order.seller)?;
-                        m.account_open_orders
-                            .insert(order.seller.clone(), open_global.saturating_sub(1));
-                        let mkt_key = balance_key(&order.seller, &order.token);
-                        let open_mkt = staged_open_order_count(w, &m, &mkt_key)?;
-                        m.account_open_orders
-                            .insert(mkt_key, open_mkt.saturating_sub(1));
-                    }
+                    m.open_orders_expiry_del.insert((order.expiry_block, oid));
+                    let open_global = staged_open_order_count(w, &m, &order.seller)?;
+                    m.account_open_orders
+                        .insert(order.seller.clone(), open_global.saturating_sub(1));
+                    let mkt_key = balance_key(&order.seller, &order.token);
+                    let open_mkt = staged_open_order_count(w, &m, &mkt_key)?;
+                    m.account_open_orders
+                        .insert(mkt_key, open_mkt.saturating_sub(1));
                 }
                 m.orders.insert(oid, order);
-            }
-
-            if filled_is_curve {
-                if let Some(mut tok) = read_token_w(w, &token_sym)? {
-                    if let Some(fl) = tok.fair_launch.as_mut() {
-                        fl.curve_sold = fl
-                            .curve_sold
-                            .checked_add(tok_amt)
-                            .ok_or(ProtocolError::Overflow)?;
-                        fl.hive_raised = fl
-                            .hive_raised
-                            .checked_add(tr.amount_raw)
-                            .ok_or(ProtocolError::Overflow)?;
-                    }
-                    m.tokens.insert(token_sym.clone(), tok);
-                }
             }
 
             m.events.push((
@@ -2764,8 +3153,6 @@ fn execute_l1_transfer(
                     "token_amount": tok_amt.to_string(),
                     "hive_amount": tr.amount_raw.to_string(),
                     "referrer_fee": ref_fee.to_string(),
-                    "is_launch_curve": filled_is_curve,
-                    "curve_rung": filled_curve_rung,
                 }),
             ));
             let trade = SettledTrade {
@@ -2958,6 +3345,26 @@ fn apply_mutations(
             t.insert((s.as_str(), a.as_str()), ())?;
         }
     }
+    if !m.hp_launches_by_delegatee_add.is_empty() {
+        let mut t = w.open_table(HP_LAUNCHES_BY_DELEGATEE)?;
+        for (del, sym) in &m.hp_launches_by_delegatee_add {
+            t.insert((del.as_str(), sym.as_str()), ())?;
+        }
+    }
+    if !m.hp_delegators.is_empty() {
+        let mut t = w.open_table(HP_DELEGATORS)?;
+        for (k, v) in &m.hp_delegators {
+            let b = serde_json::to_vec(v).map_err(|e| EngineError::Storage(e.to_string()))?;
+            t.insert(k.as_str(), b.as_slice())?;
+        }
+    }
+    if !m.stake_reward_accounts.is_empty() {
+        let mut t = w.open_table(STAKE_REWARD_ACCOUNTS)?;
+        for (k, v) in &m.stake_reward_accounts {
+            let b = serde_json::to_vec(v).map_err(|e| EngineError::Storage(e.to_string()))?;
+            t.insert(k.as_str(), b.as_slice())?;
+        }
+    }
     if !m.tokens.is_empty() {
         let mut t = w.open_table(TOKENS)?;
         for (k, v) in &m.tokens {
@@ -3138,6 +3545,8 @@ fn compute_checkpoint_root(w: &WriteTransaction) -> Result<blake3::Hash, EngineE
 
     hash_str_bytes!(b"tokens", TOKENS);
     hash_str_bytes!(b"reservations", RESERVATIONS);
+    hash_str_bytes!(b"hp_delegators", HP_DELEGATORS);
+    hash_str_bytes!(b"stake_reward_accounts", STAKE_REWARD_ACCOUNTS);
     hash_str_u128!(b"balances", BALANCES);
     hash_str_u128!(b"staked_balances", STAKED_BALANCES);
     hash_str_u128!(b"delegations", DELEGATIONS);
@@ -3389,6 +3798,9 @@ fn sync_staker_index(
 fn op_kind_name(op: &ProtocolOp) -> &'static str {
     match op {
         ProtocolOp::TokenCreate { .. } => "token.create",
+        ProtocolOp::TokenClaimLaunch { .. } => "token.claim_launch",
+        ProtocolOp::TokenDistributeStakers { .. } => "token.distribute_stakers",
+        ProtocolOp::TokenClaimStakeRewards { .. } => "token.claim_stake_rewards",
         ProtocolOp::TokenIssue { .. } => "token.issue",
         ProtocolOp::TokenRenounceMint { .. } => "token.renounce_mint",
         ProtocolOp::TokenTransferIssuer { .. } => "token.transfer_issuer",
@@ -3406,7 +3818,274 @@ fn op_kind_name(op: &ProtocolOp) -> &'static str {
         ProtocolOp::IntentCancel { .. } => "intent.cancel",
         ProtocolOp::NodeAnnounce { .. } => "node.announce",
         ProtocolOp::NodeRemove => "node.remove",
+        ProtocolOp::NodeHeartbeat { .. } => "node.heartbeat",
         ProtocolOp::SolverAnnounce { .. } => "solver.announce",
         ProtocolOp::SolverRemove => "solver.remove",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// O(1) HP Delegation Fair Launch & Staker Reward Pool Helpers
+// ---------------------------------------------------------------------------
+
+fn parse_u256_str(s: &str) -> Result<U256, EngineError> {
+    if s.is_empty() {
+        return Ok(U256::ZERO);
+    }
+    U256::from_str_radix(s, 10).map_err(|_| EngineError::Storage(format!("corrupt U256: {s}")))
+}
+
+/// Advance an HP Delegation Fair Launch accumulator up to `block_num` in O(1) pure `U256` math.
+/// Idle blocks while `total_delegated_vests == 0` do not consume `active_blocks_elapsed`, so 100%
+/// of `launch_supply` flows strictly to real delegators with zero wasted supply.
+fn advance_hp_launch_pool(hp: &mut HpLaunchState, block_num: u64) -> Result<(), EngineError> {
+    if block_num <= hp.start_block || block_num <= hp.last_reward_block {
+        return Ok(());
+    }
+    let eff_from = hp.last_reward_block.max(hp.start_block);
+    let dt = block_num.saturating_sub(eff_from);
+    if hp.total_delegated_vests > 0 && dt > 0 && hp.active_blocks_elapsed < hp.duration_blocks {
+        let old_elapsed = hp.active_blocks_elapsed;
+        let new_elapsed = old_elapsed.saturating_add(dt).min(hp.duration_blocks);
+        let emitted = compute_hp_launch_emission_delta(
+            hp.launch_supply,
+            hp.duration_blocks,
+            hp.emission_curve,
+            old_elapsed,
+            new_elapsed,
+        )?;
+        if emitted > 0 {
+            let prev_acc = parse_u256_str(&hp.acc_tokens_per_vest)?;
+            let delta_acc = (U256::from(emitted) * U256::from(REWARD_ACC_SCALE))
+                / U256::from(hp.total_delegated_vests);
+            let next_acc = prev_acc
+                .checked_add(delta_acc)
+                .ok_or(ProtocolError::Overflow)?;
+            hp.acc_tokens_per_vest = next_acc.to_string();
+            hp.total_emitted = hp
+                .total_emitted
+                .checked_add(emitted)
+                .ok_or(ProtocolError::Overflow)?;
+        }
+        hp.active_blocks_elapsed = new_elapsed;
+    }
+    hp.last_reward_block = block_num;
+    Ok(())
+}
+
+fn read_hp_delegator_w(
+    w: &WriteTransaction,
+    key: &str,
+) -> Result<Option<HpDelegatorRecord>, EngineError> {
+    let t = w.open_table(HP_DELEGATORS)?;
+    let res = match t.get(key)? {
+        Some(v) => Some(
+            serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?,
+        ),
+        None => None,
+    };
+    Ok(res)
+}
+
+fn read_stake_reward_acct_w(
+    w: &WriteTransaction,
+    key: &str,
+) -> Result<Option<StakeRewardAccountRecord>, EngineError> {
+    let t = w.open_table(STAKE_REWARD_ACCOUNTS)?;
+    let res = match t.get(key)? {
+        Some(v) => Some(
+            serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?,
+        ),
+        None => None,
+    };
+    Ok(res)
+}
+
+fn staged_token(
+    w: &WriteTransaction,
+    m: &OpMutations,
+    symbol: &str,
+) -> Result<Option<TokenRecord>, EngineError> {
+    if let Some(t) = m.tokens.get(symbol) {
+        return Ok(Some(t.clone()));
+    }
+    read_token_w(w, symbol)
+}
+
+fn staged_owned_stake(
+    w: &WriteTransaction,
+    m: &OpMutations,
+    account: &str,
+    symbol: &str,
+) -> Result<u128, EngineError> {
+    let bk = balance_key(account, symbol);
+    let stk = staged_staked(w, m, account, symbol)?;
+    let dout = staged_u128_table(w, &m.delegated_out, DELEGATED_OUT, &bk)?;
+    Ok(stk.saturating_add(dout))
+}
+
+fn count_active_hp_launches_for_delegatee(
+    w: &WriteTransaction,
+    m: &OpMutations,
+    delegatee: &str,
+) -> Result<usize, EngineError> {
+    let idx = w.open_table(HP_LAUNCHES_BY_DELEGATEE)?;
+    let mut syms = BTreeSet::new();
+    for entry in idx.range((delegatee, "")..=(delegatee, "\u{10ffff}"))? {
+        let (k, _) = entry?;
+        syms.insert(k.value().1.to_string());
+    }
+    for (del, sym) in &m.hp_launches_by_delegatee_add {
+        if del == delegatee {
+            syms.insert(sym.clone());
+        }
+    }
+    let mut active = 0usize;
+    for sym in syms {
+        if let Some(tok) = staged_token(w, m, &sym)? {
+            if let Some(hp) = tok.hp_launch {
+                if hp.active_blocks_elapsed < hp.duration_blocks {
+                    active += 1;
+                }
+            }
+        }
+    }
+    Ok(active)
+}
+
+/// Settle an account's accrued O(1) staker reward dividends BEFORE its `owned_stake` changes by
+/// `+delta_pos - delta_neg`, then update `tok.stake_rewards.total_owned_stake` and `reward_debt`.
+fn adjust_owned_stake_for_rewards(
+    w: &WriteTransaction,
+    m: &mut OpMutations,
+    tok: &mut TokenRecord,
+    account: &str,
+    delta_pos: u128,
+    delta_neg: u128,
+) -> Result<(), EngineError> {
+    let old_owned = staged_owned_stake(w, m, account, &tok.symbol)?;
+    let new_owned = old_owned
+        .checked_add(delta_pos)
+        .ok_or(ProtocolError::Overflow)?
+        .saturating_sub(delta_neg);
+    let sk = symbol_account_key(&tok.symbol, account);
+    let mut rec = if let Some(staged) = m.stake_reward_accounts.get(&sk) {
+        staged.clone()
+    } else {
+        read_stake_reward_acct_w(w, &sk)?.unwrap_or(StakeRewardAccountRecord {
+            account: account.to_string(),
+            symbol: tok.symbol.clone(),
+            reward_debt: "0".into(),
+            pending_claimable: 0,
+            total_claimed: 0,
+        })
+    };
+    let acc = parse_u256_str(&tok.stake_rewards.acc_reward_per_share)?;
+    let debt = parse_u256_str(&rec.reward_debt)?;
+    let entitled = (U256::from(old_owned) * acc) / U256::from(REWARD_ACC_SCALE);
+    let newly_earned =
+        u128::try_from(entitled.saturating_sub(debt)).map_err(|_| ProtocolError::Overflow)?;
+    rec.pending_claimable = rec
+        .pending_claimable
+        .checked_add(newly_earned)
+        .ok_or(ProtocolError::Overflow)?;
+    let new_debt = (U256::from(new_owned) * acc) / U256::from(REWARD_ACC_SCALE);
+    rec.reward_debt = new_debt.to_string();
+
+    tok.stake_rewards.total_owned_stake = tok
+        .stake_rewards
+        .total_owned_stake
+        .checked_add(delta_pos)
+        .ok_or(ProtocolError::Overflow)?
+        .saturating_sub(delta_neg);
+
+    m.stake_reward_accounts.insert(sk, rec);
+    Ok(())
+}
+
+/// Process a native Hive L1 `delegate_vesting_shares` op for any active HP Delegation Fair Launches
+/// targeting `dv.delegatee`. Returns `Ok(None)` in O(1) for unrelated Hive delegations.
+fn execute_l1_delegate_vests(
+    w: &WriteTransaction,
+    block_num: u64,
+    dv: &L1DelegateVestsOp,
+) -> Result<Option<OpMutations>, EngineError> {
+    let symbols: Vec<String> = {
+        let idx = w.open_table(HP_LAUNCHES_BY_DELEGATEE)?;
+        idx.range((dv.delegatee.as_str(), "")..=(dv.delegatee.as_str(), "\u{10ffff}"))?
+            .map(|e| e.map(|(k, _)| k.value().1.to_string()))
+            .collect::<Result<_, _>>()?
+    };
+    if symbols.is_empty() {
+        return Ok(None);
+    }
+
+    let mut m = OpMutations::default();
+    let mut touched = false;
+
+    for sym in symbols {
+        let Some(mut tok) = read_token_w(w, &sym)? else {
+            continue;
+        };
+        let Some(mut hp) = tok.hp_launch.clone() else {
+            continue;
+        };
+        // Settle pool emissions up to `block_num` before updating delegator shares
+        advance_hp_launch_pool(&mut hp, block_num)?;
+
+        let dk = symbol_account_key(&sym, &dv.delegator);
+        let mut rec = read_hp_delegator_w(w, &dk)?.unwrap_or(HpDelegatorRecord {
+            account: dv.delegator.clone(),
+            symbol: sym.clone(),
+            delegated_vests: 0,
+            reward_debt: "0".into(),
+            pending_claimable: 0,
+            total_claimed: 0,
+        });
+
+        let old_vests = rec.delegated_vests;
+        let new_vests = dv.vesting_shares_raw;
+        if old_vests == new_vests {
+            continue;
+        }
+
+        let acc = parse_u256_str(&hp.acc_tokens_per_vest)?;
+        let old_debt = parse_u256_str(&rec.reward_debt)?;
+        let entitled = (U256::from(old_vests) * acc) / U256::from(REWARD_ACC_SCALE);
+        let earned =
+            u128::try_from(entitled.saturating_sub(old_debt)).map_err(|_| ProtocolError::Overflow)?;
+        rec.pending_claimable = rec
+            .pending_claimable
+            .checked_add(earned)
+            .ok_or(ProtocolError::Overflow)?;
+
+        hp.total_delegated_vests = hp
+            .total_delegated_vests
+            .saturating_sub(old_vests)
+            .checked_add(new_vests)
+            .ok_or(ProtocolError::Overflow)?;
+        rec.delegated_vests = new_vests;
+        let new_debt = (U256::from(new_vests) * acc) / U256::from(REWARD_ACC_SCALE);
+        rec.reward_debt = new_debt.to_string();
+
+        tok.hp_launch = Some(hp);
+        m.tokens.insert(sym.clone(), tok);
+        m.hp_delegators.insert(dk, rec);
+        m.events.push((
+            "hp_launch.delegation_updated".into(),
+            dv.delegator.clone(),
+            serde_json::json!({
+                "symbol": sym,
+                "delegatee": dv.delegatee,
+                "vesting_shares": new_vests.to_string(),
+            }),
+        ));
+        touched = true;
+    }
+
+    if touched {
+        Ok(Some(m))
+    } else {
+        Ok(None)
     }
 }
