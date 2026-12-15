@@ -1,4 +1,4 @@
-use hivedex_protocol::{u128_str, L1Asset, TokenMetadata, TokenMode};
+use hivedex_protocol::{u128_str, TokenMetadata};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,7 +11,6 @@ pub struct TokenRecord {
     #[serde(with = "u128_str")]
     pub supply: u128,
     pub mintable: bool,
-    pub mode: TokenMode,
     /// Immutable unstake/undelegate cooldown in Hive blocks (`0` = staking disabled).
     #[serde(default)]
     pub unstake_cooldown_blocks: u64,
@@ -75,29 +74,6 @@ pub struct ReservationRecord {
     pub expires_block: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PoolRecord {
-    pub pool_id: String,
-    pub token_a: String,
-    pub token_b: String,
-    #[serde(with = "u128_str")]
-    pub reserve_a: u128,
-    #[serde(with = "u128_str")]
-    pub reserve_b: u128,
-    #[serde(with = "u128_str")]
-    pub total_lp_shares: u128,
-    pub total_fee_bps: u16,
-    #[serde(with = "u128_str")]
-    pub cumulative_vol_a: u128,
-    #[serde(with = "u128_str")]
-    pub cumulative_vol_b: u128,
-    #[serde(with = "u128_str")]
-    pub cumulative_lp_fees_a: u128,
-    #[serde(with = "u128_str")]
-    pub cumulative_lp_fees_b: u128,
-    pub created_block: u64,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OrderStatus {
@@ -107,6 +83,7 @@ pub enum OrderStatus {
     Expired,
 }
 
+/// Zero-custody Token -> Native L1 HIVE sell order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderRecord {
     pub order_id: u64,
@@ -118,11 +95,10 @@ pub struct OrderRecord {
     pub sell_available: u128,
     #[serde(with = "u128_str")]
     pub sell_claimed: u128,
-    pub want_asset: L1Asset,
     #[serde(with = "u128_str")]
-    pub want_total: u128,
+    pub want_hive: u128,
     #[serde(with = "u128_str")]
-    pub min_fill_l1: u128,
+    pub min_fill_hive: u128,
     pub created_block: u64,
     pub expiry_block: u64,
     pub status: OrderStatus,
@@ -145,53 +121,38 @@ pub struct ClaimRecord {
     pub token: String,
     #[serde(with = "u128_str")]
     pub token_amount: u128,
-    pub want_asset: L1Asset,
     #[serde(with = "u128_str")]
-    pub expected_l1_amount: u128,
+    pub expected_hive: u128,
     pub fee_to: Option<String>,
     pub created_block: u64,
     pub expires_block: u64,
     pub status: ClaimStatus,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VaultRecord {
-    pub symbol: String,
-    pub backing_asset: L1Asset,
-    pub vault_account: String,
-    pub withdraw_fee_bps: u16,
-    #[serde(with = "u128_str")]
-    pub tracked_l1_balance: u128,
-    #[serde(with = "u128_str")]
-    pub pending_withdrawals_total: u128,
-    pub pending_withdrawals_count: u64,
-    pub fulfilled_count: u64,
-    pub total_payout_blocks: u64,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum WithdrawalStatus {
-    Pending,
-    Fulfilled,
+pub enum IntentStatus {
+    Open,
+    Filled,
+    Cancelled,
+    Expired,
 }
 
+/// 1-click designated-solver sell intent settled directly in native L1 HIVE.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WithdrawalRecord {
-    pub burn_id: u64,
-    pub symbol: String,
-    pub account: String,
-    pub backing_asset: L1Asset,
+pub struct IntentRecord {
+    pub intent_id: u64,
+    pub seller: String,
+    pub token: String,
     #[serde(with = "u128_str")]
-    pub gross_amount: u128,
+    pub sell_amount: u128,
     #[serde(with = "u128_str")]
-    pub fee_amount: u128,
-    #[serde(with = "u128_str")]
-    pub net_l1_amount: u128,
-    pub memo: Option<String>,
+    pub min_hive: u128,
+    pub solver: String,
+    pub fee_to: Option<String>,
     pub created_block: u64,
-    pub fulfilled_block: Option<u64>,
-    pub status: WithdrawalStatus,
+    pub expiry_block: u64,
+    pub status: IntentStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,6 +200,18 @@ pub struct NodeRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SolverRecord {
+    pub account: String,
+    pub url: String,
+    pub tokens: Vec<String>,
+    pub label: Option<String>,
+    pub spread_bps: Option<u16>,
+    pub contact: Option<String>,
+    pub announced_block: u64,
+    pub updated_block: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeStatusSnapshot {
     pub protocol_id: String,
     pub version: String,
@@ -250,12 +223,10 @@ pub struct NodeStatusSnapshot {
 }
 
 /// Non-consensus local node storage configuration.
-/// Does NOT affect `state_root` or `checkpoint_root` (light nodes and archive nodes share identical consensus).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineConfig {
     /// Days of non-consensus `EVENTS`, `TX_RESULTS`, and short candles to retain.
     /// `0` = Full Archive Mode (keep all history & candles since `genesis_block` forever).
-    /// Default = `7` days.
     pub history_days: u64,
 }
 
@@ -312,26 +283,26 @@ impl CandleInterval {
 
     pub fn blocks(self) -> u64 {
         match self {
-            CandleInterval::M5 => 100,     // 5 min
-            CandleInterval::M15 => 300,    // 15 min
-            CandleInterval::H1 => 1_200,   // 1 hour
-            CandleInterval::H4 => 4_800,   // 4 hours
-            CandleInterval::D1 => 28_800,  // 24 hours
+            CandleInterval::M5 => 100,
+            CandleInterval::M15 => 300,
+            CandleInterval::H1 => 1_200,
+            CandleInterval::H4 => 4_800,
+            CandleInterval::D1 => 28_800,
         }
     }
 
-    /// Retention window in blocks on light nodes (`None` = kept forever even on light nodes).
     pub fn light_retention_blocks(self) -> Option<u64> {
         match self {
-            CandleInterval::M5 => Some(7 * 28_800),     // 7 days
-            CandleInterval::M15 => Some(30 * 28_800),   // 30 days
-            CandleInterval::H1 => Some(180 * 28_800),   // 180 days
-            CandleInterval::H4 => None,                 // forever
-            CandleInterval::D1 => None,                 // forever
+            CandleInterval::M5 => Some(7 * 28_800),
+            CandleInterval::M15 => Some(30 * 28_800),
+            CandleInterval::H1 => Some(180 * 28_800),
+            CandleInterval::H4 => None,
+            CandleInterval::D1 => None,
         }
     }
 }
 
+/// Native HIVE OHLCV candlestick recorded from settled orderbook fills and solver sell intents.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CandleRecord {
     pub bucket_block: u64,
@@ -341,8 +312,36 @@ pub struct CandleRecord {
     pub low: f64,
     pub close: f64,
     #[serde(with = "u128_str")]
-    pub volume_a: u128,
+    pub volume_token: u128,
     #[serde(with = "u128_str")]
-    pub volume_b: u128,
+    pub volume_hive: u128,
     pub trades: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MarketStatsRecord {
+    pub symbol: String,
+    pub last_price_hive: f64,
+    pub last_trade_block: u64,
+    #[serde(with = "u128_str")]
+    pub total_volume_token: u128,
+    #[serde(with = "u128_str")]
+    pub total_volume_hive: u128,
+    pub total_trades: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MarketSummaryRecord {
+    pub symbol: String,
+    pub last_price_hive: Option<f64>,
+    pub best_ask_hive: Option<f64>,
+    pub open_orders_count: usize,
+    #[serde(with = "u128_str")]
+    pub open_sell_depth_hive: u128,
+    #[serde(with = "u128_str")]
+    pub volume_24h_hive: u128,
+    pub price_change_24h_pct: Option<f64>,
+    #[serde(with = "u128_str")]
+    pub total_volume_hive: u128,
+    pub total_trades: u64,
 }

@@ -53,26 +53,33 @@ services:
         max-size: "50m"
         max-file: "5"
 
-  # Opt-in automated peg-out worker for l1_backed vault operators (disabled by default!).
-  # Start with: docker compose --profile vault up -d --build
-  vault-payout:
-    build: ./vault-payout
-    container_name: hivedex-vault-payout
-    profiles: ["vault"]
+  # Opt-in self-hosted Market Maker & 1-Click Intent Solver bot (disabled by default!).
+  # Uses ONLY the operator's own Hive account & HIVE float — zero custody of user funds.
+  # Start with: docker compose --profile mm up -d --build
+  mm-bot:
+    build: ./mm-bot
+    container_name: hivedex-mm-bot
+    profiles: ["mm"]
     restart: unless-stopped
     environment:
       HIVEDEX_RPC_URL: http://hivedexd:8080
       HIVE_API_NODES: ${HIVE_API_NODES:-https://api.hive.blog,https://api.deathwing.me,https://api.openhive.network}
-      VAULT_SYMBOL: ${VAULT_SYMBOL:-}
-      VAULT_ACCOUNT: ${VAULT_ACCOUNT:-}
-      VAULT_ACTIVE_KEY: ${VAULT_ACTIVE_KEY:-}
-      VAULT_MAX_SINGLE_PAYOUT: ${VAULT_MAX_SINGLE_PAYOUT:-100.000}
-      VAULT_DAILY_CAP: ${VAULT_DAILY_CAP:-500.000}
-      VAULT_POLL_MS: ${VAULT_POLL_MS:-5000}
-      VAULT_DRY_RUN: ${VAULT_DRY_RUN:-false}
-      VAULT_STATE_DIR: /vault-state
+      MM_ACCOUNT: ${MM_ACCOUNT:-}
+      MM_ACTIVE_KEY: ${MM_ACTIVE_KEY:-}
+      MM_TOKEN: ${MM_TOKEN:-}
+      MM_SPREAD_BPS: ${MM_SPREAD_BPS:-100}
+      MM_VIRTUAL_HIVE: ${MM_VIRTUAL_HIVE:-100}
+      MM_VIRTUAL_TOKENS: ${MM_VIRTUAL_TOKENS:-100000}
+      MM_ORDER_SELL_TOKENS: ${MM_ORDER_SELL_TOKENS:-0}
+      MM_MAX_SINGLE_BUY_HIVE: ${MM_MAX_SINGLE_BUY_HIVE:-50.000}
+      MM_DAILY_BUY_CAP_HIVE: ${MM_DAILY_BUY_CAP_HIVE:-250.000}
+      MM_DRY_RUN: ${MM_DRY_RUN:-false}
+      MM_PORT: 8090
+      MM_STATE_DIR: /mm-state
+    ports:
+      - "127.0.0.1:8090:8090"
     volumes:
-      - vault_payout_state:/vault-state
+      - mm_bot_state:/mm-state
     depends_on:
       - hivedexd
     mem_limit: 256m
@@ -91,4 +98,4 @@ volumes:
   hivedex_data:
   caddy_data:
   caddy_config:
-  vault_payout_state:
+  mm_bot_state:

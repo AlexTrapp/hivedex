@@ -1,55 +1,56 @@
 # HiveDEX
 
-A minimal, auditable, **zero-admin-key** Layer-2 token, AMM liquidity pool, and native Hive L1 HIVE/HBD orderbook protocol written in Rust.
+A minimal, auditable, **100% zero-custody** Layer-2 token, native staking, and **Native Layer-1 HIVE** Order Book + Intent Solver protocol written in Rust.
 
-- **Single binary (`hivedexd`):** Hive L1 block indexer + embedded ACID DB (`redb`) + public HTTP API (`axum`). No MongoDB, no Postgres.
-- **No mutable contracts / no pause switch:** All rules are deterministic compiled Rust using `U256` integer math.
+- **Zero Wrapped HIVE / Zero Central Vaults / Zero Honeypots:** Every trade settles directly in **real Layer-1 `HIVE`** between user wallets.
+- **Single binary (`hivedexd`):** Hive L1 block indexer + embedded ACID DB (`redb`) + public HTTP API (`axum`). No MongoDB, no Postgres, no private keys.
 - **Verifiable consensus:** Rolling Blake3 `state_root` every block + full-state `checkpoint_root` every 1,000 blocks.
-- **Zero-custody L1 HIVE/HBD trading:** Native claim-lock orderbook settles directly on Hive L1 `transfer` ops.
-- **Low-Friction Anti-Spam Token Launches:** `1.000 HIVE` symbol reservation (`hivedex:reserve:<SYMBOL>` → `@hive-swap-fees`) batched with `token.create` in one atomic tx — stops zero-cost squatting without heavy fees or complex reward machinery.
-- **Native Token Staking & Delegation:** Optional immutable cooldown unstaking (`1h–28d`), instant staking, delegation without ownership transfer, and `GET /v1/stakers/{symbol}` snapshots (zero protocol inflation).
-- **Sustainable LP + Frontend Split:** AMM pools (`25` / `50` / `100` bps, pool ID `<A>:<B>:<fee_bps>`) split fees 50/50 between LPs and `fee_to` (or 100% to LPs when unreferred).
-- **Public Reference RPC:** `https://rpc.hive-swap.com`
+- **Two-Way Native L1 HIVE Trading:**
+  - **Buy `HIVE → TOKEN`:** Anti-race Claim → Direct L1 HIVE transfer to seller on the Order Book.
+  - **Sell `TOKEN → HIVE` (1-Click!):** Designated-solver `intent.sell` filled in ~3–6 seconds with real native L1 HIVE straight to your wallet (or standing limit sell order on the book).
+- **Native HIVE OHLCV Candles:** Built-in `5m / 15m / 1h / 4h / 1d` candlesticks & market stats recorded from every settled HIVE trade.
+- **Low-Friction Anti-Spam Token Launches:** `1.000 HIVE` symbol reservation (`hivedex:reserve:<SYMBOL>` → `@hive-swap-fees`) batched with `token.create` in one atomic tx.
+- **Native Token Staking & Delegation:** Optional immutable cooldown unstaking (`1h–28d`), instant staking, delegation without ownership transfer, and `GET /v1/stakers/{symbol}` snapshots.
+- **Public Reference Archive RPC:** `https://rpc.hive-swap.com`
 
-See [SPEC.md](./SPEC.md) for the complete protocol specification.
-
-## Quickstart (Run Your Own Node in 60 Seconds)
+## Quickstart (Run Your Own Indexer in 60 Seconds)
 
 ```bash
 cp Caddyfile.example Caddyfile
-# Edit Caddyfile with your domain for automatic HTTPS (or leave :80 for HTTP)
-# Light community node (default: 7-day rolling tx/event history + 5m/15m/1h/4h/1d candles + daily compaction)
-HIVEDEX_GENESIS_BLOCK=112532337 docker compose up -d --build
+# Light community node (7-day rolling tx/event history + daily compaction)
+HIVEDEX_GENESIS_BLOCK=<GENESIS_BLOCK> docker compose up -d --build
 
-# Or Full Archive Mode (keep 100% of events, tx results, and all candle timeframes since genesis_block)
-HIVEDEX_GENESIS_BLOCK=112532337 HIVEDEX_HISTORY_DAYS=0 docker compose up -d --build
+# Or Full Archive Mode (keep 100% of events, tx results, and all candle timeframes since genesis)
+HIVEDEX_GENESIS_BLOCK=<GENESIS_BLOCK> HIVEDEX_HISTORY_DAYS=0 docker compose up -d --build
 curl http://localhost/v1/status
 ```
 
-## Optional: Automated Vault Peg-Out Worker (`l1_backed` operators)
+## Optional: Run Your Own Market Maker / Intent Solver Bot (`mm-bot`)
 
-`hivedexd` itself is **100% keyless and read-only**. If you operate an `l1_backed` peg vault (such as `WHIVE` or `WHBD`) and want automated peg-out fulfillment alongside your indexer, add these variables to `.env` and start the opt-in `vault` profile:
+Token creators and traders can provide instant two-way HIVE liquidity using **only their own Hive wallet** (zero custody of anyone else's funds) and keep 100% of their spread:
 
 ```env
-VAULT_SYMBOL=WHIVE
-VAULT_ACCOUNT=your-vault-account
-VAULT_ACTIVE_KEY=5J...
-VAULT_MAX_SINGLE_PAYOUT=100.000
-VAULT_DAILY_CAP=500.000
-VAULT_DRY_RUN=false
+MM_ACCOUNT=your-mm-account
+MM_ACTIVE_KEY=5J...
+MM_TOKEN=HONEYPOT
+MM_SPREAD_BPS=100
+MM_VIRTUAL_HIVE=100
+MM_VIRTUAL_TOKENS=100000
+MM_ORDER_SELL_TOKENS=5000
+MM_MAX_SINGLE_BUY_HIVE=50.000
+MM_DAILY_BUY_CAP_HIVE=250.000
 ```
 
 ```bash
-docker compose --profile vault up -d --build
+docker compose --profile mm up -d --build
 ```
 
-Built-in safety rails: polls only your local LIB-synced `hivedexd` (`blocks_behind <= 10`), persists a local `paid_burns.json` idempotency ledger, cross-checks live Hive account history before broadcasting (prevents double-pays), and holds withdrawals above `VAULT_MAX_SINGLE_PAYOUT` or `VAULT_DAILY_CAP` for manual Keychain approval on `/vaults`.
+Then announce your public HTTPS quote endpoint (`solver.announce`, free, Posting key) so HiveSwap and every other frontend auto-routes 1-click sells to your bot!
 
 ## Development
 
 ```bash
 cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ## License

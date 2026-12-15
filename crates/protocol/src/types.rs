@@ -3,8 +3,8 @@ use std::fmt;
 use thiserror::Error;
 
 use crate::constants::{
-    ALLOWED_FEE_TIERS, MAX_MEMO_BYTES, MAX_META_DESCRIPTION_BYTES, MAX_META_NAME_BYTES,
-    MAX_META_URL_BYTES, RESERVED_SYMBOLS,
+    MAX_MEMO_BYTES, MAX_META_DESCRIPTION_BYTES, MAX_META_NAME_BYTES, MAX_META_URL_BYTES,
+    RESERVED_SYMBOLS,
 };
 
 /// Bounded error variants that never echo raw untrusted attacker payloads into persisted storage.
@@ -14,8 +14,6 @@ pub enum ProtocolError {
     InvalidAccount,
     #[error("invalid token symbol")]
     InvalidSymbol,
-    #[error("invalid pool id")]
-    InvalidPoolId,
     #[error("invalid amount")]
     InvalidAmount,
     #[error("invalid payload: {0}")]
@@ -24,10 +22,6 @@ pub enum ProtocolError {
     Overflow,
     #[error("division by zero")]
     DivisionByZero,
-    #[error("insufficient liquidity")]
-    InsufficientLiquidity,
-    #[error("insufficient output amount")]
-    InsufficientOutput,
     #[error("zero amount")]
     ZeroAmount,
 }
@@ -36,7 +30,6 @@ fn is_canonical_u128_str(s: &str) -> bool {
     if s.is_empty() || s.len() > 39 || !s.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
-    // Reject non-canonical leading zeros (e.g. "000100"), allowing "0" itself.
     !(s.len() > 1 && s.as_bytes()[0] == b'0')
 }
 
@@ -178,73 +171,7 @@ impl<'de> Deserialize<'de> for Symbol {
     }
 }
 
-/// Canonical AMM pool identifier `<token_a>:<token_b>:<total_fee_bps>` with `token_a < token_b`.
-/// Including `total_fee_bps` prevents 100 bps fee-tier squatting on any token pair.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-pub struct PoolId(String);
-
-impl PoolId {
-    pub fn canonical(
-        a: &Symbol,
-        b: &Symbol,
-        total_fee_bps: u16,
-    ) -> Result<(Self, Symbol, Symbol, bool), ProtocolError> {
-        if a == b || !ALLOWED_FEE_TIERS.contains(&total_fee_bps) {
-            return Err(ProtocolError::InvalidPoolId);
-        }
-        if a < b {
-            Ok((
-                Self(format!("{}:{}:{}", a.as_str(), b.as_str(), total_fee_bps)),
-                a.clone(),
-                b.clone(),
-                false,
-            ))
-        } else {
-            Ok((
-                Self(format!("{}:{}:{}", b.as_str(), a.as_str(), total_fee_bps)),
-                b.clone(),
-                a.clone(),
-                true,
-            ))
-        }
-    }
-
-    pub fn parse(raw: &str) -> Result<Self, ProtocolError> {
-        let mut parts = raw.split(':');
-        let a = parts.next().ok_or(ProtocolError::InvalidPoolId)?;
-        let b = parts.next().ok_or(ProtocolError::InvalidPoolId)?;
-        let fee_str = parts.next().ok_or(ProtocolError::InvalidPoolId)?;
-        if parts.next().is_some() {
-            return Err(ProtocolError::InvalidPoolId);
-        }
-        let sa = Symbol::parse(a)?;
-        let sb = Symbol::parse(b)?;
-        let fee: u16 = fee_str.parse().map_err(|_| ProtocolError::InvalidPoolId)?;
-        if sa >= sb || !ALLOWED_FEE_TIERS.contains(&fee) {
-            return Err(ProtocolError::InvalidPoolId);
-        }
-        Ok(Self(format!("{}:{}:{}", sa.as_str(), sb.as_str(), fee)))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for PoolId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for PoolId {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(d)?;
-        Self::parse(&s).map_err(serde::de::Error::custom)
-    }
-}
-
-/// Native Hive L1 asset (`HIVE` or `HBD`).
+/// Native Hive L1 asset (`HIVE` or `HBD`). HiveDEX markets settle strictly in `HIVE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum L1Asset {
@@ -275,7 +202,7 @@ impl fmt::Display for L1Asset {
     }
 }
 
-/// Parse a Hive L1 amount string such as `"50.000 HIVE"` or `"1.250 HBD"` into `(raw_u128, L1Asset)`.
+/// Parse a Hive L1 amount string such as `"50.000 HIVE"` into `(raw_u128, L1Asset)`.
 pub fn parse_hive_l1_amount(raw: &str) -> Result<(u128, L1Asset), ProtocolError> {
     let mut parts = raw.split_whitespace();
     let num = parts.next().ok_or(ProtocolError::InvalidAmount)?;
@@ -301,16 +228,8 @@ pub fn parse_hive_l1_amount(raw: &str) -> Result<(u128, L1Asset), ProtocolError>
     Ok((total, asset))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TokenMode {
-    Standard,
-    L1Backed,
-}
-
 fn has_unsafe_text_chars(s: &str) -> bool {
     s.chars().any(|c| {
-        // Reject ASCII/Unicode control characters (including \n, \r, \t, NUL) and Unicode bidi-spoofing controls.
         c.is_control()
             || matches!(
                 c,
@@ -339,7 +258,7 @@ fn validate_optional_url(url: &str, allow_ipfs: bool) -> Result<(), ProtocolErro
 }
 
 /// Bounded, XSS-safe display metadata shared by tokens and future NFT collections.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenMetadata {
     #[serde(default)]
     pub name: String,
@@ -386,28 +305,28 @@ pub fn validate_opt_memo(memo: &Option<String>) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-/// Validate and normalize a public HTTPS RPC URL for `node.announce`.
+/// Validate and normalize a public HTTPS URL for `node.announce` / `solver.announce`.
 pub fn normalize_and_validate_node_url(raw: &str) -> Result<String, ProtocolError> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.len() < 10 || trimmed.len() > 128 {
         return Err(ProtocolError::InvalidPayload(
-            "node url must be 10..=128 characters",
+            "endpoint url must be 10..=128 characters",
         ));
     }
     if !trimmed.starts_with("https://") {
         return Err(ProtocolError::InvalidPayload(
-            "node url must start with https://",
+            "endpoint url must start with https://",
         ));
     }
     if trimmed.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
         return Err(ProtocolError::InvalidPayload(
-            "node url must contain printable ASCII with no whitespace",
+            "endpoint url must contain printable ASCII with no whitespace",
         ));
     }
     let rest = &trimmed["https://".len()..];
     if rest.contains('@') || rest.contains('?') || rest.contains('#') || rest.contains('\\') {
         return Err(ProtocolError::InvalidPayload(
-            "node url cannot contain credentials, query, or fragment",
+            "endpoint url cannot contain credentials, query, or fragment",
         ));
     }
     let authority = rest.split('/').next().unwrap_or("");
@@ -425,7 +344,7 @@ pub fn normalize_and_validate_node_url(raw: &str) -> Result<String, ProtocolErro
         || host_only.starts_with('[')
     {
         return Err(ProtocolError::InvalidPayload(
-            "node url must have a public domain hostname",
+            "endpoint url must have a public domain hostname",
         ));
     }
     Ok(trimmed.to_string())
@@ -439,7 +358,7 @@ pub fn validate_opt_node_field(
         let t = s.trim();
         if t.len() > max_bytes || has_unsafe_text_chars(t) {
             return Err(ProtocolError::InvalidPayload(
-                "node announcement field exceeds limit or has unsafe chars",
+                "directory field exceeds limit or has unsafe chars",
             ));
         }
     }

@@ -13,6 +13,8 @@ use crate::store::*;
 
 const MAX_EVENT_SCAN: usize = 2_000;
 const MAX_ERROR_LEN: usize = 128;
+const DIR_UPDATE_COOLDOWN_BLOCKS: u64 = 20;
+const MAX_DIRECTORY_ENTRIES: usize = 500;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -28,42 +30,46 @@ pub enum EngineError {
     GenesisMismatch { db_genesis: u64, cli_genesis: u64 },
     #[error("genesis_block must be > 0 when initializing a new database")]
     InvalidGenesisBlock,
-    #[error("execution rejected: {0}")]
+    #[error("rejected: {0}")]
     Rejected(String),
 }
 
 impl From<redb::Error> for EngineError {
     fn from(e: redb::Error) -> Self {
-        EngineError::Storage(e.to_string())
+        Self::Storage(e.to_string())
     }
 }
 impl From<redb::DatabaseError> for EngineError {
     fn from(e: redb::DatabaseError) -> Self {
-        EngineError::Storage(e.to_string())
-    }
-}
-impl From<redb::TableError> for EngineError {
-    fn from(e: redb::TableError) -> Self {
-        EngineError::Storage(e.to_string())
+        Self::Storage(e.to_string())
     }
 }
 impl From<redb::TransactionError> for EngineError {
     fn from(e: redb::TransactionError) -> Self {
-        EngineError::Storage(e.to_string())
+        Self::Storage(e.to_string())
+    }
+}
+impl From<redb::TableError> for EngineError {
+    fn from(e: redb::TableError) -> Self {
+        Self::Storage(e.to_string())
     }
 }
 impl From<redb::StorageError> for EngineError {
     fn from(e: redb::StorageError) -> Self {
-        EngineError::Storage(e.to_string())
+        Self::Storage(e.to_string())
     }
 }
 impl From<redb::CommitError> for EngineError {
     fn from(e: redb::CommitError) -> Self {
-        EngineError::Storage(e.to_string())
+        Self::Storage(e.to_string())
+    }
+}
+impl From<redb::CompactionError> for EngineError {
+    fn from(e: redb::CompactionError) -> Self {
+        Self::Storage(e.to_string())
     }
 }
 
-/// Zero-allocation streaming adapter from `serde_json::to_writer` into `blake3::Hasher`.
 struct Blake3Writer<'a>(&'a mut blake3::Hasher);
 
 impl io::Write for Blake3Writer<'_> {
@@ -76,16 +82,12 @@ impl io::Write for Blake3Writer<'_> {
     }
 }
 
-fn truncate_err(msg: &str) -> String {
-    if msg.len() <= MAX_ERROR_LEN {
-        msg.to_string()
-    } else {
-        let mut end = MAX_ERROR_LEN;
-        while !msg.is_char_boundary(end) {
-            end -= 1;
-        }
-        msg[..end].to_string()
+fn truncate_err(s: &str) -> String {
+    let mut out: String = s.chars().take(MAX_ERROR_LEN).collect();
+    if s.chars().count() > MAX_ERROR_LEN {
+        out.push('…');
     }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -110,12 +112,9 @@ struct OpMutations {
     account_pending_unstakes: BTreeMap<String, u64>,
     stakers_by_symbol_add: BTreeSet<(String, String)>,
     stakers_by_symbol_del: BTreeSet<(String, String)>,
-    lp_shares: BTreeMap<String, u128>,
-    lp_shares_by_account: BTreeMap<String, u128>,
     tokens: BTreeMap<String, TokenRecord>,
     reservations_set: BTreeMap<String, ReservationRecord>,
     reservations_del: BTreeSet<String>,
-    pools: BTreeMap<String, PoolRecord>,
     orders: BTreeMap<u64, OrderRecord>,
     open_orders_expiry_add: BTreeSet<(u64, u64)>,
     open_orders_expiry_del: BTreeSet<(u64, u64)>,
@@ -123,14 +122,22 @@ struct OpMutations {
     claims: BTreeMap<u64, ClaimRecord>,
     active_claims_expiry_add: BTreeSet<(u64, u64)>,
     active_claims_expiry_del: BTreeSet<(u64, u64)>,
-    vaults: BTreeMap<String, VaultRecord>,
-    vault_account_links: BTreeMap<String, String>,
-    withdrawals: BTreeMap<u64, WithdrawalRecord>,
+    intents: BTreeMap<u64, IntentRecord>,
+    open_intents_expiry_add: BTreeSet<(u64, u64)>,
+    open_intents_expiry_del: BTreeSet<(u64, u64)>,
+    account_open_intents: BTreeMap<String, u64>,
     next_order_id: Option<u64>,
     next_claim_id: Option<u64>,
-    next_burn_id: Option<u64>,
+    next_intent_id: Option<u64>,
     next_unstake_id: Option<u64>,
     events: Vec<(String, String, serde_json::Value)>,
+}
+
+/// Settled trade recorded into non-consensus native HIVE OHLCV candles & market stats.
+struct SettledTrade {
+    symbol: String,
+    token_amount: u128,
+    hive_amount: u128,
 }
 
 impl OpMutations {
@@ -147,12 +154,9 @@ impl OpMutations {
             && self.account_pending_unstakes.is_empty()
             && self.stakers_by_symbol_add.is_empty()
             && self.stakers_by_symbol_del.is_empty()
-            && self.lp_shares.is_empty()
-            && self.lp_shares_by_account.is_empty()
             && self.tokens.is_empty()
             && self.reservations_set.is_empty()
             && self.reservations_del.is_empty()
-            && self.pools.is_empty()
             && self.orders.is_empty()
             && self.open_orders_expiry_add.is_empty()
             && self.open_orders_expiry_del.is_empty()
@@ -160,20 +164,15 @@ impl OpMutations {
             && self.claims.is_empty()
             && self.active_claims_expiry_add.is_empty()
             && self.active_claims_expiry_del.is_empty()
-            && self.vaults.is_empty()
-            && self.vault_account_links.is_empty()
-            && self.withdrawals.is_empty()
+            && self.intents.is_empty()
+            && self.open_intents_expiry_add.is_empty()
+            && self.open_intents_expiry_del.is_empty()
+            && self.account_open_intents.is_empty()
             && self.next_order_id.is_none()
             && self.next_claim_id.is_none()
-            && self.next_burn_id.is_none()
+            && self.next_intent_id.is_none()
             && self.next_unstake_id.is_none()
             && self.events.is_empty()
-    }
-
-    fn set_lp(&mut self, pool_id: &str, account: &str, val: u128) {
-        self.lp_shares.insert(lp_key(pool_id, account), val);
-        self.lp_shares_by_account
-            .insert(lp_by_account_key(account, pool_id), val);
     }
 }
 
@@ -201,37 +200,24 @@ impl Engine {
         Ok(guard.begin_write()?)
     }
 
-    /// Probe whether an existing DB already has a persisted `genesis_block`.
-    pub fn probe_genesis(path: impl AsRef<Path>) -> Result<Option<u64>, EngineError> {
-        if !path.as_ref().exists() {
-            return Ok(None);
-        }
-        let db = Database::create(path)?;
-        let r = db.begin_read()?;
-        let Ok(meta) = r.open_table(META) else {
-            return Ok(None);
-        };
-        match meta.get("genesis_block")? {
-            Some(v) => {
-                let bytes: [u8; 8] = v
-                    .value()
-                    .try_into()
-                    .map_err(|_| EngineError::Storage("corrupt genesis_block".into()))?;
-                Ok(Some(u64::from_be_bytes(bytes)))
-            }
-            None => Ok(None),
-        }
+    pub fn compact(&self) -> Result<bool, EngineError> {
+        let mut guard = self
+            .db
+            .write()
+            .map_err(|_| EngineError::Storage("db rwlock poisoned".into()))?;
+        Ok(guard.compact()?)
     }
 
-    /// Open (or initialize) the database with default 7-day history retention.
-    pub fn open(path: impl AsRef<Path>, genesis_block: u64) -> Result<Self, EngineError> {
+    pub fn history_days(&self) -> u64 {
+        self.history_days
+    }
+
+    pub fn open<P: AsRef<Path>>(path: P, genesis_block: u64) -> Result<Self, EngineError> {
         Self::open_with_config(path, genesis_block, EngineConfig::default())
     }
 
-    /// Open (or initialize) the database with custom non-consensus storage configuration
-    /// (e.g. `history_days: 0` for full archive mode since `genesis_block`).
-    pub fn open_with_config(
-        path: impl AsRef<Path>,
+    pub fn open_with_config<P: AsRef<Path>>(
+        path: P,
         genesis_block: u64,
         config: EngineConfig,
     ) -> Result<Self, EngineError> {
@@ -256,48 +242,26 @@ impl Engine {
         })
     }
 
-    pub fn genesis_block(&self) -> u64 {
-        self.genesis_block
-    }
-
-    pub fn history_days(&self) -> u64 {
-        self.history_days
-    }
-
-    /// Physically compact freed pages in the underlying `redb` file.
-    pub fn compact(&self) -> Result<bool, EngineError> {
-        let mut guard = self
-            .db
-            .write()
-            .map_err(|_| EngineError::Storage("db rwlock poisoned".into()))?;
-        guard
-            .compact()
-            .map_err(|e| EngineError::Storage(e.to_string()))
-    }
-
-    /// List latest OHLCV candlesticks for a pool in ascending chronological order.
-    pub fn list_pool_candles(
-        &self,
-        pool_id: &str,
-        interval: CandleInterval,
-        limit: usize,
-    ) -> Result<Vec<CandleRecord>, EngineError> {
-        let cap = limit.clamp(1, 500);
-        let r = self.begin_read()?;
-        let t = r.open_table(CANDLES)?;
-        let iv = interval.as_str();
-        let mut out = Vec::new();
-        for entry in t.range((pool_id, iv, 0u64)..=(pool_id, iv, u64::MAX))?.rev() {
-            let (_, v) = entry?;
-            let rec: CandleRecord =
-                serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
-            out.push(rec);
-            if out.len() >= cap {
-                break;
-            }
+    pub fn probe_genesis<P: AsRef<Path>>(path: P) -> Result<Option<u64>, EngineError> {
+        if !path.as_ref().exists() {
+            return Ok(None);
         }
-        out.reverse();
-        Ok(out)
+        let db = Database::open(path)?;
+        let r = db.begin_read()?;
+        let Ok(meta) = r.open_table(META) else {
+            return Ok(None);
+        };
+        let res = meta
+            .get("genesis_block")?
+            .map(|existing| -> Result<u64, EngineError> {
+                let bytes: [u8; 8] = existing
+                    .value()
+                    .try_into()
+                    .map_err(|_| EngineError::Storage("corrupt genesis_block".into()))?;
+                Ok(u64::from_be_bytes(bytes))
+            })
+            .transpose()?;
+        Ok(res)
     }
 
     pub fn synced_block(&self) -> Result<u64, EngineError> {
@@ -306,50 +270,32 @@ impl Engine {
         read_u64_meta(&meta, "synced_block")
     }
 
-    pub fn get_state_root_at(&self, block_num: u64) -> Result<Option<String>, EngineError> {
-        let r = self.begin_read()?;
-        let rt = r.open_table(STATE_ROOTS)?;
-        let res = rt.get(block_num)?.map(|v| hex::encode(v.value()));
-        Ok(res)
+    pub fn genesis_block(&self) -> u64 {
+        self.genesis_block
     }
 
     pub fn status(&self) -> Result<NodeStatusSnapshot, EngineError> {
         let r = self.begin_read()?;
         let meta = r.open_table(META)?;
+        let synced_block = read_u64_meta(&meta, "synced_block")?;
+        let op_count = read_u64_meta(&meta, "op_count")?;
+        let state_root = read_hex_meta(&meta, "state_root")?;
+        let checkpoint_root = read_hex_meta(&meta, "checkpoint_root")?;
         Ok(NodeStatusSnapshot {
             protocol_id: PROTOCOL_ID.to_string(),
             version: PROTOCOL_VERSION.to_string(),
-            genesis_block: read_u64_meta(&meta, "genesis_block")?,
-            synced_block: read_u64_meta(&meta, "synced_block")?,
-            state_root: hex::encode(read_bytes_meta(&meta, "state_root")?),
-            checkpoint_root: hex::encode(read_bytes_meta(&meta, "checkpoint_root")?),
-            op_count: read_u64_meta(&meta, "op_count")?,
+            genesis_block: self.genesis_block,
+            synced_block,
+            state_root,
+            checkpoint_root,
+            op_count,
         })
     }
 
-    pub fn list_tokens(&self) -> Result<Vec<TokenRecord>, EngineError> {
-        self.list_tokens_paginated(200, 0)
-    }
-
-    pub fn list_tokens_paginated(
-        &self,
-        limit: usize,
-        offset: usize,
-    ) -> Result<Vec<TokenRecord>, EngineError> {
-        let cap = limit.clamp(1, 200);
+    pub fn get_state_root_at(&self, block_num: u64) -> Result<Option<String>, EngineError> {
         let r = self.begin_read()?;
-        let t = r.open_table(TOKENS)?;
-        let mut out = Vec::new();
-        for entry in t.iter()?.skip(offset) {
-            let (_, v) = entry?;
-            let rec: TokenRecord =
-                serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
-            out.push(rec);
-            if out.len() >= cap {
-                break;
-            }
-        }
-        Ok(out)
+        let t = r.open_table(STATE_ROOTS)?;
+        Ok(t.get(block_num)?.map(|v| hex::encode(v.value())))
     }
 
     pub fn get_token(&self, symbol: &str) -> Result<Option<TokenRecord>, EngineError> {
@@ -365,26 +311,26 @@ impl Engine {
         Ok(res)
     }
 
-    pub fn get_vault(&self, symbol: &str) -> Result<Option<(VaultRecord, u128, bool)>, EngineError> {
+    pub fn list_tokens(&self) -> Result<Vec<TokenRecord>, EngineError> {
+        self.list_tokens_paginated(usize::MAX, 0)
+    }
+
+    pub fn list_tokens_paginated(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<TokenRecord>, EngineError> {
         let r = self.begin_read()?;
-        let vt = r.open_table(VAULTS)?;
-        let tt = r.open_table(TOKENS)?;
-        let Some(v) = vt.get(symbol)? else {
-            return Ok(None);
-        };
-        let vault: VaultRecord =
-            serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
-        let l2_supply = match tt.get(symbol)? {
-            Some(tv) => {
-                let tok: TokenRecord = serde_json::from_slice(tv.value())
-                    .map_err(|e| EngineError::Storage(e.to_string()))?;
-                tok.supply
-            }
-            None => 0,
-        };
-        let required = l2_supply.saturating_add(vault.pending_withdrawals_total);
-        let solvent = vault.tracked_l1_balance >= required;
-        Ok(Some((vault, l2_supply, solvent)))
+        let t = r.open_table(TOKENS)?;
+        let mut out = Vec::new();
+        for entry in t.iter()?.skip(offset).take(limit) {
+            let (_, v) = entry?;
+            out.push(
+                serde_json::from_slice(v.value())
+                    .map_err(|e| EngineError::Storage(e.to_string()))?,
+            );
+        }
+        Ok(out)
     }
 
     pub fn get_balance(&self, account: &str, symbol: &str) -> Result<u128, EngineError> {
@@ -395,66 +341,55 @@ impl Engine {
         Ok(res)
     }
 
-    pub fn get_staked_balance(&self, account: &str, symbol: &str) -> Result<u128, EngineError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(STAKED_BALANCES)?;
-        let key = balance_key(account, symbol);
-        let res = t.get(key.as_str())?.map(|v| v.value()).unwrap_or(0);
-        Ok(res)
-    }
-
-    fn scan_account_u128_table(
+    fn list_account_u128_prefix(
         &self,
-        def: redb::TableDefinition<&str, u128>,
+        table: redb::TableDefinition<&str, u128>,
         account: &str,
     ) -> Result<BTreeMap<String, u128>, EngineError> {
         let r = self.begin_read()?;
-        let t = r.open_table(def)?;
+        let t = r.open_table(table)?;
         let prefix = format!("{account}:");
+        let end = format!("{account};");
         let mut out = BTreeMap::new();
-        for entry in t.range(prefix.as_str()..)? {
+        for entry in t.range(prefix.as_str()..end.as_str())? {
             let (k, v) = entry?;
-            let Some(sym) = k.value().strip_prefix(&prefix) else {
-                break;
-            };
-            if v.value() > 0 {
-                out.insert(sym.to_string(), v.value());
-            }
-            if out.len() >= 500 {
-                break;
+            let val = v.value();
+            if val > 0 {
+                if let Some(sym) = k.value().strip_prefix(&prefix) {
+                    out.insert(sym.to_string(), val);
+                }
             }
         }
         Ok(out)
     }
 
-    /// O(k) B-tree prefix range scan for a single account's token balances.
     pub fn list_account_balances(&self, account: &str) -> Result<BTreeMap<String, u128>, EngineError> {
-        self.scan_account_u128_table(BALANCES, account)
+        self.list_account_u128_prefix(BALANCES, account)
     }
 
     pub fn list_account_staked(&self, account: &str) -> Result<BTreeMap<String, u128>, EngineError> {
-        self.scan_account_u128_table(STAKED_BALANCES, account)
+        self.list_account_u128_prefix(STAKED_BALANCES, account)
     }
 
     pub fn list_account_delegated_out(
         &self,
         account: &str,
     ) -> Result<BTreeMap<String, u128>, EngineError> {
-        self.scan_account_u128_table(DELEGATED_OUT, account)
+        self.list_account_u128_prefix(DELEGATED_OUT, account)
     }
 
     pub fn list_account_delegated_in(
         &self,
         account: &str,
     ) -> Result<BTreeMap<String, u128>, EngineError> {
-        self.scan_account_u128_table(DELEGATED_IN, account)
+        self.list_account_u128_prefix(DELEGATED_IN, account)
     }
 
     pub fn list_account_pending_unstake_totals(
         &self,
         account: &str,
     ) -> Result<BTreeMap<String, u128>, EngineError> {
-        self.scan_account_u128_table(PENDING_UNSTAKE_TOTALS, account)
+        self.list_account_u128_prefix(PENDING_UNSTAKE_TOTALS, account)
     }
 
     pub fn list_account_pending_unstakes(
@@ -462,50 +397,49 @@ impl Engine {
         account: &str,
         limit: usize,
     ) -> Result<Vec<UnstakeRecord>, EngineError> {
-        let cap = limit.clamp(1, 200);
         let r = self.begin_read()?;
         let idx = r.open_table(PENDING_UNSTAKES_BY_UNLOCK)?;
-        let ut = r.open_table(UNSTAKES)?;
+        let t = r.open_table(UNSTAKES)?;
         let mut out = Vec::new();
         for entry in idx.iter()? {
             let (k, _) = entry?;
             let (_, uid) = k.value();
-            let Some(v) = ut.get(uid)? else { continue };
-            let rec: UnstakeRecord =
-                serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
-            if rec.account == account {
-                out.push(rec);
-                if out.len() >= cap {
-                    break;
+            if let Some(v) = t.get(uid)? {
+                let rec: UnstakeRecord = serde_json::from_slice(v.value())
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                if rec.account == account && rec.status == UnstakeStatus::Pending {
+                    out.push(rec);
+                    if out.len() >= limit {
+                        break;
+                    }
                 }
             }
         }
         Ok(out)
     }
 
-    /// O(k) indexed staker/governance snapshot for a given token symbol.
     pub fn list_symbol_stakers(
         &self,
         symbol: &str,
         limit: usize,
         offset: usize,
     ) -> Result<Vec<StakerSummary>, EngineError> {
-        let cap = limit.clamp(1, 500);
         let r = self.begin_read()?;
         let idx = r.open_table(STAKERS_BY_SYMBOL)?;
-        let st_tbl = r.open_table(STAKED_BALANCES)?;
-        let din_tbl = r.open_table(DELEGATED_IN)?;
-        let dout_tbl = r.open_table(DELEGATED_OUT)?;
-        let pu_tbl = r.open_table(PENDING_UNSTAKE_TOTALS)?;
+        let staked_t = r.open_table(STAKED_BALANCES)?;
+        let del_in_t = r.open_table(DELEGATED_IN)?;
+        let del_out_t = r.open_table(DELEGATED_OUT)?;
+        let pend_t = r.open_table(PENDING_UNSTAKE_TOTALS)?;
+
         let mut out = Vec::new();
-        for entry in idx.range((symbol, "")..=(symbol, "\u{10ffff}"))?.skip(offset) {
+        for entry in idx.range((symbol, "")..=(symbol, "\u{10ffff}"))? {
             let (k, _) = entry?;
             let (_, acct) = k.value();
             let bk = balance_key(acct, symbol);
-            let staked = st_tbl.get(bk.as_str())?.map(|v| v.value()).unwrap_or(0);
-            let delegated_in = din_tbl.get(bk.as_str())?.map(|v| v.value()).unwrap_or(0);
-            let delegated_out = dout_tbl.get(bk.as_str())?.map(|v| v.value()).unwrap_or(0);
-            let pending_unstake = pu_tbl.get(bk.as_str())?.map(|v| v.value()).unwrap_or(0);
+            let staked = staked_t.get(bk.as_str())?.map(|v| v.value()).unwrap_or(0);
+            let delegated_in = del_in_t.get(bk.as_str())?.map(|v| v.value()).unwrap_or(0);
+            let delegated_out = del_out_t.get(bk.as_str())?.map(|v| v.value()).unwrap_or(0);
+            let pending_unstake = pend_t.get(bk.as_str())?.map(|v| v.value()).unwrap_or(0);
             let effective_stake = staked.saturating_add(delegated_in);
             if effective_stake > 0 || delegated_out > 0 || pending_unstake > 0 {
                 out.push(StakerSummary {
@@ -516,124 +450,42 @@ impl Engine {
                     effective_stake,
                     pending_unstake,
                 });
-                if out.len() >= cap {
-                    break;
-                }
             }
         }
-        Ok(out)
-    }
-
-    /// O(k) B-tree prefix range scan for a single account's LP shares.
-    pub fn list_account_lp_shares(
-        &self,
-        account: &str,
-    ) -> Result<BTreeMap<String, u128>, EngineError> {
-        self.scan_account_u128_table(LP_SHARES_BY_ACCOUNT, account)
-    }
-
-    pub fn list_pools(&self) -> Result<Vec<PoolRecord>, EngineError> {
-        self.list_pools_paginated(500, 0)
-    }
-
-    pub fn list_pools_paginated(
-        &self,
-        limit: usize,
-        offset: usize,
-    ) -> Result<Vec<PoolRecord>, EngineError> {
-        let cap = limit.clamp(1, 500);
-        let r = self.begin_read()?;
-        let t = r.open_table(POOLS)?;
-        let mut out = Vec::new();
-        for entry in t.iter()?.skip(offset) {
-            let (_, v) = entry?;
-            let rec: PoolRecord =
-                serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
-            out.push(rec);
-            if out.len() >= cap {
-                break;
-            }
-        }
-        Ok(out)
-    }
-
-    pub fn get_pool(&self, pool_id: &str) -> Result<Option<PoolRecord>, EngineError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(POOLS)?;
-        let res = match t.get(pool_id)? {
-            Some(v) => Some(
-                serde_json::from_slice(v.value())
-                    .map_err(|e| EngineError::Storage(e.to_string()))?,
-            ),
-            None => None,
-        };
-        Ok(res)
+        out.sort_by(|a, b| {
+            b.effective_stake
+                .cmp(&a.effective_stake)
+                .then_with(|| a.account.cmp(&b.account))
+        });
+        Ok(out.into_iter().skip(offset).take(limit).collect())
     }
 
     pub fn list_orders(
         &self,
-        token_filter: Option<&str>,
-        asset_filter: Option<L1Asset>,
-        status_filter: Option<OrderStatus>,
+        token: Option<&str>,
+        status: Option<OrderStatus>,
         limit: usize,
     ) -> Result<Vec<OrderRecord>, EngineError> {
-        let cap = limit.clamp(1, 200);
         let r = self.begin_read()?;
         let t = r.open_table(ORDERS)?;
         let mut out = Vec::new();
-        if status_filter == Some(OrderStatus::Open) {
-            // Fast path: scan only active open orders via expiry index.
-            let idx = r.open_table(OPEN_ORDERS_BY_EXPIRY)?;
-            for entry in idx.iter()? {
-                let (k, _) = entry?;
-                let (_, oid) = k.value();
-                let Some(v) = t.get(oid)? else { continue };
-                let rec: OrderRecord = serde_json::from_slice(v.value())
-                    .map_err(|e| EngineError::Storage(e.to_string()))?;
-                if let Some(tok) = token_filter {
-                    if rec.token != tok {
-                        continue;
-                    }
-                }
-                if let Some(asset) = asset_filter {
-                    if rec.want_asset != asset {
-                        continue;
-                    }
-                }
-                out.push(rec);
-                if out.len() >= cap {
-                    break;
+        for entry in t.iter()?.rev() {
+            let (_, v) = entry?;
+            let o: OrderRecord =
+                serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
+            if let Some(tok) = token {
+                if o.token != tok {
+                    continue;
                 }
             }
-        } else {
-            let mut scanned = 0usize;
-            for entry in t.iter()?.rev() {
-                scanned += 1;
-                if scanned > MAX_EVENT_SCAN {
-                    break;
+            if let Some(st) = status {
+                if o.status != st {
+                    continue;
                 }
-                let (_, v) = entry?;
-                let rec: OrderRecord = serde_json::from_slice(v.value())
-                    .map_err(|e| EngineError::Storage(e.to_string()))?;
-                if let Some(tok) = token_filter {
-                    if rec.token != tok {
-                        continue;
-                    }
-                }
-                if let Some(asset) = asset_filter {
-                    if rec.want_asset != asset {
-                        continue;
-                    }
-                }
-                if let Some(st) = status_filter {
-                    if rec.status != st {
-                        continue;
-                    }
-                }
-                out.push(rec);
-                if out.len() >= cap {
-                    break;
-                }
+            }
+            out.push(o);
+            if out.len() >= limit {
+                break;
             }
         }
         Ok(out)
@@ -641,28 +493,65 @@ impl Engine {
 
     pub fn list_active_claims(
         &self,
-        token_filter: Option<&str>,
-        asset_filter: Option<L1Asset>,
+        token: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ClaimRecord>, EngineError> {
-        let cap = limit.clamp(1, 200);
         let r = self.begin_read()?;
-        let idx = r.open_table(ACTIVE_CLAIMS_BY_EXPIRY)?;
-        let ct = r.open_table(CLAIMS)?;
+        let t = r.open_table(CLAIMS)?;
         let mut out = Vec::new();
-        for entry in idx.iter()? {
-            let (k, _) = entry?;
-            let (_, cid) = k.value();
-            let Some(v) = ct.get(cid)? else { continue };
-            let rec: ClaimRecord =
+        for entry in t.iter()?.rev() {
+            let (_, v) = entry?;
+            let c: ClaimRecord =
                 serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
-            if let Some(tok) = token_filter {
+            if c.status != ClaimStatus::Active {
+                continue;
+            }
+            if let Some(tok) = token {
+                if c.token != tok {
+                    continue;
+                }
+            }
+            out.push(c);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_intents(
+        &self,
+        token: Option<&str>,
+        seller: Option<&str>,
+        solver: Option<&str>,
+        status: Option<IntentStatus>,
+        limit: usize,
+    ) -> Result<Vec<IntentRecord>, EngineError> {
+        let r = self.begin_read()?;
+        let t = r.open_table(INTENTS)?;
+        let mut out = Vec::new();
+        let cap = limit.clamp(1, 200);
+        for entry in t.iter()?.rev() {
+            let (_, v) = entry?;
+            let rec: IntentRecord =
+                serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
+            if let Some(tok) = token {
                 if rec.token != tok {
                     continue;
                 }
             }
-            if let Some(asset) = asset_filter {
-                if rec.want_asset != asset {
+            if let Some(s) = seller {
+                if rec.seller != s {
+                    continue;
+                }
+            }
+            if let Some(sv) = solver {
+                if rec.solver != sv {
+                    continue;
+                }
+            }
+            if let Some(st) = status {
+                if rec.status != st {
                     continue;
                 }
             }
@@ -674,58 +563,136 @@ impl Engine {
         Ok(out)
     }
 
-    pub fn list_vaults(&self) -> Result<Vec<(VaultRecord, u128, bool)>, EngineError> {
+    pub fn list_market_candles(
+        &self,
+        symbol: &str,
+        interval: CandleInterval,
+        limit: usize,
+    ) -> Result<Vec<CandleRecord>, EngineError> {
         let r = self.begin_read()?;
-        let vt = r.open_table(VAULTS)?;
-        let tt = r.open_table(TOKENS)?;
+        let t = r.open_table(CANDLES)?;
+        let iv = interval.as_str();
+        let cap = limit.clamp(1, 500);
         let mut out = Vec::new();
-        for entry in vt.iter()? {
+        for entry in t.range((symbol, iv, 0u64)..=(symbol, iv, u64::MAX))?.rev() {
             let (_, v) = entry?;
-            let vault: VaultRecord =
+            let rec: CandleRecord =
                 serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
-            let l2_supply = match tt.get(vault.symbol.as_str())? {
-                Some(tv) => {
-                    let tok: TokenRecord = serde_json::from_slice(tv.value())
-                        .map_err(|e| EngineError::Storage(e.to_string()))?;
-                    tok.supply
-                }
-                None => 0,
-            };
-            let required = l2_supply.saturating_add(vault.pending_withdrawals_total);
-            let solvent = vault.tracked_l1_balance >= required;
-            out.push((vault, l2_supply, solvent));
-            if out.len() >= 200 {
+            out.push(rec);
+            if out.len() >= cap {
                 break;
             }
         }
+        out.reverse();
         Ok(out)
     }
 
-    pub fn list_withdrawals(
-        &self,
-        symbol: &str,
-        limit: usize,
-    ) -> Result<Vec<WithdrawalRecord>, EngineError> {
-        let cap = limit.clamp(1, 200);
+    pub fn list_markets(&self) -> Result<Vec<MarketSummaryRecord>, EngineError> {
         let r = self.begin_read()?;
-        let t = r.open_table(WITHDRAWALS)?;
-        let mut out = Vec::new();
-        let mut scanned = 0usize;
-        for entry in t.iter()?.rev() {
-            scanned += 1;
-            if scanned > MAX_EVENT_SCAN {
-                break;
-            }
+        let meta = r.open_table(META)?;
+        let synced = read_u64_meta(&meta, "synced_block")?;
+        let cutoff_24h = synced.saturating_sub(28_800);
+
+        let tok_tbl = r.open_table(TOKENS)?;
+        let stats_tbl = r.open_table(MARKET_STATS)?;
+        let orders_tbl = r.open_table(ORDERS)?;
+        let candles_tbl = r.open_table(CANDLES)?;
+
+        // Pre-aggregate open sell order stats by symbol
+        let mut ask_by_sym: BTreeMap<String, (Option<f64>, usize, u128)> = BTreeMap::new();
+        let mut prec_by_sym: BTreeMap<String, u8> = BTreeMap::new();
+        let mut symbols: Vec<String> = Vec::new();
+        for entry in tok_tbl.iter()? {
             let (_, v) = entry?;
-            let rec: WithdrawalRecord =
-                serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
-            if rec.symbol == symbol {
-                out.push(rec);
-                if out.len() >= cap {
-                    break;
+            let tok: TokenRecord = serde_json::from_slice(v.value())
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+            prec_by_sym.insert(tok.symbol.clone(), tok.precision);
+            symbols.push(tok.symbol);
+        }
+
+        for entry in orders_tbl.iter()? {
+            let (_, v) = entry?;
+            let o: OrderRecord = serde_json::from_slice(v.value())
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+            if o.status != OrderStatus::Open || o.sell_available == 0 || o.sell_total == 0 {
+                continue;
+            }
+            let prec = prec_by_sym.get(&o.token).copied().unwrap_or(3);
+            let tok_whole = (o.sell_total as f64) / 10f64.powi(prec as i32);
+            let hive_whole = (o.want_hive as f64) / 1_000.0;
+            let unit_price = if tok_whole > 0.0 {
+                hive_whole / tok_whole
+            } else {
+                0.0
+            };
+            let rem_hive = o
+                .sell_available
+                .saturating_mul(o.want_hive)
+                / o.sell_total;
+            let slot = ask_by_sym.entry(o.token).or_insert((None, 0, 0));
+            if unit_price > 0.0 {
+                slot.0 = Some(match slot.0 {
+                    Some(cur) => cur.min(unit_price),
+                    None => unit_price,
+                });
+            }
+            slot.1 += 1;
+            slot.2 = slot.2.saturating_add(rem_hive);
+        }
+
+        let mut out = Vec::new();
+        for sym in symbols {
+            let stats: Option<MarketStatsRecord> = match stats_tbl.get(sym.as_str())? {
+                Some(v) => Some(
+                    serde_json::from_slice(v.value())
+                        .map_err(|e| EngineError::Storage(e.to_string()))?,
+                ),
+                None => None,
+            };
+
+            // Compute 24h HIVE volume & 24h price change from 1h candles
+            let mut vol_24h_hive: u128 = 0;
+            let mut open_24h: Option<f64> = None;
+            let mut close_24h: Option<f64> = None;
+            for entry in candles_tbl.range((sym.as_str(), "1h", cutoff_24h)..=(sym.as_str(), "1h", u64::MAX))? {
+                let (_, v) = entry?;
+                let c: CandleRecord = serde_json::from_slice(v.value())
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                vol_24h_hive = vol_24h_hive.saturating_add(c.volume_hive);
+                if open_24h.is_none() && c.open > 0.0 {
+                    open_24h = Some(c.open);
+                }
+                if c.close > 0.0 {
+                    close_24h = Some(c.close);
                 }
             }
+            let price_change_24h_pct = match (open_24h, close_24h) {
+                (Some(o), Some(c)) if o > 0.0 => Some(((c - o) / o) * 100.0),
+                _ => None,
+            };
+
+            let (best_ask_hive, open_orders_count, open_sell_depth_hive) =
+                ask_by_sym.get(&sym).copied().unwrap_or((None, 0, 0));
+
+            out.push(MarketSummaryRecord {
+                symbol: sym,
+                last_price_hive: stats.as_ref().map(|s| s.last_price_hive).filter(|p| *p > 0.0),
+                best_ask_hive,
+                open_orders_count,
+                open_sell_depth_hive,
+                volume_24h_hive: vol_24h_hive,
+                price_change_24h_pct,
+                total_volume_hive: stats.as_ref().map(|s| s.total_volume_hive).unwrap_or(0),
+                total_trades: stats.as_ref().map(|s| s.total_trades).unwrap_or(0),
+            });
         }
+
+        out.sort_by(|a, b| {
+            b.volume_24h_hive
+                .cmp(&a.volume_24h_hive)
+                .then_with(|| b.open_sell_depth_hive.cmp(&a.open_sell_depth_hive))
+                .then_with(|| a.symbol.cmp(&b.symbol))
+        });
         Ok(out)
     }
 
@@ -737,6 +704,29 @@ impl Engine {
             let (_, v) = entry?;
             let rec: NodeRecord = serde_json::from_slice(v.value())
                 .map_err(|e| EngineError::Storage(e.to_string()))?;
+            out.push(rec);
+        }
+        out.sort_by(|a, b| {
+            b.updated_block
+                .cmp(&a.updated_block)
+                .then_with(|| a.account.cmp(&b.account))
+        });
+        Ok(out)
+    }
+
+    pub fn list_solvers(&self, token: Option<&str>) -> Result<Vec<SolverRecord>, EngineError> {
+        let r = self.begin_read()?;
+        let t = r.open_table(SOLVERS)?;
+        let mut out = Vec::new();
+        for entry in t.iter()? {
+            let (_, v) = entry?;
+            let rec: SolverRecord = serde_json::from_slice(v.value())
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+            if let Some(tok) = token {
+                if !rec.tokens.iter().any(|s| s == tok) {
+                    continue;
+                }
+            }
             out.push(rec);
         }
         out.sort_by(|a, b| {
@@ -910,7 +900,6 @@ impl Engine {
                 got: block.block_num,
             });
         }
-        // Verify Hive hash-chain linkage between consecutive blocks!
         if !last_block_id.is_empty() && !block.previous.is_empty() && block.previous != last_block_id {
             return Err(EngineError::BrokenHashChain {
                 block_num: block.block_num,
@@ -924,29 +913,35 @@ impl Engine {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&prev_root);
         hasher.update(&block.block_num.to_be_bytes());
+        hasher.update(block.block_id.as_bytes());
 
-        // 1. Deterministic block-start hooks (O(K) indexed expirations & unstake unlocks).
-        let hook_muts = run_block_start_hooks(&w, block)?;
-        apply_mutations(&w, &hook_muts, block.block_num, "__block__", 0, &mut hasher)?;
-
-        // 3. Process transactions and operations in canonical (tx_idx, op_idx) order.
         let mut ops_applied: u64 = 0;
+
+        // 1. Deterministic indexed per-block lifecycle hooks (claims, orders, intents, unstakes).
+        let hook_muts = run_block_hooks(&w, block.block_num)?;
+        if !hook_muts.is_empty() {
+            apply_mutations(&w, &hook_muts, block.block_num, "system", 0, &mut hasher)?;
+        }
+
+        // 2. Execute transactions & operations in canonical Hive block order.
         for tx in &block.transactions {
-            let mut tx_results: Vec<TxOpResult> = Vec::new();
+            let mut tx_results = Vec::new();
             for (op_idx, op) in tx.operations.iter().enumerate() {
                 let op_idx_u32 = op_idx as u32;
                 match op {
                     HiveOperation::CustomJson(cj) => match parse_custom_json(cj) {
-                        // Do NOT store unauthenticated / parse-failing spam in TX_RESULTS (blocks H-2 disk bloat!).
                         Ok(None) | Err(_) => {}
                         Ok(Some(parsed)) => {
                             let kind = op_kind_name(&parsed.op).to_string();
                             if matches!(
                                 parsed.op,
-                                ProtocolOp::NodeAnnounce { .. } | ProtocolOp::NodeRemove
+                                ProtocolOp::NodeAnnounce { .. }
+                                    | ProtocolOp::NodeRemove
+                                    | ProtocolOp::SolverAnnounce { .. }
+                                    | ProtocolOp::SolverRemove
                             ) {
-                                // Non-consensus public RPC directory op: does NOT mutate `state_root`.
-                                match execute_node_directory_op(
+                                // Non-consensus public directory op: never alters `state_root`.
+                                match execute_directory_op(
                                     &w,
                                     block.block_num,
                                     &tx.tx_id,
@@ -978,18 +973,6 @@ impl Engine {
                             }
                             match execute_protocol_op(&w, block.block_num, &parsed) {
                                 Ok(muts) => {
-                                    // Record local non-consensus OHLCV candlesticks on successful swaps
-                                    // BEFORE muts overwrites old pool volumes.
-                                    if matches!(parsed.op, ProtocolOp::PoolSwap { .. })
-                                        && !muts.pools.is_empty()
-                                    {
-                                        record_swap_candles(
-                                            &w,
-                                            block.block_num,
-                                            &block.timestamp,
-                                            &muts.pools,
-                                        )?;
-                                    }
                                     let event_ids = apply_mutations(
                                         &w,
                                         &muts,
@@ -1023,7 +1006,7 @@ impl Engine {
                     },
                     HiveOperation::Transfer(tr) => {
                         match execute_l1_transfer(&w, block.block_num, tr) {
-                            Ok(Some((kind, muts))) => {
+                            Ok(Some((kind, muts, settled_trade))) => {
                                 let event_ids = apply_mutations(
                                     &w,
                                     &muts,
@@ -1032,6 +1015,14 @@ impl Engine {
                                     op_idx_u32,
                                     &mut hasher,
                                 )?;
+                                if let Some(trade) = settled_trade {
+                                    record_market_trade(
+                                        &w,
+                                        block.block_num,
+                                        &block.timestamp,
+                                        &trade,
+                                    )?;
+                                }
                                 ops_applied += 1;
                                 tx_results.push(TxOpResult {
                                     block_num: block.block_num,
@@ -1068,10 +1059,10 @@ impl Engine {
             }
         }
 
-        // 4. Optional rolling non-consensus history & short-candle pruning (disabled in archive mode).
+        // 3. Optional rolling non-consensus history & short-candle pruning (disabled in archive mode).
         prune_old_history(&w, block.block_num, self.history_retention_blocks)?;
 
-        // 5. Finalize rolling state_root and periodic checkpoint_root.
+        // 4. Finalize rolling state_root and periodic checkpoint_root.
         let new_root = hasher.finalize();
         {
             let mut meta = w.open_table(META)?;
@@ -1080,45 +1071,38 @@ impl Engine {
             if !block.block_id.is_empty() {
                 meta.insert("last_block_id", block.block_id.as_bytes())?;
             }
-            let old_ops = read_u64_meta(&meta, "op_count")?;
-            meta.insert("op_count", (old_ops + ops_applied).to_be_bytes().as_slice())?;
+            let total_ops = read_u64_meta(&meta, "op_count")? + ops_applied;
+            meta.insert("op_count", total_ops.to_be_bytes().as_slice())?;
+        }
+        {
+            let mut roots = w.open_table(STATE_ROOTS)?;
+            roots.insert(block.block_num, new_root.as_bytes().as_slice())?;
+            if block.block_num > 10_000 {
+                let prune_before = block.block_num - 10_000;
+                let stale: Vec<u64> = roots
+                    .range(..prune_before)?
+                    .take(64)
+                    .map(|e| e.map(|(k, _)| k.value()))
+                    .collect::<Result<_, _>>()?;
+                for b in stale {
+                    roots.remove(b)?;
+                }
+            }
         }
 
-        let checkpoint_root = if block.block_num.is_multiple_of(CHECKPOINT_INTERVAL) {
+        let checkpoint_root = if block.block_num % CHECKPOINT_INTERVAL == 0 {
             let cp = compute_checkpoint_root(&w)?;
             let mut meta = w.open_table(META)?;
             meta.insert("checkpoint_root", cp.as_bytes().as_slice())?;
-            Some(hex::encode(cp.as_bytes()))
+            Some(cp.to_hex().to_string())
         } else {
             None
         };
 
-        {
-            let mut roots = w.open_table(STATE_ROOTS)?;
-            roots.insert(block.block_num, new_root.as_bytes().as_slice())?;
-            let prune_before = block.block_num.saturating_sub(500);
-            let to_prune: Vec<u64> = roots
-                .range(..prune_before)?
-                .filter_map(|e| e.ok().map(|(k, _)| k.value()))
-                .collect();
-            for k in to_prune {
-                roots.remove(k)?;
-            }
-        }
-
         w.commit()?;
-
-        // Daily physical compaction on light nodes after pruning (~every 24h = 28,800 blocks).
-        if self.history_retention_blocks.is_some()
-            && block.block_num > self.genesis_block
-            && block.block_num.is_multiple_of(28_800)
-        {
-            let _ = self.compact();
-        }
-
         Ok(BlockSummary {
             block_num: block.block_num,
-            state_root: hex::encode(new_root.as_bytes()),
+            state_root: new_root.to_hex().to_string(),
             checkpoint_root,
             ops_applied,
         })
@@ -1142,24 +1126,23 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
         let _ = w.open_table(PENDING_UNSTAKES_BY_UNLOCK)?;
         let _ = w.open_table(ACCOUNT_PENDING_UNSTAKES)?;
         let _ = w.open_table(STAKERS_BY_SYMBOL)?;
-        let _ = w.open_table(POOLS)?;
-        let _ = w.open_table(LP_SHARES)?;
-        let _ = w.open_table(LP_SHARES_BY_ACCOUNT)?;
         let _ = w.open_table(ORDERS)?;
         let _ = w.open_table(OPEN_ORDERS_BY_EXPIRY)?;
         let _ = w.open_table(ACCOUNT_OPEN_ORDERS)?;
         let _ = w.open_table(CLAIMS)?;
         let _ = w.open_table(ACTIVE_CLAIMS_BY_EXPIRY)?;
-        let _ = w.open_table(VAULTS)?;
-        let _ = w.open_table(VAULT_BY_ACCOUNT)?;
-        let _ = w.open_table(WITHDRAWALS)?;
+        let _ = w.open_table(INTENTS)?;
+        let _ = w.open_table(OPEN_INTENTS_BY_EXPIRY)?;
+        let _ = w.open_table(ACCOUNT_OPEN_INTENTS)?;
         let _ = w.open_table(EVENTS)?;
         let _ = w.open_table(EVENTS_BY_BLOCK)?;
         let _ = w.open_table(TX_RESULTS)?;
         let _ = w.open_table(TX_RESULTS_BY_BLOCK)?;
         let _ = w.open_table(CANDLES)?;
         let _ = w.open_table(CANDLES_BY_BUCKET)?;
+        let _ = w.open_table(MARKET_STATS)?;
         let _ = w.open_table(NODES)?;
+        let _ = w.open_table(SOLVERS)?;
 
         let existing_genesis = meta
             .get("genesis_block")?
@@ -1185,18 +1168,15 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
                 return Err(EngineError::InvalidGenesisBlock);
             }
             meta.insert("genesis_block", cli_genesis.to_be_bytes().as_slice())?;
-            let pre_genesis = cli_genesis - 1;
-            meta.insert("synced_block", pre_genesis.to_be_bytes().as_slice())?;
-            let initial_root = blake3::hash(
-                format!("{PROTOCOL_ID}:{PROTOCOL_VERSION}:{cli_genesis}").as_bytes(),
-            );
-            meta.insert("state_root", initial_root.as_bytes().as_slice())?;
-            meta.insert("checkpoint_root", initial_root.as_bytes().as_slice())?;
-            meta.insert("last_block_id", b"".as_slice())?;
+            let start = cli_genesis.saturating_sub(1);
+            meta.insert("synced_block", start.to_be_bytes().as_slice())?;
+            let genesis_hash = blake3::hash(format!("hivedex:v1:genesis:{cli_genesis}").as_bytes());
+            meta.insert("state_root", genesis_hash.as_bytes().as_slice())?;
+            meta.insert("checkpoint_root", genesis_hash.as_bytes().as_slice())?;
             meta.insert("op_count", 0u64.to_be_bytes().as_slice())?;
             meta.insert("next_order_id", 1u64.to_be_bytes().as_slice())?;
             meta.insert("next_claim_id", 1u64.to_be_bytes().as_slice())?;
-            meta.insert("next_burn_id", 1u64.to_be_bytes().as_slice())?;
+            meta.insert("next_intent_id", 1u64.to_be_bytes().as_slice())?;
             meta.insert("next_unstake_id", 1u64.to_be_bytes().as_slice())?;
             meta.insert("next_event_id", 1u64.to_be_bytes().as_slice())?;
             cli_genesis
@@ -1206,87 +1186,198 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
     Ok(persisted_genesis)
 }
 
-fn record_swap_candles(
-    w: &WriteTransaction,
-    block_num: u64,
-    timestamp: &str,
-    updated_pools: &BTreeMap<String, PoolRecord>,
-) -> Result<(), EngineError> {
-    let mut updates: Vec<(String, f64, u128, u128)> = Vec::new();
-    for (pool_id, new_pool) in updated_pools {
-        let Some(old_pool) = read_pool_w(w, pool_id)? else {
+fn run_block_hooks(w: &WriteTransaction, block_num: u64) -> Result<OpMutations, EngineError> {
+    let mut m = OpMutations::default();
+
+    // 1. Expire active claims whose window ended.
+    let expired_claim_keys: Vec<(u64, u64)> = {
+        let idx = w.open_table(ACTIVE_CLAIMS_BY_EXPIRY)?;
+        idx.range(..=(block_num, u64::MAX))?
+            .take(MAX_EXPIRIES_PER_BLOCK)
+            .map(|e| e.map(|(k, _)| k.value()))
+            .collect::<Result<_, _>>()?
+    };
+    for (exp_blk, cid) in expired_claim_keys {
+        m.active_claims_expiry_del.insert((exp_blk, cid));
+        let Some(mut claim) = read_claim_w(w, cid)? else {
             continue;
         };
-        let vol_a = new_pool.cumulative_vol_a.saturating_sub(old_pool.cumulative_vol_a);
-        let vol_b = new_pool.cumulative_vol_b.saturating_sub(old_pool.cumulative_vol_b);
-        if (vol_a == 0 && vol_b == 0) || new_pool.reserve_a == 0 || new_pool.reserve_b == 0 {
+        if claim.status != ClaimStatus::Active {
             continue;
         }
-        let prec_a = read_token_w(w, &new_pool.token_a)?
-            .map(|t| t.precision)
-            .unwrap_or(3);
-        let prec_b = read_token_w(w, &new_pool.token_b)?
-            .map(|t| t.precision)
-            .unwrap_or(3);
-        let human_a = (new_pool.reserve_a as f64) / 10f64.powi(i32::from(prec_a));
-        let human_b = (new_pool.reserve_b as f64) / 10f64.powi(i32::from(prec_b));
-        if human_a > 0.0 && human_b.is_finite() {
-            let price = human_b / human_a;
-            if price.is_finite() && price > 0.0 {
-                updates.push((pool_id.clone(), price, vol_a, vol_b));
+        claim.status = ClaimStatus::Expired;
+        let tok_amt = claim.token_amount;
+        let oid = claim.order_id;
+        m.claims.insert(cid, claim);
+
+        if let Some(mut order) = staged_order(w, &m, oid)? {
+            order.sell_claimed = order.sell_claimed.saturating_sub(tok_amt);
+            if order.status == OrderStatus::Open && order.expiry_block > block_num {
+                order.sell_available = order
+                    .sell_available
+                    .checked_add(tok_amt)
+                    .ok_or(ProtocolError::Overflow)?;
+            } else {
+                let bal = staged_balance(w, &m, &order.seller, &order.token)?
+                    .checked_add(tok_amt)
+                    .ok_or(ProtocolError::Overflow)?;
+                m.balances.insert(balance_key(&order.seller, &order.token), bal);
             }
+            m.orders.insert(oid, order);
         }
-    }
-    if updates.is_empty() {
-        return Ok(());
+        m.events.push((
+            "claim.expired".into(),
+            "system".into(),
+            serde_json::json!({ "claim_id": cid, "order_id": oid }),
+        ));
     }
 
-    let mut ct = w.open_table(CANDLES)?;
-    let mut cidx = w.open_table(CANDLES_BY_BUCKET)?;
-    for (pool_id, price, vol_a, vol_b) in updates {
-        for iv in CandleInterval::ALL {
-            let iv_str = iv.as_str();
-            let bucket = (block_num / iv.blocks()) * iv.blocks();
-            let existing = ct
-                .get((pool_id.as_str(), iv_str, bucket))?
-                .map(|v| {
-                    serde_json::from_slice::<CandleRecord>(v.value())
-                        .map_err(|e| EngineError::Storage(e.to_string()))
-                })
-                .transpose()?;
-            let rec = match existing {
-                Some(mut c) => {
-                    if price > c.high {
-                        c.high = price;
-                    }
-                    if price < c.low {
-                        c.low = price;
-                    }
-                    c.close = price;
-                    c.volume_a = c.volume_a.saturating_add(vol_a);
-                    c.volume_b = c.volume_b.saturating_add(vol_b);
-                    c.trades = c.trades.saturating_add(1);
-                    c
-                }
-                None => CandleRecord {
-                    bucket_block: bucket,
-                    timestamp: timestamp.to_string(),
-                    open: price,
-                    high: price,
-                    low: price,
-                    close: price,
-                    volume_a: vol_a,
-                    volume_b: vol_b,
-                    trades: 1,
-                },
-            };
-            let bytes =
-                serde_json::to_vec(&rec).map_err(|e| EngineError::Storage(e.to_string()))?;
-            ct.insert((pool_id.as_str(), iv_str, bucket), bytes.as_slice())?;
-            cidx.insert((iv_str, bucket, pool_id.as_str()), ())?;
+    // 2. Expire open sell orders whose TTL elapsed.
+    let expired_order_keys: Vec<(u64, u64)> = {
+        let idx = w.open_table(OPEN_ORDERS_BY_EXPIRY)?;
+        idx.range(..=(block_num, u64::MAX))?
+            .take(MAX_EXPIRIES_PER_BLOCK)
+            .map(|e| e.map(|(k, _)| k.value()))
+            .collect::<Result<_, _>>()?
+    };
+    for (exp_blk, oid) in expired_order_keys {
+        m.open_orders_expiry_del.insert((exp_blk, oid));
+        let Some(mut order) = staged_order(w, &m, oid)? else {
+            continue;
+        };
+        if order.status != OrderStatus::Open {
+            continue;
         }
+        let refund = order.sell_available;
+        order.sell_available = 0;
+        order.status = OrderStatus::Expired;
+        let seller = order.seller.clone();
+        let token = order.token.clone();
+        m.orders.insert(oid, order);
+
+        let open_cnt = staged_open_order_count(w, &m, &seller)?;
+        m.account_open_orders
+            .insert(seller.clone(), open_cnt.saturating_sub(1));
+
+        if refund > 0 {
+            let bal = staged_balance(w, &m, &seller, &token)?
+                .checked_add(refund)
+                .ok_or(ProtocolError::Overflow)?;
+            m.balances.insert(balance_key(&seller, &token), bal);
+        }
+        m.events.push((
+            "order.expired".into(),
+            seller,
+            serde_json::json!({ "order_id": oid, "refunded": refund.to_string() }),
+        ));
     }
-    Ok(())
+
+    // 3. Expire unfilled 1-click sell intents and refund tokens immediately to seller.
+    let expired_intent_keys: Vec<(u64, u64)> = {
+        let idx = w.open_table(OPEN_INTENTS_BY_EXPIRY)?;
+        idx.range(..=(block_num, u64::MAX))?
+            .take(MAX_EXPIRIES_PER_BLOCK)
+            .map(|e| e.map(|(k, _)| k.value()))
+            .collect::<Result<_, _>>()?
+    };
+    for (exp_blk, iid) in expired_intent_keys {
+        m.open_intents_expiry_del.insert((exp_blk, iid));
+        let Some(mut intent) = staged_intent(w, &m, iid)? else {
+            continue;
+        };
+        if intent.status != IntentStatus::Open {
+            continue;
+        }
+        let refund = intent.sell_amount;
+        let seller = intent.seller.clone();
+        let token = intent.token.clone();
+        intent.status = IntentStatus::Expired;
+        m.intents.insert(iid, intent);
+
+        let open_cnt = staged_open_intent_count(w, &m, &seller)?;
+        m.account_open_intents
+            .insert(seller.clone(), open_cnt.saturating_sub(1));
+
+        if refund > 0 {
+            let bal = staged_balance(w, &m, &seller, &token)?
+                .checked_add(refund)
+                .ok_or(ProtocolError::Overflow)?;
+            m.balances.insert(balance_key(&seller, &token), bal);
+        }
+        m.events.push((
+            "intent.expired".into(),
+            seller,
+            serde_json::json!({ "intent_id": iid, "token": token, "refunded": refund.to_string() }),
+        ));
+    }
+
+    // 4. Complete matured unstakes and undelegates.
+    let matured_unstake_keys: Vec<(u64, u64)> = {
+        let idx = w.open_table(PENDING_UNSTAKES_BY_UNLOCK)?;
+        idx.range(..=(block_num, u64::MAX))?
+            .take(MAX_EXPIRIES_PER_BLOCK)
+            .map(|e| e.map(|(k, _)| k.value()))
+            .collect::<Result<_, _>>()?
+    };
+    for (unlock_blk, uid) in matured_unstake_keys {
+        m.pending_unstakes_unlock_del.insert((unlock_blk, uid));
+        let Some(mut rec) = staged_unstake(w, &m, uid)? else {
+            continue;
+        };
+        if rec.status != UnstakeStatus::Pending {
+            continue;
+        }
+        rec.status = UnstakeStatus::Completed;
+        let acct = rec.account.clone();
+        let sym = rec.symbol.clone();
+        let amt = rec.amount;
+        let kind = rec.kind;
+        m.unstakes.insert(uid, rec);
+
+        let bk = balance_key(&acct, &sym);
+        let cur_pend = staged_u128_table(w, &m.pending_unstake_totals, PENDING_UNSTAKE_TOTALS, &bk)?;
+        m.pending_unstake_totals
+            .insert(bk.clone(), cur_pend.saturating_sub(amt));
+        let cur_cnt = staged_pending_unstake_count(w, &m, &acct, &sym)?;
+        m.account_pending_unstakes
+            .insert(bk.clone(), cur_cnt.saturating_sub(1));
+
+        match kind {
+            UnstakeKind::Unstake => {
+                let bal = staged_balance(w, &m, &acct, &sym)?
+                    .checked_add(amt)
+                    .ok_or(ProtocolError::Overflow)?;
+                m.balances.insert(bk.clone(), bal);
+                m.events.push((
+                    "token.unstake_completed".into(),
+                    acct.clone(),
+                    serde_json::json!({
+                        "unstake_id": uid,
+                        "symbol": sym,
+                        "amount": amt.to_string(),
+                    }),
+                ));
+            }
+            UnstakeKind::Undelegate => {
+                let stk = staged_staked(w, &m, &acct, &sym)?
+                    .checked_add(amt)
+                    .ok_or(ProtocolError::Overflow)?;
+                m.staked_balances.insert(bk.clone(), stk);
+                m.events.push((
+                    "token.undelegate_completed".into(),
+                    acct.clone(),
+                    serde_json::json!({
+                        "unstake_id": uid,
+                        "symbol": sym,
+                        "amount": amt.to_string(),
+                    }),
+                ));
+            }
+        }
+        sync_staker_index(w, &mut m, &acct, &sym)?;
+    }
+
+    Ok(m)
 }
 
 fn prune_old_history(
@@ -1294,262 +1385,161 @@ fn prune_old_history(
     block_num: u64,
     retention_blocks: Option<u64>,
 ) -> Result<(), EngineError> {
-    let Some(ret) = retention_blocks else {
-        // Archive mode (`history_days == 0`): keep all events, tx_results, and candles forever!
+    let Some(ret_blocks) = retention_blocks else {
         return Ok(());
     };
-    if let Some(cutoff) = block_num.checked_sub(ret) {
-        // Prune EVENTS <= cutoff (bounded per block so catchup never spikes)
-        {
-            let mut idx = w.open_table(EVENTS_BY_BLOCK)?;
-            let mut ev = w.open_table(EVENTS)?;
-            let keys: Vec<(u64, u64)> = idx
-                .range(..=(cutoff, u64::MAX))?
-                .take(500)
-                .filter_map(|e| e.ok().map(|(k, _)| k.value()))
-                .collect();
-            for (bn, eid) in keys {
-                idx.remove((bn, eid))?;
-                ev.remove(eid)?;
-            }
-        }
-        // Prune TX_RESULTS <= cutoff
-        {
-            let mut idx = w.open_table(TX_RESULTS_BY_BLOCK)?;
-            let mut tr = w.open_table(TX_RESULTS)?;
-            let keys: Vec<(u64, String)> = idx
-                .range(..=(cutoff, "\u{10FFFF}"))?
-                .take(500)
-                .filter_map(|e| e.ok().map(|(k, _)| (k.value().0, k.value().1.to_string())))
-                .collect();
-            for (bn, txid) in keys {
-                idx.remove((bn, txid.as_str()))?;
-                tr.remove(txid.as_str())?;
-            }
+    if block_num <= ret_blocks {
+        return Ok(());
+    }
+    let cutoff = block_num - ret_blocks;
+
+    let stale_events: Vec<(u64, u64)> = {
+        let idx = w.open_table(EVENTS_BY_BLOCK)?;
+        idx.range(..=(cutoff, u64::MAX))?
+            .take(MAX_EXPIRIES_PER_BLOCK)
+            .map(|e| e.map(|(k, _)| k.value()))
+            .collect::<Result<_, _>>()?
+    };
+    if !stale_events.is_empty() {
+        let mut idx = w.open_table(EVENTS_BY_BLOCK)?;
+        let mut ev_tbl = w.open_table(EVENTS)?;
+        for (b, ev_id) in stale_events {
+            idx.remove((b, ev_id))?;
+            ev_tbl.remove(ev_id)?;
         }
     }
 
-    // Prune short-timeframe candles (`5m` > 7d, `15m` > 30d, `1h` > 180d); `4h` & `1d` kept forever.
-    {
-        let mut cidx = w.open_table(CANDLES_BY_BUCKET)?;
-        let mut ct = w.open_table(CANDLES)?;
-        for iv in CandleInterval::ALL {
-            let Some(iv_ret) = iv.light_retention_blocks() else {
-                continue;
-            };
-            let Some(cutoff) = block_num.checked_sub(iv_ret) else {
-                continue;
-            };
-            let iv_str = iv.as_str();
-            let keys: Vec<(u64, String)> = cidx
-                .range((iv_str, 0u64, "")..=(iv_str, cutoff, "\u{10FFFF}"))?
-                .take(200)
-                .filter_map(|e| e.ok().map(|(k, _)| (k.value().1, k.value().2.to_string())))
-                .collect();
-            for (bucket, pid) in keys {
-                cidx.remove((iv_str, bucket, pid.as_str()))?;
-                ct.remove((pid.as_str(), iv_str, bucket))?;
+    let stale_txs: Vec<(u64, String)> = {
+        let idx = w.open_table(TX_RESULTS_BY_BLOCK)?;
+        idx.range(..=(cutoff, "\u{10ffff}"))?
+            .take(MAX_EXPIRIES_PER_BLOCK)
+            .map(|e| e.map(|(k, _)| (k.value().0, k.value().1.to_string())))
+            .collect::<Result<_, _>>()?
+    };
+    if !stale_txs.is_empty() {
+        let mut idx = w.open_table(TX_RESULTS_BY_BLOCK)?;
+        let mut tr_tbl = w.open_table(TX_RESULTS)?;
+        for (b, tx_id) in stale_txs {
+            idx.remove((b, tx_id.as_str()))?;
+            tr_tbl.remove(tx_id.as_str())?;
+        }
+    }
+
+    for iv in CandleInterval::ALL {
+        let Some(candle_ret) = iv.light_retention_blocks() else {
+            continue;
+        };
+        if block_num <= candle_ret {
+            continue;
+        }
+        let c_cutoff = block_num - candle_ret;
+        let iv_str = iv.as_str();
+        let stale_candles: Vec<(u64, String)> = {
+            let idx = w.open_table(CANDLES_BY_BUCKET)?;
+            idx.range((iv_str, 0u64, "")..=(iv_str, c_cutoff, "\u{10ffff}"))?
+                .take(MAX_EXPIRIES_PER_BLOCK)
+                .map(|e| e.map(|(k, _)| (k.value().1, k.value().2.to_string())))
+                .collect::<Result<_, _>>()?
+        };
+        if !stale_candles.is_empty() {
+            let mut idx = w.open_table(CANDLES_BY_BUCKET)?;
+            let mut c_tbl = w.open_table(CANDLES)?;
+            for (bucket, sym) in stale_candles {
+                idx.remove((iv_str, bucket, sym.as_str()))?;
+                c_tbl.remove((sym.as_str(), iv_str, bucket))?;
             }
         }
     }
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Block-start hooks (O(K) indexed expirations & unstake cooldown releases)
-// ---------------------------------------------------------------------------
-
-fn run_block_start_hooks(
+/// Record a settled native-HIVE trade into local non-consensus OHLCV candles & market stats.
+fn record_market_trade(
     w: &WriteTransaction,
-    block: &HiveBlock,
-) -> Result<OpMutations, EngineError> {
-    let mut m = OpMutations::default();
-    let bn = block.block_num;
-
-    // A. Expire stale symbol reservations (bounded table, 1 HIVE each).
-    {
-        let res_tbl = w.open_table(RESERVATIONS)?;
-        for entry in res_tbl.iter()? {
-            let (k, v) = entry?;
-            let rec: ReservationRecord =
-                serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
-            if rec.expires_block < bn {
-                m.reservations_del.insert(k.value().to_string());
-            }
-        }
+    block_num: u64,
+    timestamp: &str,
+    trade: &SettledTrade,
+) -> Result<(), EngineError> {
+    if trade.token_amount == 0 || trade.hive_amount == 0 {
+        return Ok(());
+    }
+    let prec = read_token_w(w, &trade.symbol)?.map(|t| t.precision).unwrap_or(3);
+    let tok_whole = (trade.token_amount as f64) / 10f64.powi(prec as i32);
+    let hive_whole = (trade.hive_amount as f64) / 1_000.0;
+    if !(tok_whole > 0.0) || !(hive_whole > 0.0) {
+        return Ok(());
+    }
+    let price_hive = hive_whole / tok_whole;
+    if !price_hive.is_finite() || price_hive <= 0.0 {
+        return Ok(());
     }
 
-    // B. O(K) indexed claim expiration (capped at MAX_EXPIRIES_PER_BLOCK FIFO).
-    let mut order_cache: BTreeMap<u64, OrderRecord> = BTreeMap::new();
-    let mut processed_expiries = 0usize;
-    if bn > 0 {
-        let idx = w.open_table(ACTIVE_CLAIMS_BY_EXPIRY)?;
-        let claims_tbl = w.open_table(CLAIMS)?;
-        let orders_tbl = w.open_table(ORDERS)?;
-        let expired_claims: Vec<(u64, u64)> = idx
-            .range(..=(bn - 1, u64::MAX))?
-            .take(MAX_EXPIRIES_PER_BLOCK)
-            .filter_map(|e| e.ok().map(|(k, _)| k.value()))
-            .collect();
-
-        for (exp_blk, cid) in expired_claims {
-            processed_expiries += 1;
-            m.active_claims_expiry_del.insert((exp_blk, cid));
-            let Some(cv) = claims_tbl.get(cid)? else { continue };
-            let mut claim: ClaimRecord = serde_json::from_slice(cv.value())
-                .map_err(|e| EngineError::Storage(e.to_string()))?;
-            if claim.status != ClaimStatus::Active {
-                continue;
-            }
-            claim.status = ClaimStatus::Expired;
-            let order = match order_cache.get_mut(&claim.order_id) {
-                Some(o) => o,
-                None => {
-                    let ov = orders_tbl
-                        .get(claim.order_id)?
-                        .ok_or_else(|| EngineError::Storage("missing parent order".into()))?;
-                    let o: OrderRecord = serde_json::from_slice(ov.value())
-                        .map_err(|e| EngineError::Storage(e.to_string()))?;
-                    order_cache.insert(claim.order_id, o);
-                    order_cache.get_mut(&claim.order_id).unwrap()
+    let mut c_tbl = w.open_table(CANDLES)?;
+    let mut c_idx = w.open_table(CANDLES_BY_BUCKET)?;
+    for iv in CandleInterval::ALL {
+        let iv_str = iv.as_str();
+        let span = iv.blocks();
+        let bucket = (block_num / span) * span;
+        let existing: Option<CandleRecord> = match c_tbl.get((trade.symbol.as_str(), iv_str, bucket))? {
+            Some(v) => Some(
+                serde_json::from_slice(v.value())
+                    .map_err(|e| EngineError::Storage(e.to_string()))?,
+            ),
+            None => None,
+        };
+        let updated = match existing {
+            Some(mut c) => {
+                if price_hive > c.high {
+                    c.high = price_hive;
                 }
-            };
-            order.sell_claimed = order.sell_claimed.saturating_sub(claim.token_amount);
-            if order.status == OrderStatus::Open && order.expiry_block >= bn {
-                order.sell_available = order.sell_available.saturating_add(claim.token_amount);
-            } else {
-                let cur = staged_balance(w, &m, &order.seller, &order.token)?;
-                m.balances.insert(
-                    balance_key(&order.seller, &order.token),
-                    cur.saturating_add(claim.token_amount),
-                );
+                if price_hive < c.low {
+                    c.low = price_hive;
+                }
+                c.close = price_hive;
+                c.volume_token = c.volume_token.saturating_add(trade.token_amount);
+                c.volume_hive = c.volume_hive.saturating_add(trade.hive_amount);
+                c.trades = c.trades.saturating_add(1);
+                c
             }
-            m.events.push((
-                "order.claim_expired".into(),
-                claim.buyer.clone(),
-                serde_json::json!({
-                    "claim_id": claim.claim_id,
-                    "order_id": claim.order_id,
-                    "token_amount": claim.token_amount.to_string(),
-                }),
-            ));
-            m.claims.insert(claim.claim_id, claim);
-        }
+            None => CandleRecord {
+                bucket_block: bucket,
+                timestamp: timestamp.to_string(),
+                open: price_hive,
+                high: price_hive,
+                low: price_hive,
+                close: price_hive,
+                volume_token: trade.token_amount,
+                volume_hive: trade.hive_amount,
+                trades: 1,
+            },
+        };
+        let bytes = serde_json::to_vec(&updated).map_err(|e| EngineError::Storage(e.to_string()))?;
+        c_tbl.insert((trade.symbol.as_str(), iv_str, bucket), bytes.as_slice())?;
+        c_idx.insert((iv_str, bucket, trade.symbol.as_str()), ())?;
     }
 
-    // C. O(K) indexed open-order expiration (respecting remaining per-block expiry budget).
-    let remaining_budget = MAX_EXPIRIES_PER_BLOCK.saturating_sub(processed_expiries);
-    if bn > 0 && remaining_budget > 0 {
-        let idx = w.open_table(OPEN_ORDERS_BY_EXPIRY)?;
-        let orders_tbl = w.open_table(ORDERS)?;
-        let expired_orders: Vec<(u64, u64)> = idx
-            .range(..=(bn - 1, u64::MAX))?
-            .take(remaining_budget)
-            .filter_map(|e| e.ok().map(|(k, _)| k.value()))
-            .collect();
+    let mut stats_tbl = w.open_table(MARKET_STATS)?;
+    let mut st: MarketStatsRecord = match stats_tbl.get(trade.symbol.as_str())? {
+        Some(v) => serde_json::from_slice(v.value())
+            .map_err(|e| EngineError::Storage(e.to_string()))?,
+        None => MarketStatsRecord {
+            symbol: trade.symbol.clone(),
+            ..Default::default()
+        },
+    };
+    st.last_price_hive = price_hive;
+    st.last_trade_block = block_num;
+    st.total_volume_token = st.total_volume_token.saturating_add(trade.token_amount);
+    st.total_volume_hive = st.total_volume_hive.saturating_add(trade.hive_amount);
+    st.total_trades = st.total_trades.saturating_add(1);
+    let st_bytes = serde_json::to_vec(&st).map_err(|e| EngineError::Storage(e.to_string()))?;
+    stats_tbl.insert(trade.symbol.as_str(), st_bytes.as_slice())?;
 
-        for (exp_blk, oid) in expired_orders {
-            processed_expiries += 1;
-            m.open_orders_expiry_del.insert((exp_blk, oid));
-            let mut order = match order_cache.remove(&oid) {
-                Some(o) => o,
-                None => {
-                    let Some(ov) = orders_tbl.get(oid)? else { continue };
-                    serde_json::from_slice(ov.value())
-                        .map_err(|e| EngineError::Storage(e.to_string()))?
-                }
-            };
-            if order.status == OrderStatus::Open {
-                let refund = order.sell_available;
-                order.sell_available = 0;
-                order.status = OrderStatus::Expired;
-                if refund > 0 {
-                    let cur = staged_balance(w, &m, &order.seller, &order.token)?;
-                    m.balances.insert(
-                        balance_key(&order.seller, &order.token),
-                        cur.saturating_add(refund),
-                    );
-                }
-                let open_cnt = staged_open_order_count(w, &m, &order.seller)?;
-                m.account_open_orders
-                    .insert(order.seller.clone(), open_cnt.saturating_sub(1));
-            }
-            m.orders.insert(oid, order);
-        }
-    }
-    // Flush any remaining orders modified by claim expirations above.
-    for (oid, order) in order_cache {
-        m.orders.insert(oid, order);
-    }
-
-    // C2. O(K) indexed pending unstake & undelegate cooldown releases (sharing per-block budget).
-    let unstake_budget = MAX_EXPIRIES_PER_BLOCK.saturating_sub(processed_expiries);
-    if unstake_budget > 0 {
-        let idx = w.open_table(PENDING_UNSTAKES_BY_UNLOCK)?;
-        let ut = w.open_table(UNSTAKES)?;
-        let ready: Vec<(u64, u64)> = idx
-            .range(..=(bn, u64::MAX))?
-            .take(unstake_budget)
-            .filter_map(|e| e.ok().map(|(k, _)| k.value()))
-            .collect();
-
-        for (unlock_blk, uid) in ready {
-            m.pending_unstakes_unlock_del.insert((unlock_blk, uid));
-            let Some(uv) = ut.get(uid)? else { continue };
-            let mut rec: UnstakeRecord =
-                serde_json::from_slice(uv.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
-            if rec.status != UnstakeStatus::Pending {
-                continue;
-            }
-            rec.status = UnstakeStatus::Completed;
-            let bk = balance_key(&rec.account, &rec.symbol);
-            let cur_pu = staged_pending_unstake_total(w, &m, &rec.account, &rec.symbol)?;
-            m.pending_unstake_totals
-                .insert(bk.clone(), cur_pu.saturating_sub(rec.amount));
-            let cur_cnt = staged_pending_unstake_count(w, &m, &rec.account, &rec.symbol)?;
-            m.account_pending_unstakes
-                .insert(bk.clone(), cur_cnt.saturating_sub(1));
-
-            match rec.kind {
-                UnstakeKind::Unstake => {
-                    let cur_liq = staged_balance(w, &m, &rec.account, &rec.symbol)?;
-                    m.balances
-                        .insert(bk, cur_liq.saturating_add(rec.amount));
-                    m.events.push((
-                        "token.unstake_completed".into(),
-                        rec.account.clone(),
-                        serde_json::json!({
-                            "unstake_id": rec.unstake_id,
-                            "symbol": rec.symbol,
-                            "amount": rec.amount.to_string(),
-                        }),
-                    ));
-                }
-                UnstakeKind::Undelegate => {
-                    let cur_st = staged_staked(w, &m, &rec.account, &rec.symbol)?;
-                    m.staked_balances
-                        .insert(bk, cur_st.saturating_add(rec.amount));
-                    m.events.push((
-                        "token.undelegate_completed".into(),
-                        rec.account.clone(),
-                        serde_json::json!({
-                            "unstake_id": rec.unstake_id,
-                            "symbol": rec.symbol,
-                            "amount": rec.amount.to_string(),
-                        }),
-                    ));
-                }
-            }
-            sync_staker_index(w, &mut m, &rec.symbol, &rec.account)?;
-            m.unstakes.insert(uid, rec);
-        }
-    }
-
-    Ok(m)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// Custom JSON protocol operations
+// Protocol Operation Execution (Consensus)
 // ---------------------------------------------------------------------------
 
 fn execute_protocol_op(
@@ -1557,8 +1547,8 @@ fn execute_protocol_op(
     block_num: u64,
     parsed: &ParsedCustomJson,
 ) -> Result<OpMutations, EngineError> {
-    let sender = parsed.sender.as_str();
     let mut m = OpMutations::default();
+    let sender = parsed.sender.as_str();
 
     match &parsed.op {
         ProtocolOp::TokenCreate {
@@ -1566,148 +1556,72 @@ fn execute_protocol_op(
             precision,
             max_supply,
             mintable,
-            mode,
             initial_supply,
             unstake_cooldown_blocks,
-            backing_asset,
-            vault_account,
-            withdraw_fee_bps,
             metadata,
         } => {
-            let sym = symbol.as_str();
-            if read_token_w(w, sym)?.is_some() {
-                return Err(EngineError::Rejected("token already exists".into()));
-            }
-            let res = read_reservation_w(w, sym)?.ok_or_else(|| {
-                EngineError::Rejected("symbol not reserved (send 25 HIVE burn + 25 HIVE reward)".into())
-            })?;
-            if res.reserver != sender {
-                return Err(EngineError::Rejected("symbol reserved by another account".into()));
-            }
-            if res.expires_block < block_num {
-                return Err(EngineError::Rejected("symbol reservation expired".into()));
+            if *precision > MAX_TOKEN_PRECISION {
+                return Err(EngineError::Rejected("precision exceeds 8".into()));
             }
             if *max_supply == 0 || *max_supply > MAX_SUPPLY_CAP {
-                return Err(EngineError::Rejected("invalid max_supply".into()));
+                return Err(EngineError::Rejected("max_supply out of bounds".into()));
             }
-            if *precision > MAX_TOKEN_PRECISION {
-                return Err(EngineError::Rejected("precision exceeds max 8".into()));
+            if read_token_w(w, symbol.as_str())?.is_some() {
+                return Err(EngineError::Rejected("token symbol already exists".into()));
+            }
+            let res = read_reservation_w(w, symbol.as_str())?
+                .ok_or_else(|| EngineError::Rejected("symbol not reserved with 1.000 HIVE".into()))?;
+            if res.reserver != sender || res.expires_block < block_num {
+                return Err(EngineError::Rejected("reservation expired or wrong account".into()));
             }
 
-            let (final_precision, final_mintable, final_max_supply, final_initial_supply, final_cooldown) =
-                match mode {
-                    TokenMode::Standard => {
-                        let init_sup = initial_supply.unwrap_or(0);
-                        if init_sup > *max_supply {
-                            return Err(EngineError::Rejected(
-                                "initial_supply exceeds max_supply".into(),
-                            ));
-                        }
-                        if !*mintable && init_sup == 0 {
-                            return Err(EngineError::Rejected(
-                                "non-mintable standard token requires initial_supply > 0".into(),
-                            ));
-                        }
-                        let cd = unstake_cooldown_blocks.unwrap_or(0);
-                        if cd != 0
-                            && !(MIN_UNSTAKE_COOLDOWN_BLOCKS..=MAX_UNSTAKE_COOLDOWN_BLOCKS)
-                                .contains(&cd)
-                        {
-                            return Err(EngineError::Rejected(
-                                "unstake_cooldown_blocks must be 0 or 1200..=806400".into(),
-                            ));
-                        }
-                        (*precision, *mintable, *max_supply, init_sup, cd)
-                    }
-                    TokenMode::L1Backed => {
-                        if initial_supply.unwrap_or(0) > 0 {
-                            return Err(EngineError::Rejected(
-                                "l1_backed token cannot have initial_supply".into(),
-                            ));
-                        }
-                        if unstake_cooldown_blocks.unwrap_or(0) > 0 {
-                            return Err(EngineError::Rejected(
-                                "l1_backed vault tokens cannot enable staking".into(),
-                            ));
-                        }
-                        let asset = backing_asset.ok_or_else(|| {
-                            EngineError::Rejected("l1_backed requires backing_asset".into())
-                        })?;
-                        let vault_acct = vault_account.as_ref().ok_or_else(|| {
-                            EngineError::Rejected("l1_backed requires vault_account".into())
-                        })?;
-                        // CRITICAL FIX (C-2): vault_account MUST be the authenticated sender and never @null!
-                        if vault_acct.as_str() != sender || sender == NULL_ACCOUNT {
-                            return Err(EngineError::Rejected(
-                                "l1_backed vault_account must match sender and cannot be @null".into(),
-                            ));
-                        }
-                        let wfee = withdraw_fee_bps.unwrap_or(0);
-                        if wfee > MAX_VAULT_WITHDRAW_FEE_BPS {
-                            return Err(EngineError::Rejected("withdraw_fee_bps exceeds 100".into()));
-                        }
-                        let vak = vault_account_key(vault_acct.as_str(), asset.as_str());
-                        if read_vault_symbol_by_account_w(w, &vak)?.is_some() {
-                            return Err(EngineError::Rejected(
-                                "vault_account already bound for this asset".into(),
-                            ));
-                        }
-                        m.vaults.insert(
-                            sym.to_string(),
-                            VaultRecord {
-                                symbol: sym.to_string(),
-                                backing_asset: asset,
-                                vault_account: vault_acct.as_str().to_string(),
-                                withdraw_fee_bps: wfee,
-                                tracked_l1_balance: 0,
-                                pending_withdrawals_total: 0,
-                                pending_withdrawals_count: 0,
-                                fulfilled_count: 0,
-                                total_payout_blocks: 0,
-                            },
-                        );
-                        m.vault_account_links.insert(vak, sym.to_string());
-                        // Force MAX_SUPPLY_CAP on l1_backed tokens so valid L1 deposits can never hit a cap.
-                        (HIVE_L1_PRECISION, false, MAX_SUPPLY_CAP, 0, 0)
-                    }
-                };
-
-            let meta = metadata.clone().unwrap_or(TokenMetadata {
-                name: sym.to_string(),
-                icon_url: String::new(),
-                website: String::new(),
-                description: String::new(),
-                metadata_uri: String::new(),
-            });
-            m.tokens.insert(
-                sym.to_string(),
-                TokenRecord {
-                    symbol: sym.to_string(),
-                    issuer: sender.to_string(),
-                    precision: final_precision,
-                    max_supply: final_max_supply,
-                    supply: final_initial_supply,
-                    mintable: final_mintable,
-                    mode: *mode,
-                    unstake_cooldown_blocks: final_cooldown,
-                    created_block: block_num,
-                    last_meta_block: 0,
-                    metadata: meta,
-                },
-            );
-            if final_initial_supply > 0 {
-                m.balances
-                    .insert(balance_key(sender, sym), final_initial_supply);
+            let init_supply = initial_supply.unwrap_or(0);
+            if init_supply > *max_supply {
+                return Err(EngineError::Rejected("initial_supply exceeds max_supply".into()));
             }
-            m.reservations_del.insert(sym.to_string());
+            if !*mintable && init_supply == 0 {
+                return Err(EngineError::Rejected(
+                    "non-mintable token requires initial_supply > 0".into(),
+                ));
+            }
+            let cooldown = unstake_cooldown_blocks.unwrap_or(0);
+            if cooldown != 0
+                && !(MIN_UNSTAKE_COOLDOWN_BLOCKS..=MAX_UNSTAKE_COOLDOWN_BLOCKS).contains(&cooldown)
+            {
+                return Err(EngineError::Rejected(
+                    "unstake_cooldown_blocks must be 0 or 1200..=806400".into(),
+                ));
+            }
+
+            let rec = TokenRecord {
+                symbol: symbol.as_str().to_string(),
+                issuer: sender.to_string(),
+                precision: *precision,
+                max_supply: *max_supply,
+                supply: init_supply,
+                mintable: *mintable,
+                unstake_cooldown_blocks: cooldown,
+                created_block: block_num,
+                last_meta_block: block_num,
+                metadata: metadata.clone().unwrap_or_default(),
+            };
+            m.tokens.insert(symbol.as_str().to_string(), rec);
+            m.reservations_del.insert(symbol.as_str().to_string());
+            if init_supply > 0 {
+                let bal = staged_balance(w, &m, sender, symbol.as_str())?
+                    .checked_add(init_supply)
+                    .ok_or(ProtocolError::Overflow)?;
+                m.balances.insert(balance_key(sender, symbol.as_str()), bal);
+            }
             m.events.push((
                 "token.created".into(),
                 sender.to_string(),
                 serde_json::json!({
-                    "symbol": sym,
-                    "mode": mode,
-                    "initial_supply": final_initial_supply.to_string(),
-                    "unstake_cooldown_blocks": final_cooldown,
+                    "symbol": symbol.as_str(),
+                    "precision": precision,
+                    "max_supply": max_supply.to_string(),
+                    "initial_supply": init_supply.to_string(),
+                    "unstake_cooldown_blocks": cooldown,
                 }),
             ));
         }
@@ -1721,13 +1635,16 @@ fn execute_protocol_op(
             if *amount == 0 {
                 return Err(EngineError::Rejected("amount must be > 0".into()));
             }
+            if to.as_str() == NULL_ACCOUNT {
+                return Err(EngineError::Rejected("cannot issue to @null".into()));
+            }
             let mut tok = read_token_w(w, symbol.as_str())?
                 .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
             if tok.issuer != sender {
-                return Err(EngineError::Rejected("only issuer can issue".into()));
+                return Err(EngineError::Rejected("only issuer can mint".into()));
             }
-            if tok.mode != TokenMode::Standard || !tok.mintable {
-                return Err(EngineError::Rejected("token is not manually mintable".into()));
+            if !tok.mintable {
+                return Err(EngineError::Rejected("token minting is permanently disabled".into()));
             }
             let new_supply = tok
                 .supply
@@ -1737,12 +1654,12 @@ fn execute_protocol_op(
                 return Err(EngineError::Rejected("exceeds max_supply".into()));
             }
             tok.supply = new_supply;
-            let to_bal = staged_balance(w, &m, to.as_str(), symbol.as_str())?
+            m.tokens.insert(symbol.as_str().to_string(), tok);
+            let bal = staged_balance(w, &m, to.as_str(), symbol.as_str())?
                 .checked_add(*amount)
                 .ok_or(ProtocolError::Overflow)?;
-            m.tokens.insert(tok.symbol.clone(), tok);
             m.balances
-                .insert(balance_key(to.as_str(), symbol.as_str()), to_bal);
+                .insert(balance_key(to.as_str(), symbol.as_str()), bal);
             m.events.push((
                 "token.issued".into(),
                 sender.to_string(),
@@ -1761,11 +1678,8 @@ fn execute_protocol_op(
             if tok.issuer != sender {
                 return Err(EngineError::Rejected("only issuer can renounce mint".into()));
             }
-            if !tok.mintable {
-                return Err(EngineError::Rejected("mint already renounced".into()));
-            }
             tok.mintable = false;
-            m.tokens.insert(tok.symbol.clone(), tok);
+            m.tokens.insert(symbol.as_str().to_string(), tok);
             m.events.push((
                 "token.mint_renounced".into(),
                 sender.to_string(),
@@ -1779,21 +1693,15 @@ fn execute_protocol_op(
             if tok.issuer != sender {
                 return Err(EngineError::Rejected("only issuer can transfer issuer role".into()));
             }
-            if new_issuer.as_str() == sender {
-                return Err(EngineError::Rejected("new_issuer matches current issuer".into()));
-            }
             tok.issuer = new_issuer.as_str().to_string();
             if new_issuer.as_str() == NULL_ACCOUNT {
                 tok.mintable = false;
             }
-            m.tokens.insert(tok.symbol.clone(), tok);
+            m.tokens.insert(symbol.as_str().to_string(), tok);
             m.events.push((
                 "token.issuer_transferred".into(),
                 sender.to_string(),
-                serde_json::json!({
-                    "symbol": symbol.as_str(),
-                    "new_issuer": new_issuer.as_str(),
-                }),
+                serde_json::json!({ "symbol": symbol.as_str(), "new_issuer": new_issuer.as_str() }),
             ));
         }
 
@@ -1806,13 +1714,11 @@ fn execute_protocol_op(
             if *amount == 0 {
                 return Err(EngineError::Rejected("amount must be > 0".into()));
             }
+            if to.as_str() == NULL_ACCOUNT {
+                return Err(EngineError::Rejected("use token.burn instead of transferring to @null".into()));
+            }
             if to.as_str() == sender {
                 return Err(EngineError::Rejected("cannot transfer to self".into()));
-            }
-            if to.as_str() == NULL_ACCOUNT {
-                return Err(EngineError::Rejected(
-                    "use token.burn instead of transferring to @null".into(),
-                ));
             }
             if read_token_w(w, symbol.as_str())?.is_none() {
                 return Err(EngineError::Rejected("token not found".into()));
@@ -1854,110 +1760,33 @@ fn execute_protocol_op(
             if from_bal < *amount {
                 return Err(EngineError::Rejected("insufficient balance".into()));
             }
-
-            if tok.mode == TokenMode::L1Backed {
-                if *amount < MIN_VAULT_BURN_RAW {
-                    return Err(EngineError::Rejected(
-                        "l1_backed burn requires >= 1.000 HIVE/HBD".into(),
-                    ));
-                }
-                let mut vault = read_vault_w(w, symbol.as_str())?
-                    .ok_or_else(|| EngineError::Storage("missing vault record".into()))?;
-                // CRITICAL FIX (C-1): Waive fee when sender == vault_account & ALWAYS read via staged_balance!
-                let fee = if sender == vault.vault_account {
-                    0
-                } else {
-                    compute_bps_ceil(*amount, vault.withdraw_fee_bps)?
-                };
-                if fee >= *amount {
-                    return Err(EngineError::Rejected("burn amount too small after fee".into()));
-                }
-                let net_l1 = *amount - fee;
-                tok.supply = tok
-                    .supply
-                    .checked_sub(net_l1)
-                    .ok_or(ProtocolError::Overflow)?;
-
-                // Deduct from sender first, then credit fee via staged_balance (cannot clobber!).
-                m.balances
-                    .insert(balance_key(sender, symbol.as_str()), from_bal - *amount);
-                if fee > 0 {
-                    let vbal = staged_balance(w, &m, &vault.vault_account, symbol.as_str())?
-                        .checked_add(fee)
-                        .ok_or(ProtocolError::Overflow)?;
-                    m.balances
-                        .insert(balance_key(&vault.vault_account, symbol.as_str()), vbal);
-                }
-                let burn_id = read_meta_u64_w(w, "next_burn_id")?;
-                m.next_burn_id = Some(burn_id + 1);
-                vault.pending_withdrawals_total = vault
-                    .pending_withdrawals_total
-                    .checked_add(net_l1)
-                    .ok_or(ProtocolError::Overflow)?;
-                vault.pending_withdrawals_count += 1;
-                let wrec = WithdrawalRecord {
-                    burn_id,
-                    symbol: tok.symbol.clone(),
-                    account: sender.to_string(),
-                    backing_asset: vault.backing_asset,
-                    gross_amount: *amount,
-                    fee_amount: fee,
-                    net_l1_amount: net_l1,
-                    memo: memo.clone(),
-                    created_block: block_num,
-                    fulfilled_block: None,
-                    status: WithdrawalStatus::Pending,
-                };
-                m.vaults.insert(vault.symbol.clone(), vault);
-                m.withdrawals.insert(burn_id, wrec);
-                m.tokens.insert(tok.symbol.clone(), tok);
-                m.events.push((
-                    "vault.withdrawal_queued".into(),
-                    sender.to_string(),
-                    serde_json::json!({
-                        "burn_id": burn_id,
-                        "symbol": symbol.as_str(),
-                        "net_l1_amount": net_l1.to_string(),
-                        "fee_amount": fee.to_string(),
-                    }),
-                ));
-            } else {
-                m.balances
-                    .insert(balance_key(sender, symbol.as_str()), from_bal - *amount);
-                tok.supply = tok
-                    .supply
-                    .checked_sub(*amount)
-                    .ok_or(ProtocolError::Overflow)?;
-                m.tokens.insert(tok.symbol.clone(), tok);
-                m.events.push((
-                    "token.burned".into(),
-                    sender.to_string(),
-                    serde_json::json!({
-                        "symbol": symbol.as_str(),
-                        "amount": amount.to_string(),
-                        "memo": memo,
-                    }),
-                ));
-            }
+            m.balances
+                .insert(balance_key(sender, symbol.as_str()), from_bal - *amount);
+            tok.supply = tok.supply.saturating_sub(*amount);
+            m.tokens.insert(symbol.as_str().to_string(), tok);
+            m.events.push((
+                "token.burned".into(),
+                sender.to_string(),
+                serde_json::json!({
+                    "symbol": symbol.as_str(),
+                    "amount": amount.to_string(),
+                    "memo": memo,
+                }),
+            ));
         }
 
         ProtocolOp::TokenSetMeta { symbol, metadata } => {
             let mut tok = read_token_w(w, symbol.as_str())?
                 .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
             if tok.issuer != sender {
-                return Err(EngineError::Rejected("only issuer can set metadata".into()));
+                return Err(EngineError::Rejected("only issuer can update metadata".into()));
             }
-            if tok.last_meta_block > 0
-                && block_num.saturating_sub(tok.last_meta_block) < SET_META_COOLDOWN_BLOCKS
-            {
-                return Err(EngineError::Rejected("token.set_meta cooldown active".into()));
-            }
-            if tok.metadata == *metadata {
-                return Err(EngineError::Rejected("metadata unchanged".into()));
+            if block_num < tok.last_meta_block.saturating_add(SET_META_COOLDOWN_BLOCKS) {
+                return Err(EngineError::Rejected("metadata update cooldown active".into()));
             }
             tok.metadata = metadata.clone();
             tok.last_meta_block = block_num;
-            m.tokens.insert(tok.symbol.clone(), tok);
+            m.tokens.insert(symbol.as_str().to_string(), tok);
             m.events.push((
                 "token.meta_updated".into(),
                 sender.to_string(),
@@ -1969,32 +1798,32 @@ fn execute_protocol_op(
             if *amount == 0 {
                 return Err(EngineError::Rejected("amount must be > 0".into()));
             }
-            let sym = symbol.as_str();
-            let tok = read_token_w(w, sym)?
+            let tok = read_token_w(w, symbol.as_str())?
                 .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
             if tok.unstake_cooldown_blocks == 0 {
-                return Err(EngineError::Rejected("staking is not enabled for this token".into()));
+                return Err(EngineError::Rejected("staking is disabled for this token".into()));
             }
-            let recipient = to.as_ref().map(|a| a.as_str()).unwrap_or(sender);
-            if recipient == NULL_ACCOUNT {
+            let target = to.as_ref().map(|a| a.as_str()).unwrap_or(sender);
+            if target == NULL_ACCOUNT {
                 return Err(EngineError::Rejected("cannot stake to @null".into()));
             }
-            let from_bal = staged_balance(w, &m, sender, sym)?;
-            if from_bal < *amount {
+            let bal = staged_balance(w, &m, sender, symbol.as_str())?;
+            if bal < *amount {
                 return Err(EngineError::Rejected("insufficient liquid balance".into()));
             }
-            m.balances.insert(balance_key(sender, sym), from_bal - *amount);
-            let cur_st = staged_staked(w, &m, recipient, sym)?
-                .checked_add(*amount)
-                .ok_or(ProtocolError::Overflow)?;
-            m.staked_balances.insert(balance_key(recipient, sym), cur_st);
-            sync_staker_index(w, &mut m, sym, recipient)?;
+            m.balances
+                .insert(balance_key(sender, symbol.as_str()), bal - *amount);
+            let cur_stk = staged_staked(w, &m, target, symbol.as_str())?;
+            let new_stk = cur_stk.checked_add(*amount).ok_or(ProtocolError::Overflow)?;
+            m.staked_balances
+                .insert(balance_key(target, symbol.as_str()), new_stk);
+            sync_staker_index(w, &mut m, target, symbol.as_str())?;
             m.events.push((
                 "token.staked".into(),
                 sender.to_string(),
                 serde_json::json!({
-                    "symbol": sym,
-                    "to": recipient,
+                    "symbol": symbol.as_str(),
+                    "to": target,
                     "amount": amount.to_string(),
                 }),
             ));
@@ -2004,53 +1833,53 @@ fn execute_protocol_op(
             if *amount == 0 {
                 return Err(EngineError::Rejected("amount must be > 0".into()));
             }
-            let sym = symbol.as_str();
-            let tok = read_token_w(w, sym)?
+            let tok = read_token_w(w, symbol.as_str())?
                 .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
             if tok.unstake_cooldown_blocks == 0 {
-                return Err(EngineError::Rejected("staking is not enabled for this token".into()));
+                return Err(EngineError::Rejected("staking is disabled for this token".into()));
             }
-            let cur_st = staged_staked(w, &m, sender, sym)?;
-            if cur_st < *amount {
+            let stk = staged_staked(w, &m, sender, symbol.as_str())?;
+            if stk < *amount {
                 return Err(EngineError::Rejected("insufficient staked balance".into()));
             }
-            let cur_cnt = staged_pending_unstake_count(w, &m, sender, sym)?;
+            let cur_cnt = staged_pending_unstake_count(w, &m, sender, symbol.as_str())?;
             if cur_cnt >= MAX_PENDING_UNSTAKES_PER_ACCOUNT_TOKEN {
-                return Err(EngineError::Rejected(
-                    "max 10 concurrent pending unstakes per token reached".into(),
-                ));
+                return Err(EngineError::Rejected("max 10 pending unstakes per token".into()));
             }
-            let bk = balance_key(sender, sym);
-            let unstake_id = read_meta_u64_w(w, "next_unstake_id")?;
-            let unlock_block = block_num.saturating_add(tok.unstake_cooldown_blocks);
-            m.next_unstake_id = Some(unstake_id + 1);
-            m.staked_balances.insert(bk.clone(), cur_st - *amount);
-            let cur_pu = staged_pending_unstake_total(w, &m, sender, sym)?
-                .checked_add(*amount)
+            let uid = read_meta_u64_w(w, "next_unstake_id")?;
+            let unlock_block = block_num
+                .checked_add(tok.unstake_cooldown_blocks)
                 .ok_or(ProtocolError::Overflow)?;
-            m.pending_unstake_totals.insert(bk.clone(), cur_pu);
+            let bk = balance_key(sender, symbol.as_str());
+            m.staked_balances.insert(bk.clone(), stk - *amount);
+            let cur_pend = staged_u128_table(w, &m.pending_unstake_totals, PENDING_UNSTAKE_TOTALS, &bk)?;
+            m.pending_unstake_totals.insert(
+                bk.clone(),
+                cur_pend.checked_add(*amount).ok_or(ProtocolError::Overflow)?,
+            );
             m.account_pending_unstakes.insert(bk, cur_cnt + 1);
-            m.pending_unstakes_unlock_add.insert((unlock_block, unstake_id));
             m.unstakes.insert(
-                unstake_id,
+                uid,
                 UnstakeRecord {
-                    unstake_id,
+                    unstake_id: uid,
                     kind: UnstakeKind::Unstake,
                     account: sender.to_string(),
-                    symbol: sym.to_string(),
+                    symbol: symbol.as_str().to_string(),
                     amount: *amount,
                     created_block: block_num,
                     unlock_block,
                     status: UnstakeStatus::Pending,
                 },
             );
-            sync_staker_index(w, &mut m, sym, sender)?;
+            m.pending_unstakes_unlock_add.insert((unlock_block, uid));
+            m.next_unstake_id = Some(uid + 1);
+            sync_staker_index(w, &mut m, sender, symbol.as_str())?;
             m.events.push((
                 "token.unstake_started".into(),
                 sender.to_string(),
                 serde_json::json!({
-                    "unstake_id": unstake_id,
-                    "symbol": sym,
+                    "unstake_id": uid,
+                    "symbol": symbol.as_str(),
                     "amount": amount.to_string(),
                     "unlock_block": unlock_block,
                 }),
@@ -2059,44 +1888,36 @@ fn execute_protocol_op(
 
         ProtocolOp::TokenCancelUnstake { unstake_id } => {
             let mut rec = read_unstake_w(w, *unstake_id)?
-                .ok_or_else(|| EngineError::Rejected("unstake record not found".into()))?;
+                .ok_or_else(|| EngineError::Rejected("unstake not found".into()))?;
             if rec.account != sender {
                 return Err(EngineError::Rejected("only owner can cancel unstake".into()));
             }
-            if rec.status != UnstakeStatus::Pending {
-                return Err(EngineError::Rejected("unstake is not pending".into()));
-            }
-            if rec.kind != UnstakeKind::Unstake {
-                return Err(EngineError::Rejected(
-                    "undelegate cooldown cannot be cancelled".into(),
-                ));
+            if rec.status != UnstakeStatus::Pending || rec.kind != UnstakeKind::Unstake {
+                return Err(EngineError::Rejected("unstake is not cancellable".into()));
             }
             rec.status = UnstakeStatus::Cancelled;
-            let bk = balance_key(sender, &rec.symbol);
-            let cur_st = staged_staked(w, &m, sender, &rec.symbol)?
-                .checked_add(rec.amount)
-                .ok_or(ProtocolError::Overflow)?;
-            m.staked_balances.insert(bk.clone(), cur_st);
-            let cur_pu = staged_pending_unstake_total(w, &m, sender, &rec.symbol)?;
-            m.pending_unstake_totals
-                .insert(bk.clone(), cur_pu.saturating_sub(rec.amount));
-            let cur_cnt = staged_pending_unstake_count(w, &m, sender, &rec.symbol)?;
-            m.account_pending_unstakes
-                .insert(bk, cur_cnt.saturating_sub(1));
-            m.pending_unstakes_unlock_del
-                .insert((rec.unlock_block, *unstake_id));
-            let sym_clone = rec.symbol.clone();
-            let amt_str = rec.amount.to_string();
+            let amt = rec.amount;
+            let sym = rec.symbol.clone();
+            let unlock_blk = rec.unlock_block;
             m.unstakes.insert(*unstake_id, rec);
-            sync_staker_index(w, &mut m, &sym_clone, sender)?;
+            m.pending_unstakes_unlock_del.insert((unlock_blk, *unstake_id));
+
+            let bk = balance_key(sender, &sym);
+            let cur_pend = staged_u128_table(w, &m.pending_unstake_totals, PENDING_UNSTAKE_TOTALS, &bk)?;
+            m.pending_unstake_totals
+                .insert(bk.clone(), cur_pend.saturating_sub(amt));
+            let cur_cnt = staged_pending_unstake_count(w, &m, sender, &sym)?;
+            m.account_pending_unstakes
+                .insert(bk.clone(), cur_cnt.saturating_sub(1));
+            let stk = staged_staked(w, &m, sender, &sym)?
+                .checked_add(amt)
+                .ok_or(ProtocolError::Overflow)?;
+            m.staked_balances.insert(bk, stk);
+            sync_staker_index(w, &mut m, sender, &sym)?;
             m.events.push((
                 "token.unstake_cancelled".into(),
                 sender.to_string(),
-                serde_json::json!({
-                    "unstake_id": unstake_id,
-                    "symbol": sym_clone,
-                    "amount": amt_str,
-                }),
+                serde_json::json!({ "unstake_id": unstake_id, "symbol": sym, "amount": amt.to_string() }),
             ));
         }
 
@@ -2104,45 +1925,39 @@ fn execute_protocol_op(
             if *amount == 0 {
                 return Err(EngineError::Rejected("amount must be > 0".into()));
             }
-            let sym = symbol.as_str();
-            let to_acct = to.as_str();
-            if to_acct == sender || to_acct == NULL_ACCOUNT {
-                return Err(EngineError::Rejected("invalid delegation recipient".into()));
+            if to.as_str() == sender || to.as_str() == NULL_ACCOUNT {
+                return Err(EngineError::Rejected("invalid delegate target".into()));
             }
-            let tok = read_token_w(w, sym)?
+            let tok = read_token_w(w, symbol.as_str())?
                 .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
             if tok.unstake_cooldown_blocks == 0 {
-                return Err(EngineError::Rejected("staking is not enabled for this token".into()));
+                return Err(EngineError::Rejected("staking is disabled for this token".into()));
             }
-            let cur_st = staged_staked(w, &m, sender, sym)?;
-            if cur_st < *amount {
-                return Err(EngineError::Rejected("insufficient staked balance to delegate".into()));
+            let stk = staged_staked(w, &m, sender, symbol.as_str())?;
+            if stk < *amount {
+                return Err(EngineError::Rejected("insufficient staked balance".into()));
             }
-            m.staked_balances
-                .insert(balance_key(sender, sym), cur_st - *amount);
-            let cur_edge = staged_delegation(w, &m, sender, to_acct, sym)?
-                .checked_add(*amount)
-                .ok_or(ProtocolError::Overflow)?;
+            let sender_bk = balance_key(sender, symbol.as_str());
+            let to_bk = balance_key(to.as_str(), symbol.as_str());
+            let dk = delegation_key(sender, to.as_str(), symbol.as_str());
+
+            m.staked_balances.insert(sender_bk.clone(), stk - *amount);
+            let cur_del = staged_u128_table(w, &m.delegations, DELEGATIONS, &dk)?;
             m.delegations
-                .insert(delegation_key(sender, to_acct, sym), cur_edge);
-            let cur_out = staged_delegated_out(w, &m, sender, sym)?
-                .checked_add(*amount)
-                .ok_or(ProtocolError::Overflow)?;
-            m.delegated_out.insert(balance_key(sender, sym), cur_out);
-            let cur_in = staged_delegated_in(w, &m, to_acct, sym)?
-                .checked_add(*amount)
-                .ok_or(ProtocolError::Overflow)?;
-            m.delegated_in.insert(balance_key(to_acct, sym), cur_in);
-            sync_staker_index(w, &mut m, sym, sender)?;
-            sync_staker_index(w, &mut m, sym, to_acct)?;
+                .insert(dk, cur_del.checked_add(*amount).ok_or(ProtocolError::Overflow)?);
+            let cur_out = staged_u128_table(w, &m.delegated_out, DELEGATED_OUT, &sender_bk)?;
+            m.delegated_out
+                .insert(sender_bk, cur_out.checked_add(*amount).ok_or(ProtocolError::Overflow)?);
+            let cur_in = staged_u128_table(w, &m.delegated_in, DELEGATED_IN, &to_bk)?;
+            m.delegated_in
+                .insert(to_bk, cur_in.checked_add(*amount).ok_or(ProtocolError::Overflow)?);
+
+            sync_staker_index(w, &mut m, sender, symbol.as_str())?;
+            sync_staker_index(w, &mut m, to.as_str(), symbol.as_str())?;
             m.events.push((
                 "token.delegated".into(),
                 sender.to_string(),
-                serde_json::json!({
-                    "symbol": sym,
-                    "to": to_acct,
-                    "amount": amount.to_string(),
-                }),
+                serde_json::json!({ "symbol": symbol.as_str(), "to": to.as_str(), "amount": amount.to_string() }),
             ));
         }
 
@@ -2154,360 +1969,64 @@ fn execute_protocol_op(
             if *amount == 0 {
                 return Err(EngineError::Rejected("amount must be > 0".into()));
             }
-            let sym = symbol.as_str();
-            let from_acct = from.as_str();
-            let tok = read_token_w(w, sym)?
+            let tok = read_token_w(w, symbol.as_str())?
                 .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
-            if tok.unstake_cooldown_blocks == 0 {
-                return Err(EngineError::Rejected("staking is not enabled for this token".into()));
-            }
-            let cur_edge = staged_delegation(w, &m, sender, from_acct, sym)?;
-            if cur_edge < *amount {
+            let dk = delegation_key(sender, from.as_str(), symbol.as_str());
+            let cur_del = staged_u128_table(w, &m.delegations, DELEGATIONS, &dk)?;
+            if cur_del < *amount {
                 return Err(EngineError::Rejected("insufficient delegated amount".into()));
             }
-            let cur_cnt = staged_pending_unstake_count(w, &m, sender, sym)?;
+            let cur_cnt = staged_pending_unstake_count(w, &m, sender, symbol.as_str())?;
             if cur_cnt >= MAX_PENDING_UNSTAKES_PER_ACCOUNT_TOKEN {
-                return Err(EngineError::Rejected(
-                    "max 10 concurrent pending unstakes/undelegates per token reached".into(),
-                ));
+                return Err(EngineError::Rejected("max 10 pending unstakes per token".into()));
             }
-            let bk_sender = balance_key(sender, sym);
-            let unstake_id = read_meta_u64_w(w, "next_unstake_id")?;
-            let unlock_block = block_num.saturating_add(tok.unstake_cooldown_blocks);
-            m.next_unstake_id = Some(unstake_id + 1);
-            m.delegations
-                .insert(delegation_key(sender, from_acct, sym), cur_edge - *amount);
-            let cur_out = staged_delegated_out(w, &m, sender, sym)?;
-            m.delegated_out
-                .insert(bk_sender.clone(), cur_out.saturating_sub(*amount));
-            let cur_in = staged_delegated_in(w, &m, from_acct, sym)?;
-            m.delegated_in
-                .insert(balance_key(from_acct, sym), cur_in.saturating_sub(*amount));
-            let cur_pu = staged_pending_unstake_total(w, &m, sender, sym)?
-                .checked_add(*amount)
+            let uid = read_meta_u64_w(w, "next_unstake_id")?;
+            let unlock_block = block_num
+                .checked_add(tok.unstake_cooldown_blocks)
                 .ok_or(ProtocolError::Overflow)?;
-            m.pending_unstake_totals.insert(bk_sender.clone(), cur_pu);
-            m.account_pending_unstakes.insert(bk_sender, cur_cnt + 1);
-            m.pending_unstakes_unlock_add.insert((unlock_block, unstake_id));
+
+            let sender_bk = balance_key(sender, symbol.as_str());
+            let from_bk = balance_key(from.as_str(), symbol.as_str());
+            m.delegations.insert(dk, cur_del - *amount);
+            let cur_out = staged_u128_table(w, &m.delegated_out, DELEGATED_OUT, &sender_bk)?;
+            m.delegated_out
+                .insert(sender_bk.clone(), cur_out.saturating_sub(*amount));
+            let cur_in = staged_u128_table(w, &m.delegated_in, DELEGATED_IN, &from_bk)?;
+            m.delegated_in
+                .insert(from_bk, cur_in.saturating_sub(*amount));
+
+            let cur_pend = staged_u128_table(w, &m.pending_unstake_totals, PENDING_UNSTAKE_TOTALS, &sender_bk)?;
+            m.pending_unstake_totals.insert(
+                sender_bk.clone(),
+                cur_pend.checked_add(*amount).ok_or(ProtocolError::Overflow)?,
+            );
+            m.account_pending_unstakes.insert(sender_bk, cur_cnt + 1);
             m.unstakes.insert(
-                unstake_id,
+                uid,
                 UnstakeRecord {
-                    unstake_id,
+                    unstake_id: uid,
                     kind: UnstakeKind::Undelegate,
                     account: sender.to_string(),
-                    symbol: sym.to_string(),
+                    symbol: symbol.as_str().to_string(),
                     amount: *amount,
                     created_block: block_num,
                     unlock_block,
                     status: UnstakeStatus::Pending,
                 },
             );
-            sync_staker_index(w, &mut m, sym, sender)?;
-            sync_staker_index(w, &mut m, sym, from_acct)?;
+            m.pending_unstakes_unlock_add.insert((unlock_block, uid));
+            m.next_unstake_id = Some(uid + 1);
+            sync_staker_index(w, &mut m, sender, symbol.as_str())?;
+            sync_staker_index(w, &mut m, from.as_str(), symbol.as_str())?;
             m.events.push((
                 "token.undelegate_started".into(),
                 sender.to_string(),
                 serde_json::json!({
-                    "unstake_id": unstake_id,
-                    "symbol": sym,
-                    "from": from_acct,
+                    "unstake_id": uid,
+                    "symbol": symbol.as_str(),
+                    "from": from.as_str(),
                     "amount": amount.to_string(),
                     "unlock_block": unlock_block,
-                }),
-            ));
-        }
-
-        ProtocolOp::PoolCreate {
-            token_a,
-            token_b,
-            amount_a,
-            amount_b,
-            total_fee_bps,
-        } => {
-            if !ALLOWED_FEE_TIERS.contains(total_fee_bps) {
-                return Err(EngineError::Rejected("fee tier must be 25, 50, or 100 bps".into()));
-            }
-            let (pool_id, canon_a, canon_b, swapped) =
-                PoolId::canonical(token_a, token_b, *total_fee_bps)?;
-            let (amt_a, amt_b) = if swapped {
-                (*amount_b, *amount_a)
-            } else {
-                (*amount_a, *amount_b)
-            };
-            if read_token_w(w, canon_a.as_str())?.is_none()
-                || read_token_w(w, canon_b.as_str())?.is_none()
-            {
-                return Err(EngineError::Rejected("both tokens must exist".into()));
-            }
-            if read_pool_w(w, pool_id.as_str())?.is_some() {
-                return Err(EngineError::Rejected("pool already exists".into()));
-            }
-            let bal_a = staged_balance(w, &m, sender, canon_a.as_str())?;
-            let bal_b = staged_balance(w, &m, sender, canon_b.as_str())?;
-            if bal_a < amt_a || bal_b < amt_b {
-                return Err(EngineError::Rejected("insufficient balance".into()));
-            }
-            let (creator_lp, locked_lp) = compute_initial_lp(amt_a, amt_b)?;
-            let total_lp = creator_lp + locked_lp;
-
-            m.balances
-                .insert(balance_key(sender, canon_a.as_str()), bal_a - amt_a);
-            m.balances
-                .insert(balance_key(sender, canon_b.as_str()), bal_b - amt_b);
-            m.set_lp(pool_id.as_str(), NULL_ACCOUNT, locked_lp);
-            m.set_lp(pool_id.as_str(), sender, creator_lp);
-            m.pools.insert(
-                pool_id.as_str().to_string(),
-                PoolRecord {
-                    pool_id: pool_id.as_str().to_string(),
-                    token_a: canon_a.as_str().to_string(),
-                    token_b: canon_b.as_str().to_string(),
-                    reserve_a: amt_a,
-                    reserve_b: amt_b,
-                    total_lp_shares: total_lp,
-                    total_fee_bps: *total_fee_bps,
-                    cumulative_vol_a: 0,
-                    cumulative_vol_b: 0,
-                    cumulative_lp_fees_a: 0,
-                    cumulative_lp_fees_b: 0,
-                    created_block: block_num,
-                },
-            );
-            m.events.push((
-                "pool.created".into(),
-                sender.to_string(),
-                serde_json::json!({
-                    "pool_id": pool_id.as_str(),
-                    "reserve_a": amt_a.to_string(),
-                    "reserve_b": amt_b.to_string(),
-                    "total_fee_bps": total_fee_bps,
-                    "creator_lp": creator_lp.to_string(),
-                }),
-            ));
-        }
-
-        ProtocolOp::PoolAddLiquidity {
-            pool_id,
-            amount_a_desired,
-            amount_b_desired,
-            min_a,
-            min_b,
-            max_block,
-        } => {
-            if block_num > *max_block {
-                return Err(EngineError::Rejected("deadline expired".into()));
-            }
-            let mut pool = read_pool_w(w, pool_id.as_str())?
-                .ok_or_else(|| EngineError::Rejected("pool not found".into()))?;
-            let res = compute_add_liquidity(
-                pool.reserve_a,
-                pool.reserve_b,
-                pool.total_lp_shares,
-                *amount_a_desired,
-                *amount_b_desired,
-                *min_a,
-                *min_b,
-            )?;
-            let bal_a = staged_balance(w, &m, sender, &pool.token_a)?;
-            let bal_b = staged_balance(w, &m, sender, &pool.token_b)?;
-            if bal_a < res.used_a || bal_b < res.used_b {
-                return Err(EngineError::Rejected("insufficient balance".into()));
-            }
-            let cur_lp = read_lp_w(w, pool_id.as_str(), sender)?;
-            pool.reserve_a = pool
-                .reserve_a
-                .checked_add(res.used_a)
-                .ok_or(ProtocolError::Overflow)?;
-            pool.reserve_b = pool
-                .reserve_b
-                .checked_add(res.used_b)
-                .ok_or(ProtocolError::Overflow)?;
-            pool.total_lp_shares = pool
-                .total_lp_shares
-                .checked_add(res.lp_minted)
-                .ok_or(ProtocolError::Overflow)?;
-
-            m.balances
-                .insert(balance_key(sender, &pool.token_a), bal_a - res.used_a);
-            m.balances
-                .insert(balance_key(sender, &pool.token_b), bal_b - res.used_b);
-            m.set_lp(pool_id.as_str(), sender, cur_lp + res.lp_minted);
-            m.pools.insert(pool.pool_id.clone(), pool);
-            m.events.push((
-                "pool.liquidity_added".into(),
-                sender.to_string(),
-                serde_json::json!({
-                    "pool_id": pool_id.as_str(),
-                    "used_a": res.used_a.to_string(),
-                    "used_b": res.used_b.to_string(),
-                    "lp_minted": res.lp_minted.to_string(),
-                }),
-            ));
-        }
-
-        ProtocolOp::PoolRemoveLiquidity {
-            pool_id,
-            lp_shares,
-            min_a,
-            min_b,
-            max_block,
-        } => {
-            if block_num > *max_block {
-                return Err(EngineError::Rejected("deadline expired".into()));
-            }
-            let mut pool = read_pool_w(w, pool_id.as_str())?
-                .ok_or_else(|| EngineError::Rejected("pool not found".into()))?;
-            let cur_lp = read_lp_w(w, pool_id.as_str(), sender)?;
-            if cur_lp < *lp_shares {
-                return Err(EngineError::Rejected("insufficient lp shares".into()));
-            }
-            let (out_a, out_b) = compute_remove_liquidity(
-                pool.reserve_a,
-                pool.reserve_b,
-                pool.total_lp_shares,
-                *lp_shares,
-                *min_a,
-                *min_b,
-            )?;
-            let bal_a = staged_balance(w, &m, sender, &pool.token_a)?
-                .checked_add(out_a)
-                .ok_or(ProtocolError::Overflow)?;
-            m.balances.insert(balance_key(sender, &pool.token_a), bal_a);
-            let bal_b = staged_balance(w, &m, sender, &pool.token_b)?
-                .checked_add(out_b)
-                .ok_or(ProtocolError::Overflow)?;
-            m.balances.insert(balance_key(sender, &pool.token_b), bal_b);
-
-            pool.reserve_a -= out_a;
-            pool.reserve_b -= out_b;
-            pool.total_lp_shares -= *lp_shares;
-
-            m.set_lp(pool_id.as_str(), sender, cur_lp - *lp_shares);
-            m.pools.insert(pool.pool_id.clone(), pool);
-            m.events.push((
-                "pool.liquidity_removed".into(),
-                sender.to_string(),
-                serde_json::json!({
-                    "pool_id": pool_id.as_str(),
-                    "lp_burned": lp_shares.to_string(),
-                    "out_a": out_a.to_string(),
-                    "out_b": out_b.to_string(),
-                }),
-            ));
-        }
-
-        ProtocolOp::PoolSwap {
-            route,
-            token_in,
-            amount_in,
-            min_out,
-            max_block,
-            fee_to,
-        } => {
-            if block_num > *max_block {
-                return Err(EngineError::Rejected("deadline expired".into()));
-            }
-            if route.is_empty() || route.len() > MAX_SWAP_HOPS {
-                return Err(EngineError::Rejected("route must have 1..=3 hops".into()));
-            }
-            if *amount_in == 0 {
-                return Err(EngineError::Rejected("amount_in must be > 0".into()));
-            }
-            let mut seen = BTreeSet::new();
-            for pid in route {
-                if !seen.insert(pid.as_str()) {
-                    return Err(EngineError::Rejected("duplicate pool in route".into()));
-                }
-            }
-
-            let start_bal = staged_balance(w, &m, sender, token_in.as_str())?;
-            if start_bal < *amount_in {
-                return Err(EngineError::Rejected("insufficient balance".into()));
-            }
-
-            let valid_referrer = fee_to
-                .as_ref()
-                .filter(|f| f.as_str() != sender && f.as_str() != NULL_ACCOUNT);
-
-            let mut cur_token = token_in.as_str().to_string();
-            let mut cur_amt = *amount_in;
-            let mut ref_fee_paid: u128 = 0;
-
-            for (hop_idx, pid) in route.iter().enumerate() {
-                let mut pool = read_pool_w(w, pid.as_str())?
-                    .ok_or_else(|| EngineError::Rejected("pool not found".into()))?;
-                let a_to_b = if pool.token_a == cur_token {
-                    true
-                } else if pool.token_b == cur_token {
-                    false
-                } else {
-                    return Err(EngineError::Rejected("token not in pool".into()));
-                };
-                let (res_in, res_out) = if a_to_b {
-                    (pool.reserve_a, pool.reserve_b)
-                } else {
-                    (pool.reserve_b, pool.reserve_a)
-                };
-                let take_ref = hop_idx == 0 && valid_referrer.is_some();
-                let hop = compute_swap_hop(res_in, res_out, cur_amt, pool.total_fee_bps, take_ref)?;
-
-                if a_to_b {
-                    pool.reserve_a = hop.new_reserve_in;
-                    pool.reserve_b = hop.new_reserve_out;
-                    pool.cumulative_vol_a = pool.cumulative_vol_a.saturating_add(cur_amt);
-                    pool.cumulative_lp_fees_a =
-                        pool.cumulative_lp_fees_a.saturating_add(hop.lp_fee);
-                    cur_token = pool.token_b.clone();
-                } else {
-                    pool.reserve_b = hop.new_reserve_in;
-                    pool.reserve_a = hop.new_reserve_out;
-                    pool.cumulative_vol_b = pool.cumulative_vol_b.saturating_add(cur_amt);
-                    pool.cumulative_lp_fees_b =
-                        pool.cumulative_lp_fees_b.saturating_add(hop.lp_fee);
-                    cur_token = pool.token_a.clone();
-                }
-                if hop_idx == 0 {
-                    ref_fee_paid = hop.referrer_fee;
-                }
-                cur_amt = hop.amount_out;
-                m.pools.insert(pool.pool_id.clone(), pool);
-            }
-
-            if cur_amt < *min_out {
-                return Err(EngineError::Rejected("slippage exceeded".into()));
-            }
-            if cur_token == token_in.as_str() {
-                return Err(EngineError::Rejected("round-trip swap to same token".into()));
-            }
-
-            m.balances
-                .insert(balance_key(sender, token_in.as_str()), start_bal - *amount_in);
-            let out_bal = staged_balance(w, &m, sender, &cur_token)?
-                .checked_add(cur_amt)
-                .ok_or(ProtocolError::Overflow)?;
-            m.balances.insert(balance_key(sender, &cur_token), out_bal);
-
-            if let (Some(ref_acct), fee) = (valid_referrer, ref_fee_paid) {
-                if fee > 0 {
-                    let ref_bal = staged_balance(w, &m, ref_acct.as_str(), token_in.as_str())?
-                        .checked_add(fee)
-                        .ok_or(ProtocolError::Overflow)?;
-                    m.balances
-                        .insert(balance_key(ref_acct.as_str(), token_in.as_str()), ref_bal);
-                }
-            }
-
-            m.events.push((
-                "pool.swapped".into(),
-                sender.to_string(),
-                serde_json::json!({
-                    "route": route.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
-                    "token_in": token_in.as_str(),
-                    "token_out": cur_token,
-                    "amount_in": amount_in.to_string(),
-                    "amount_out": cur_amt.to_string(),
-                    "fee_to": valid_referrer.map(|f| f.as_str()),
-                    "referrer_fee": ref_fee_paid.to_string(),
                 }),
             ));
         }
@@ -2515,53 +2034,42 @@ fn execute_protocol_op(
         ProtocolOp::OrderCreate {
             token,
             sell_amount,
-            want_asset,
-            want_amount,
-            min_fill_l1,
+            want_hive,
+            min_fill_hive,
             expiry_block,
         } => {
-            if *sell_amount == 0 || *want_amount == 0 {
-                return Err(EngineError::Rejected("amounts must be > 0".into()));
-            }
-            if *expiry_block < block_num.saturating_add(MIN_ORDER_TTL_BLOCKS)
-                || expiry_block.saturating_sub(block_num) > MAX_ORDER_TTL_BLOCKS
-            {
+            if *sell_amount == 0 || *want_hive < DEFAULT_MIN_FILL_HIVE {
                 return Err(EngineError::Rejected(
-                    "expiry_block out of valid TTL range (60..=864000 blocks)".into(),
-                ));
-            }
-            let min_fill = min_fill_l1.unwrap_or(DEFAULT_MIN_FILL_L1);
-            if min_fill < DEFAULT_MIN_FILL_L1 || min_fill > *want_amount {
-                return Err(EngineError::Rejected(
-                    "min_fill_l1 must be >= 1.000 and <= want_amount".into(),
-                ));
-            }
-            // Guarantee the order is actually fillable at min_fill_l1 (non-zero token output).
-            if compute_order_token_amount(min_fill, *sell_amount, *want_amount).is_err() {
-                return Err(EngineError::Rejected(
-                    "order ratio yields zero tokens at min_fill_l1".into(),
-                ));
-            }
-            let open_cnt = staged_open_order_count(w, &m, sender)?;
-            if open_cnt >= MAX_OPEN_ORDERS_PER_ACCOUNT {
-                return Err(EngineError::Rejected(
-                    "account open order limit reached (max 50)".into(),
+                    "order requires sell_amount > 0 and want_hive >= 1.000 HIVE".into(),
                 ));
             }
             if read_token_w(w, token.as_str())?.is_none() {
                 return Err(EngineError::Rejected("token not found".into()));
             }
+            let min_fill = min_fill_hive.unwrap_or(DEFAULT_MIN_FILL_HIVE);
+            if min_fill < DEFAULT_MIN_FILL_HIVE || min_fill > *want_hive {
+                return Err(EngineError::Rejected(
+                    "min_fill_hive must be 1.000 HIVE..=want_hive".into(),
+                ));
+            }
+            let ttl = expiry_block.saturating_sub(block_num);
+            if !(MIN_ORDER_TTL_BLOCKS..=MAX_ORDER_TTL_BLOCKS).contains(&ttl) {
+                return Err(EngineError::Rejected(
+                    "order expiry must be 60..=864000 blocks ahead".into(),
+                ));
+            }
+            let open_cnt = staged_open_order_count(w, &m, sender)?;
+            if open_cnt >= MAX_OPEN_ORDERS_PER_ACCOUNT {
+                return Err(EngineError::Rejected("max 50 open orders per account".into()));
+            }
             let bal = staged_balance(w, &m, sender, token.as_str())?;
             if bal < *sell_amount {
                 return Err(EngineError::Rejected("insufficient balance".into()));
             }
+
             let order_id = read_meta_u64_w(w, "next_order_id")?;
-            m.next_order_id = Some(order_id + 1);
             m.balances
                 .insert(balance_key(sender, token.as_str()), bal - *sell_amount);
-            m.account_open_orders
-                .insert(sender.to_string(), open_cnt + 1);
-            m.open_orders_expiry_add.insert((*expiry_block, order_id));
             m.orders.insert(
                 order_id,
                 OrderRecord {
@@ -2571,14 +2079,17 @@ fn execute_protocol_op(
                     sell_total: *sell_amount,
                     sell_available: *sell_amount,
                     sell_claimed: 0,
-                    want_asset: *want_asset,
-                    want_total: *want_amount,
-                    min_fill_l1: min_fill,
+                    want_hive: *want_hive,
+                    min_fill_hive: min_fill,
                     created_block: block_num,
                     expiry_block: *expiry_block,
                     status: OrderStatus::Open,
                 },
             );
+            m.open_orders_expiry_add.insert((*expiry_block, order_id));
+            m.account_open_orders
+                .insert(sender.to_string(), open_cnt + 1);
+            m.next_order_id = Some(order_id + 1);
             m.events.push((
                 "order.created".into(),
                 sender.to_string(),
@@ -2586,8 +2097,7 @@ fn execute_protocol_op(
                     "order_id": order_id,
                     "token": token.as_str(),
                     "sell_amount": sell_amount.to_string(),
-                    "want_asset": want_asset,
-                    "want_amount": want_amount.to_string(),
+                    "want_hive": want_hive.to_string(),
                 }),
             ));
         }
@@ -2626,18 +2136,122 @@ fn execute_protocol_op(
             ));
         }
 
-        ProtocolOp::NodeAnnounce { .. } | ProtocolOp::NodeRemove => {
-            // Handled as a non-consensus directory hook in apply_block.
+        ProtocolOp::IntentSell {
+            token,
+            sell_amount,
+            min_hive,
+            solver,
+            expiry_block,
+            fee_to,
+        } => {
+            if *sell_amount == 0 || *min_hive < MIN_INTENT_HIVE_RAW {
+                return Err(EngineError::Rejected(
+                    "intent requires sell_amount > 0 and min_hive >= 0.100 HIVE".into(),
+                ));
+            }
+            if solver.as_str() == sender || solver.as_str() == NULL_ACCOUNT {
+                return Err(EngineError::Rejected("invalid designated solver account".into()));
+            }
+            if read_token_w(w, token.as_str())?.is_none() {
+                return Err(EngineError::Rejected("token not found".into()));
+            }
+            let ttl = expiry_block.saturating_sub(block_num);
+            if !(MIN_INTENT_TTL_BLOCKS..=MAX_INTENT_TTL_BLOCKS).contains(&ttl) {
+                return Err(EngineError::Rejected(
+                    "intent expiry must be 5..=120 blocks ahead".into(),
+                ));
+            }
+            let open_cnt = staged_open_intent_count(w, &m, sender)?;
+            if open_cnt >= MAX_OPEN_INTENTS_PER_ACCOUNT {
+                return Err(EngineError::Rejected("max 10 open sell intents per account".into()));
+            }
+            let bal = staged_balance(w, &m, sender, token.as_str())?;
+            if bal < *sell_amount {
+                return Err(EngineError::Rejected("insufficient balance".into()));
+            }
+            let valid_fee_to = fee_to.as_ref().and_then(|f| {
+                let s = f.as_str();
+                if s != sender && s != solver.as_str() && s != NULL_ACCOUNT {
+                    Some(s.to_string())
+                } else {
+                    None
+                }
+            });
+
+            let intent_id = read_meta_u64_w(w, "next_intent_id")?;
+            m.balances
+                .insert(balance_key(sender, token.as_str()), bal - *sell_amount);
+            m.intents.insert(
+                intent_id,
+                IntentRecord {
+                    intent_id,
+                    seller: sender.to_string(),
+                    token: token.as_str().to_string(),
+                    sell_amount: *sell_amount,
+                    min_hive: *min_hive,
+                    solver: solver.as_str().to_string(),
+                    fee_to: valid_fee_to,
+                    created_block: block_num,
+                    expiry_block: *expiry_block,
+                    status: IntentStatus::Open,
+                },
+            );
+            m.open_intents_expiry_add.insert((*expiry_block, intent_id));
+            m.account_open_intents
+                .insert(sender.to_string(), open_cnt + 1);
+            m.next_intent_id = Some(intent_id + 1);
+            m.events.push((
+                "intent.created".into(),
+                sender.to_string(),
+                serde_json::json!({
+                    "intent_id": intent_id,
+                    "token": token.as_str(),
+                    "sell_amount": sell_amount.to_string(),
+                    "min_hive": min_hive.to_string(),
+                    "solver": solver.as_str(),
+                }),
+            ));
         }
+
+        ProtocolOp::IntentCancel { intent_id } => {
+            let mut intent = read_intent_w(w, *intent_id)?
+                .ok_or_else(|| EngineError::Rejected("intent not found".into()))?;
+            if intent.seller != sender {
+                return Err(EngineError::Rejected("only seller can cancel intent".into()));
+            }
+            if intent.status != IntentStatus::Open {
+                return Err(EngineError::Rejected("intent is not open".into()));
+            }
+            let refund = intent.sell_amount;
+            let token = intent.token.clone();
+            intent.status = IntentStatus::Cancelled;
+            m.open_intents_expiry_del
+                .insert((intent.expiry_block, *intent_id));
+            let open_cnt = staged_open_intent_count(w, &m, sender)?;
+            m.account_open_intents
+                .insert(sender.to_string(), open_cnt.saturating_sub(1));
+            let bal = staged_balance(w, &m, sender, &token)?
+                .checked_add(refund)
+                .ok_or(ProtocolError::Overflow)?;
+            m.balances.insert(balance_key(sender, &token), bal);
+            m.intents.insert(*intent_id, intent);
+            m.events.push((
+                "intent.cancelled".into(),
+                sender.to_string(),
+                serde_json::json!({ "intent_id": intent_id, "refunded": refund.to_string() }),
+            ));
+        }
+
+        ProtocolOp::NodeAnnounce { .. }
+        | ProtocolOp::NodeRemove
+        | ProtocolOp::SolverAnnounce { .. }
+        | ProtocolOp::SolverRemove => {}
     }
 
     Ok(m)
 }
 
-const NODE_UPDATE_COOLDOWN_BLOCKS: u64 = 20;
-const MAX_ANNOUNCED_NODES: usize = 500;
-
-fn execute_node_directory_op(
+fn execute_directory_op(
     w: &WriteTransaction,
     block_num: u64,
     tx_id: &str,
@@ -2645,6 +2259,13 @@ fn execute_node_directory_op(
     parsed: &ParsedCustomJson,
 ) -> Result<Vec<u64>, EngineError> {
     let sender = parsed.sender.as_str();
+    let clean_opt = |o: &Option<String>| {
+        o.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
     let (ev_kind, ev_details) = match &parsed.op {
         ProtocolOp::NodeAnnounce {
             url,
@@ -2653,8 +2274,8 @@ fn execute_node_directory_op(
             archive,
             contact,
         } => {
-            let mut nodes = w.open_table(NODES)?;
-            let existing = match nodes.get(sender)? {
+            let mut tbl = w.open_table(NODES)?;
+            let existing = match tbl.get(sender)? {
                 Some(v) => Some(
                     serde_json::from_slice::<NodeRecord>(v.value())
                         .map_err(|e| EngineError::Storage(e.to_string()))?,
@@ -2662,25 +2283,14 @@ fn execute_node_directory_op(
                 None => None,
             };
             if let Some(prev) = &existing {
-                if block_num < prev.updated_block.saturating_add(NODE_UPDATE_COOLDOWN_BLOCKS) {
+                if block_num < prev.updated_block.saturating_add(DIR_UPDATE_COOLDOWN_BLOCKS) {
                     return Err(EngineError::Rejected(
-                        "node.announce cooldown: wait 20 blocks (~60s) between updates".into(),
+                        "node.announce cooldown: wait 20 blocks between updates".into(),
                     ));
                 }
-            } else {
-                let count = nodes.len()? as usize;
-                if count >= MAX_ANNOUNCED_NODES {
-                    return Err(EngineError::Rejected(
-                        "public node directory is at capacity".into(),
-                    ));
-                }
+            } else if tbl.len()? as usize >= MAX_DIRECTORY_ENTRIES {
+                return Err(EngineError::Rejected("public node directory full".into()));
             }
-            let clean_opt = |o: &Option<String>| {
-                o.as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            };
             let rec = NodeRecord {
                 account: sender.to_string(),
                 url: url.clone(),
@@ -2693,29 +2303,74 @@ fn execute_node_directory_op(
             };
             let bytes =
                 serde_json::to_vec(&rec).map_err(|e| EngineError::Storage(e.to_string()))?;
-            nodes.insert(sender, bytes.as_slice())?;
+            tbl.insert(sender, bytes.as_slice())?;
             (
                 "node.announced".to_string(),
-                serde_json::json!({
-                    "url": rec.url,
-                    "label": rec.label,
-                    "region": rec.region,
-                    "archive": rec.archive,
-                }),
+                serde_json::json!({ "url": rec.url, "label": rec.label, "archive": rec.archive }),
             )
         }
         ProtocolOp::NodeRemove => {
-            let mut nodes = w.open_table(NODES)?;
-            let existed = nodes.remove(sender)?.is_some();
-            if !existed {
-                return Err(EngineError::Rejected(
-                    "no announced node found for account".into(),
-                ));
+            let mut tbl = w.open_table(NODES)?;
+            if tbl.remove(sender)?.is_none() {
+                return Err(EngineError::Rejected("no announced node found".into()));
             }
+            ("node.removed".to_string(), serde_json::json!({ "account": sender }))
+        }
+        ProtocolOp::SolverAnnounce {
+            url,
+            tokens,
+            label,
+            spread_bps,
+            contact,
+        } => {
+            let mut tbl = w.open_table(SOLVERS)?;
+            let existing = match tbl.get(sender)? {
+                Some(v) => Some(
+                    serde_json::from_slice::<SolverRecord>(v.value())
+                        .map_err(|e| EngineError::Storage(e.to_string()))?,
+                ),
+                None => None,
+            };
+            if let Some(prev) = &existing {
+                if block_num < prev.updated_block.saturating_add(DIR_UPDATE_COOLDOWN_BLOCKS) {
+                    return Err(EngineError::Rejected(
+                        "solver.announce cooldown: wait 20 blocks between updates".into(),
+                    ));
+                }
+            } else if tbl.len()? as usize >= MAX_DIRECTORY_ENTRIES {
+                return Err(EngineError::Rejected("public solver directory full".into()));
+            }
+            let mut uniq_tokens: Vec<String> = tokens
+                .iter()
+                .map(|s| s.as_str().to_string())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            uniq_tokens.sort();
+            let rec = SolverRecord {
+                account: sender.to_string(),
+                url: url.clone(),
+                tokens: uniq_tokens,
+                label: clean_opt(label),
+                spread_bps: *spread_bps,
+                contact: clean_opt(contact),
+                announced_block: existing.as_ref().map(|e| e.announced_block).unwrap_or(block_num),
+                updated_block: block_num,
+            };
+            let bytes =
+                serde_json::to_vec(&rec).map_err(|e| EngineError::Storage(e.to_string()))?;
+            tbl.insert(sender, bytes.as_slice())?;
             (
-                "node.removed".to_string(),
-                serde_json::json!({ "account": sender }),
+                "solver.announced".to_string(),
+                serde_json::json!({ "url": rec.url, "tokens": rec.tokens, "label": rec.label }),
             )
+        }
+        ProtocolOp::SolverRemove => {
+            let mut tbl = w.open_table(SOLVERS)?;
+            if tbl.remove(sender)?.is_none() {
+                return Err(EngineError::Rejected("no announced solver found".into()));
+            }
+            ("solver.removed".to_string(), serde_json::json!({ "account": sender }))
         }
         _ => return Ok(vec![]),
     };
@@ -2743,392 +2398,303 @@ fn execute_node_directory_op(
 }
 
 // ---------------------------------------------------------------------------
-// Native Hive L1 Transfer Triggers
+// Native Hive L1 HIVE Transfer Triggers
 // ---------------------------------------------------------------------------
 
 fn execute_l1_transfer(
     w: &WriteTransaction,
     block_num: u64,
     tr: &L1TransferOp,
-) -> Result<Option<(String, OpMutations)>, EngineError> {
+) -> Result<Option<(String, OpMutations, Option<SettledTrade>)>, EngineError> {
+    // HiveDEX settles strictly in native L1 HIVE.
+    if tr.asset != L1Asset::Hive {
+        return Ok(None);
+    }
+    let Some(action) = parse_l1_memo(&tr.memo) else {
+        return Ok(None);
+    };
+
     let mut m = OpMutations::default();
-    let mut matched_kind: Option<String> = None;
 
-    let from_vak = vault_account_key(&tr.from, tr.asset.as_str());
-    let to_vak = vault_account_key(&tr.to, tr.asset.as_str());
-    let from_vault_sym = read_vault_symbol_by_account_w(w, &from_vak)?;
-    let to_vault_sym = read_vault_symbol_by_account_w(w, &to_vak)?;
-    let memo_action = parse_l1_memo(&tr.memo);
-
-    // 1. Track L1 outflow from any registered vault (HARDENED H-4: independent of to_vak + verifies tr.to == wrec.account).
-    if let Some(vault_sym) = &from_vault_sym {
-        let mut vault = read_vault_w(w, vault_sym)?
-            .ok_or_else(|| EngineError::Storage("missing vault".into()))?;
-        vault.tracked_l1_balance = vault.tracked_l1_balance.saturating_sub(tr.amount_raw);
-
-        let mut fulfilled = false;
-        if let Some(L1MemoAction::VaultWithdrawFulfilled { burn_id }) = memo_action {
-            if let Some(mut wrec) = read_withdrawal_w(w, burn_id)? {
-                if wrec.status == WithdrawalStatus::Pending
-                    && wrec.symbol == *vault_sym
-                    && wrec.account == tr.to
-                    && wrec.net_l1_amount == tr.amount_raw
-                {
-                    wrec.status = WithdrawalStatus::Fulfilled;
-                    wrec.fulfilled_block = Some(block_num);
-                    vault.pending_withdrawals_total = vault
-                        .pending_withdrawals_total
-                        .saturating_sub(wrec.net_l1_amount);
-                    vault.pending_withdrawals_count =
-                        vault.pending_withdrawals_count.saturating_sub(1);
-                    vault.fulfilled_count += 1;
-                    vault.total_payout_blocks = vault
-                        .total_payout_blocks
-                        .saturating_add(block_num.saturating_sub(wrec.created_block));
-                    m.withdrawals.insert(burn_id, wrec);
-                    m.events.push((
-                        "vault.withdrawal_fulfilled".into(),
-                        tr.from.clone(),
-                        serde_json::json!({
-                            "burn_id": burn_id,
-                            "symbol": vault_sym,
-                            "to": tr.to,
-                            "amount": tr.amount_raw.to_string(),
-                        }),
-                    ));
-                    fulfilled = true;
-                }
+    match action {
+        L1MemoAction::ReserveSymbol { symbol } => {
+            if tr.to != TOKEN_CREATE_FEE_ACCOUNT || tr.amount_raw < SYMBOL_RESERVE_HIVE_RAW {
+                return Ok(None);
             }
-        }
-        if !fulfilled {
-            m.events.push((
-                "vault.l1_outflow".into(),
-                tr.from.clone(),
-                serde_json::json!({
-                    "symbol": vault_sym,
-                    "to": tr.to,
-                    "amount": tr.amount_raw.to_string(),
-                }),
-            ));
-        }
-        m.vaults.insert(vault_sym.clone(), vault);
-        matched_kind = Some("vault.outflow".into());
-    }
-
-    // 2. Track L1 inflow to any registered vault (independent of from_vak so vault-to-vault stays accurate!).
-    if let Some(vault_sym) = &to_vault_sym {
-        let mut vault = match m.vaults.get(vault_sym).cloned() {
-            Some(v) => v,
-            None => read_vault_w(w, vault_sym)?
-                .ok_or_else(|| EngineError::Storage("missing vault".into()))?,
-        };
-        vault.tracked_l1_balance = vault
-            .tracked_l1_balance
-            .checked_add(tr.amount_raw)
-            .ok_or(ProtocolError::Overflow)?;
-
-        match &memo_action {
-            Some(L1MemoAction::VaultRefill) => {
-                m.vaults.insert(vault_sym.clone(), vault);
-                m.events.push((
-                    "vault.refilled".into(),
-                    tr.from.clone(),
-                    serde_json::json!({
-                        "symbol": vault_sym,
-                        "amount": tr.amount_raw.to_string(),
-                    }),
-                ));
-                matched_kind = Some("vault.refill".into());
-            }
-            Some(L1MemoAction::VaultPegIn { recipient }) => {
-                let mut tok = read_token_w(w, vault_sym)?
-                    .ok_or_else(|| EngineError::Storage("missing vault token".into()))?;
-                let new_supply = tok
-                    .supply
-                    .checked_add(tr.amount_raw)
-                    .ok_or(ProtocolError::Overflow)?;
-                if new_supply <= tok.max_supply {
-                    let target = recipient
-                        .as_ref()
-                        .map(|r| r.as_str())
-                        .unwrap_or(tr.from.as_str());
-                    let cur_bal = staged_balance(w, &m, target, vault_sym)?
-                        .checked_add(tr.amount_raw)
-                        .ok_or(ProtocolError::Overflow)?;
-                    tok.supply = new_supply;
-                    m.tokens.insert(vault_sym.clone(), tok);
-                    m.balances.insert(balance_key(target, vault_sym), cur_bal);
-                    m.events.push((
-                        "vault.pegged_in".into(),
-                        tr.from.clone(),
-                        serde_json::json!({
-                            "symbol": vault_sym,
-                            "recipient": target,
-                            "amount": tr.amount_raw.to_string(),
-                        }),
-                    ));
-                } else {
-                    m.events.push((
-                        "vault.peg_in_rejected".into(),
-                        tr.from.clone(),
-                        serde_json::json!({
-                            "symbol": vault_sym,
-                            "amount": tr.amount_raw.to_string(),
-                            "reason": "max_supply_exceeded",
-                        }),
-                    ));
-                }
-                m.vaults.insert(vault_sym.clone(), vault);
-                matched_kind = Some("vault.peg_in".into());
-            }
-            // Non-vault protocol memos targeting a vault account still count toward L1 reserves,
-            // AND continue into step 3 below so reserve/claim/fill can NEVER be shadowed!
-            Some(L1MemoAction::ReserveSymbol { .. })
-            | Some(L1MemoAction::ClaimOrder { .. })
-            | Some(L1MemoAction::FillClaim { .. }) => {
-                m.vaults.insert(vault_sym.clone(), vault);
-            }
-            _ => {
-                m.vaults.insert(vault_sym.clone(), vault);
-                m.events.push((
-                    "vault.unmatched_deposit".into(),
-                    tr.from.clone(),
-                    serde_json::json!({
-                        "symbol": vault_sym,
-                        "amount": tr.amount_raw.to_string(),
-                    }),
-                ));
-                matched_kind = Some("vault.unmatched_deposit".into());
-            }
-        }
-    }
-
-    // 3. Process explicit protocol L1 memo triggers (reserve, claim, fill).
-    match memo_action {
-        Some(L1MemoAction::ReserveSymbol { symbol }) => {
-            if tr.asset != L1Asset::Hive {
-                return Err(EngineError::Rejected("symbol reservation must be paid in HIVE".into()));
-            }
-            if tr.to != TOKEN_CREATE_FEE_ACCOUNT {
-                return Err(EngineError::Rejected(
-                    "symbol reservation must be paid to @hive-swap-fees".into(),
-                ));
-            }
-            if tr.amount_raw < SYMBOL_RESERVE_HIVE_RAW {
-                return Err(EngineError::Rejected(
-                    "symbol reservation requires >= 1.000 HIVE".into(),
-                ));
-            }
-            let sym = symbol.as_str();
-            if read_token_w(w, sym)?.is_some() {
+            if read_token_w(w, symbol.as_str())?.is_some() {
                 return Err(EngineError::Rejected("symbol already exists".into()));
             }
-            if let Some(existing) = read_reservation_w(w, sym)? {
+            if let Some(existing) = read_reservation_w(w, symbol.as_str())? {
                 if existing.expires_block >= block_num {
-                    return Err(EngineError::Rejected("symbol already reserved".into()));
+                    return Err(EngineError::Rejected("symbol reservation already active".into()));
                 }
             }
+            let expires_block = block_num + RESERVATION_TTL_BLOCKS;
             m.reservations_set.insert(
-                sym.to_string(),
+                symbol.as_str().to_string(),
                 ReservationRecord {
-                    symbol: sym.to_string(),
+                    symbol: symbol.as_str().to_string(),
                     reserver: tr.from.clone(),
                     paid_to: tr.to.clone(),
                     paid_hive_raw: tr.amount_raw,
                     reserved_block: block_num,
-                    expires_block: block_num + RESERVATION_TTL_BLOCKS,
+                    expires_block,
                 },
             );
             m.events.push((
                 "token.reserved".into(),
                 tr.from.clone(),
                 serde_json::json!({
-                    "symbol": sym,
-                    "paid_to": tr.to,
-                    "paid_hive_raw": tr.amount_raw.to_string(),
-                    "expires_block": block_num + RESERVATION_TTL_BLOCKS,
+                    "symbol": symbol.as_str(),
+                    "paid_hive": tr.amount_raw.to_string(),
+                    "expires_block": expires_block,
                 }),
             ));
-            return Ok(Some(("l1.reserve".into(), m)));
+            Ok(Some(("l1.reserve_symbol".into(), m, None)))
         }
 
-        Some(L1MemoAction::ClaimOrder {
+        L1MemoAction::ClaimOrder {
             order_id,
-            l1_amount,
+            hive_amount,
             fee_to,
-        }) => {
-            let required_fee = compute_required_claim_burn(l1_amount)?;
-            if tr.to != TOKEN_CREATE_FEE_ACCOUNT || tr.amount_raw < required_fee {
-                return Err(EngineError::Rejected(
-                    "claim lock fee must be >= required anti-griefing minimum to @hive-swap-fees".into(),
-                ));
+        } => {
+            if tr.to != TOKEN_CREATE_FEE_ACCOUNT {
+                return Ok(None);
             }
             let mut order = read_order_w(w, order_id)?
                 .ok_or_else(|| EngineError::Rejected("order not found".into()))?;
-            if order.status != OrderStatus::Open
-                || order.expiry_block.saturating_sub(block_num) < MIN_CLAIM_REMAINING_ORDER_BLOCKS
-            {
-                return Err(EngineError::Rejected(
-                    "order not open or too close to expiry".into(),
-                ));
+            if order.status != OrderStatus::Open {
+                return Err(EngineError::Rejected("order is not open".into()));
+            }
+            if order.expiry_block < block_num.saturating_add(MIN_CLAIM_REMAINING_ORDER_BLOCKS) {
+                return Err(EngineError::Rejected("order too close to expiry to claim".into()));
             }
             if tr.from == order.seller {
-                return Err(EngineError::Rejected("cannot claim own order".into()));
+                return Err(EngineError::Rejected("seller cannot claim own order".into()));
             }
-            if l1_amount == 0 || l1_amount > order.want_total {
-                return Err(EngineError::Rejected("claim l1_amount out of bounds".into()));
+            let min_req = required_claim_burn(hive_amount)?;
+            if tr.amount_raw < min_req {
+                return Err(EngineError::Rejected("insufficient HIVE claim-lock fee".into()));
             }
-            let token_amount =
-                compute_order_token_amount(l1_amount, order.sell_total, order.want_total)?;
-            if token_amount > order.sell_available {
-                return Err(EngineError::Rejected("insufficient available tokens on order".into()));
+            let max_rem_hive = order
+                .sell_available
+                .checked_mul(order.want_hive)
+                .map(|p| p / order.sell_total)
+                .unwrap_or(0);
+            if hive_amount == 0 || hive_amount > max_rem_hive {
+                return Err(EngineError::Rejected("hive_amount exceeds remaining order".into()));
+            }
+            if hive_amount < order.min_fill_hive && hive_amount < max_rem_hive {
+                return Err(EngineError::Rejected("hive_amount below order min_fill_hive".into()));
             }
 
-            // Allow exact final sweep of remaining tokens even if below min_fill_l1;
-            // otherwise require l1_amount >= min_fill_l1 AND prevent stranding dust below min_fill_l1.
-            let remaining_after = order.sell_available - token_amount;
-            if remaining_after > 0 {
-                if l1_amount < order.min_fill_l1 {
-                    return Err(EngineError::Rejected("below order min_fill_l1".into()));
-                }
-                let min_fill_tokens =
-                    compute_order_token_amount(order.min_fill_l1, order.sell_total, order.want_total)?;
-                if remaining_after < min_fill_tokens {
-                    return Err(EngineError::Rejected(
-                        "partial claim would strand dust below min_fill_l1".into(),
-                    ));
-                }
+            let tok_amt = compute_order_token_amount(hive_amount, order.sell_total, order.want_hive)?;
+            if tok_amt == 0 || tok_amt > order.sell_available {
+                return Err(EngineError::Rejected("invalid claim token amount".into()));
             }
 
             let claim_id = read_meta_u64_w(w, "next_claim_id")?;
-            m.next_claim_id = Some(claim_id + 1);
-            order.sell_available = remaining_after;
-            order.sell_claimed += token_amount;
-
-            let valid_fee_to = fee_to
-                .filter(|f| {
-                    f.as_str() != tr.from
-                        && f.as_str() != order.seller
-                        && f.as_str() != NULL_ACCOUNT
-                })
-                .map(|f| f.as_str().to_string());
-
-            let expires_block = (block_num + CLAIM_WINDOW_BLOCKS).min(order.expiry_block);
-            let claim = ClaimRecord {
-                claim_id,
-                order_id,
-                buyer: tr.from.clone(),
-                seller: order.seller.clone(),
-                token: order.token.clone(),
-                token_amount,
-                want_asset: order.want_asset,
-                expected_l1_amount: l1_amount,
-                fee_to: valid_fee_to,
-                created_block: block_num,
-                expires_block,
-                status: ClaimStatus::Active,
-            };
+            let expires_block = block_num + CLAIM_WINDOW_BLOCKS;
+            order.sell_available -= tok_amt;
+            order.sell_claimed = order
+                .sell_claimed
+                .checked_add(tok_amt)
+                .ok_or(ProtocolError::Overflow)?;
+            let token_sym = order.token.clone();
+            let seller = order.seller.clone();
             m.orders.insert(order_id, order);
-            m.claims.insert(claim_id, claim.clone());
+
+            let valid_fee_to = fee_to.and_then(|f| {
+                let s = f.as_str();
+                if s != tr.from && s != seller && s != NULL_ACCOUNT {
+                    Some(s.to_string())
+                } else {
+                    None
+                }
+            });
+            m.claims.insert(
+                claim_id,
+                ClaimRecord {
+                    claim_id,
+                    order_id,
+                    buyer: tr.from.clone(),
+                    seller: seller.clone(),
+                    token: token_sym.clone(),
+                    token_amount: tok_amt,
+                    expected_hive: hive_amount,
+                    fee_to: valid_fee_to,
+                    created_block: block_num,
+                    expires_block,
+                    status: ClaimStatus::Active,
+                },
+            );
             m.active_claims_expiry_add.insert((expires_block, claim_id));
+            m.next_claim_id = Some(claim_id + 1);
             m.events.push((
                 "order.claimed".into(),
                 tr.from.clone(),
                 serde_json::json!({
                     "claim_id": claim_id,
                     "order_id": order_id,
-                    "token_amount": token_amount.to_string(),
-                    "expected_l1_amount": l1_amount.to_string(),
-                    "expires_block": claim.expires_block,
+                    "token": token_sym,
+                    "token_amount": tok_amt.to_string(),
+                    "expected_hive": hive_amount.to_string(),
+                    "expires_block": expires_block,
                 }),
             ));
-            return Ok(Some(("l1.claim".into(), m)));
+            Ok(Some(("l1.claim_order".into(), m, None)))
         }
 
-        Some(L1MemoAction::FillClaim { claim_id }) => {
+        L1MemoAction::FillClaim { claim_id } => {
             let mut claim = read_claim_w(w, claim_id)?
                 .ok_or_else(|| EngineError::Rejected("claim not found".into()))?;
-            if claim.status != ClaimStatus::Active || claim.expires_block < block_num {
+            if claim.status != ClaimStatus::Active || block_num > claim.expires_block {
                 return Err(EngineError::Rejected("claim is not active".into()));
             }
             if tr.from != claim.buyer
                 || tr.to != claim.seller
-                || tr.asset != claim.want_asset
-                || tr.amount_raw != claim.expected_l1_amount
+                || tr.amount_raw != claim.expected_hive
             {
-                return Err(EngineError::Rejected(
-                    "L1 transfer does not match claim buyer/seller/asset/amount".into(),
-                ));
+                return Err(EngineError::Rejected("L1 HIVE transfer does not match claim".into()));
             }
 
-            let mut order = read_order_w(w, claim.order_id)?
-                .ok_or_else(|| EngineError::Storage("missing parent order".into()))?;
             claim.status = ClaimStatus::Filled;
-            m.active_claims_expiry_del
-                .insert((claim.expires_block, claim_id));
-            order.sell_claimed = order.sell_claimed.saturating_sub(claim.token_amount);
-            if order.sell_available == 0
-                && order.sell_claimed == 0
-                && order.status == OrderStatus::Open
-            {
-                order.status = OrderStatus::Filled;
-                m.open_orders_expiry_del
-                    .insert((order.expiry_block, order.order_id));
-                let open_cnt = staged_open_order_count(w, &m, &order.seller)?;
-                m.account_open_orders
-                    .insert(order.seller.clone(), open_cnt.saturating_sub(1));
-            }
+            let token_sym = claim.token.clone();
+            let tok_amt = claim.token_amount;
+            let buyer = claim.buyer.clone();
+            let seller = claim.seller.clone();
+            let oid = claim.order_id;
+            let fee_to = claim.fee_to.clone();
+            let exp_blk = claim.expires_block;
+            m.claims.insert(claim_id, claim);
+            m.active_claims_expiry_del.insert((exp_blk, claim_id));
 
-            let ref_fee = if claim.fee_to.is_some() {
-                compute_bps_floor(claim.token_amount, ORDER_FILL_REFERRER_BPS)?
+            let ref_fee = if fee_to.is_some() {
+                compute_bps_floor(tok_amt, TRADE_REFERRER_BPS)?
             } else {
                 0
             };
-            let buyer_receive = claim.token_amount - ref_fee;
+            let buyer_net = tok_amt - ref_fee;
 
-            let buyer_bal = staged_balance(w, &m, &claim.buyer, &claim.token)?
-                .checked_add(buyer_receive)
+            let buyer_bal = staged_balance(w, &m, &buyer, &token_sym)?
+                .checked_add(buyer_net)
                 .ok_or(ProtocolError::Overflow)?;
-            m.balances
-                .insert(balance_key(&claim.buyer, &claim.token), buyer_bal);
-            if let (Some(ref_acct), fee) = (&claim.fee_to, ref_fee) {
-                if fee > 0 {
-                    let ref_bal = staged_balance(w, &m, ref_acct, &claim.token)?
-                        .checked_add(fee)
+            m.balances.insert(balance_key(&buyer, &token_sym), buyer_bal);
+            if let Some(ref_acct) = &fee_to {
+                if ref_fee > 0 {
+                    let rb = staged_balance(w, &m, ref_acct, &token_sym)?
+                        .checked_add(ref_fee)
                         .ok_or(ProtocolError::Overflow)?;
-                    m.balances
-                        .insert(balance_key(ref_acct, &claim.token), ref_bal);
+                    m.balances.insert(balance_key(ref_acct, &token_sym), rb);
                 }
             }
 
-            m.orders.insert(order.order_id, order);
-            m.claims.insert(claim_id, claim.clone());
+            if let Some(mut order) = read_order_w(w, oid)? {
+                order.sell_claimed = order.sell_claimed.saturating_sub(tok_amt);
+                if order.sell_available == 0 && order.sell_claimed == 0 && order.status == OrderStatus::Open {
+                    order.status = OrderStatus::Filled;
+                    m.open_orders_expiry_del.insert((order.expiry_block, oid));
+                    let open_cnt = staged_open_order_count(w, &m, &order.seller)?;
+                    m.account_open_orders
+                        .insert(order.seller.clone(), open_cnt.saturating_sub(1));
+                }
+                m.orders.insert(oid, order);
+            }
+
             m.events.push((
                 "order.filled".into(),
-                tr.from.clone(),
+                buyer,
                 serde_json::json!({
                     "claim_id": claim_id,
-                    "order_id": claim.order_id,
-                    "buyer_received": buyer_receive.to_string(),
+                    "order_id": oid,
+                    "seller": seller,
+                    "token": token_sym,
+                    "token_amount": tok_amt.to_string(),
+                    "hive_amount": tr.amount_raw.to_string(),
                     "referrer_fee": ref_fee.to_string(),
-                    "l1_paid": tr.amount_raw.to_string(),
-                    "l1_asset": tr.asset,
                 }),
             ));
-            return Ok(Some(("l1.fill".into(), m)));
+            let trade = SettledTrade {
+                symbol: token_sym,
+                token_amount: tok_amt,
+                hive_amount: tr.amount_raw,
+            };
+            Ok(Some(("l1.fill_order".into(), m, Some(trade))))
         }
 
-        _ => {}
-    }
+        L1MemoAction::FillIntent { intent_id } => {
+            let mut intent = read_intent_w(w, intent_id)?
+                .ok_or_else(|| EngineError::Rejected("intent not found".into()))?;
+            if intent.status != IntentStatus::Open || block_num > intent.expiry_block {
+                return Err(EngineError::Rejected("intent is not open".into()));
+            }
+            if tr.from != intent.solver
+                || tr.to != intent.seller
+                || tr.amount_raw < intent.min_hive
+            {
+                return Err(EngineError::Rejected(
+                    "L1 HIVE transfer does not match designated solver, seller, or min_hive".into(),
+                ));
+            }
 
-    match matched_kind {
-        Some(k) => Ok(Some((k, m))),
-        None => Ok(None),
+            intent.status = IntentStatus::Filled;
+            let token_sym = intent.token.clone();
+            let sell_amt = intent.sell_amount;
+            let seller = intent.seller.clone();
+            let solver = intent.solver.clone();
+            let fee_to = intent.fee_to.clone();
+            let exp_blk = intent.expiry_block;
+            m.intents.insert(intent_id, intent);
+            m.open_intents_expiry_del.insert((exp_blk, intent_id));
+
+            let open_cnt = staged_open_intent_count(w, &m, &seller)?;
+            m.account_open_intents
+                .insert(seller.clone(), open_cnt.saturating_sub(1));
+
+            let ref_fee = if fee_to.is_some() {
+                compute_bps_floor(sell_amt, TRADE_REFERRER_BPS)?
+            } else {
+                0
+            };
+            let solver_net = sell_amt - ref_fee;
+
+            let solver_bal = staged_balance(w, &m, &solver, &token_sym)?
+                .checked_add(solver_net)
+                .ok_or(ProtocolError::Overflow)?;
+            m.balances.insert(balance_key(&solver, &token_sym), solver_bal);
+            if let Some(ref_acct) = &fee_to {
+                if ref_fee > 0 {
+                    let rb = staged_balance(w, &m, ref_acct, &token_sym)?
+                        .checked_add(ref_fee)
+                        .ok_or(ProtocolError::Overflow)?;
+                    m.balances.insert(balance_key(ref_acct, &token_sym), rb);
+                }
+            }
+
+            m.events.push((
+                "intent.filled".into(),
+                solver,
+                serde_json::json!({
+                    "intent_id": intent_id,
+                    "seller": seller,
+                    "token": token_sym,
+                    "token_amount": sell_amt.to_string(),
+                    "hive_amount": tr.amount_raw.to_string(),
+                    "referrer_fee": ref_fee.to_string(),
+                }),
+            ));
+            let trade = SettledTrade {
+                symbol: token_sym,
+                token_amount: sell_amt,
+                hive_amount: tr.amount_raw,
+            };
+            Ok(Some(("l1.fill_intent".into(), m, Some(trade))))
+        }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Mutation application & streaming Blake3 hashing
+// Mutation Persistence & Deterministic Hashing
 // ---------------------------------------------------------------------------
 
 fn apply_mutations(
@@ -3139,10 +2705,6 @@ fn apply_mutations(
     op_index: u32,
     hasher: &mut blake3::Hasher,
 ) -> Result<Vec<u64>, EngineError> {
-    if m.is_empty() {
-        return Ok(Vec::new());
-    }
-
     if !m.balances.is_empty() {
         let mut t = w.open_table(BALANCES)?;
         for (k, v) in &m.balances {
@@ -3231,31 +2793,11 @@ fn apply_mutations(
     }
     if !m.stakers_by_symbol_add.is_empty() || !m.stakers_by_symbol_del.is_empty() {
         let mut t = w.open_table(STAKERS_BY_SYMBOL)?;
-        for (sym, acct) in &m.stakers_by_symbol_del {
-            t.remove((sym.as_str(), acct.as_str()))?;
+        for (s, a) in &m.stakers_by_symbol_del {
+            t.remove((s.as_str(), a.as_str()))?;
         }
-        for (sym, acct) in &m.stakers_by_symbol_add {
-            t.insert((sym.as_str(), acct.as_str()), ())?;
-        }
-    }
-    if !m.lp_shares.is_empty() {
-        let mut t = w.open_table(LP_SHARES)?;
-        for (k, v) in &m.lp_shares {
-            if *v == 0 {
-                t.remove(k.as_str())?;
-            } else {
-                t.insert(k.as_str(), *v)?;
-            }
-        }
-    }
-    if !m.lp_shares_by_account.is_empty() {
-        let mut t = w.open_table(LP_SHARES_BY_ACCOUNT)?;
-        for (k, v) in &m.lp_shares_by_account {
-            if *v == 0 {
-                t.remove(k.as_str())?;
-            } else {
-                t.insert(k.as_str(), *v)?;
-            }
+        for (s, a) in &m.stakers_by_symbol_add {
+            t.insert((s.as_str(), a.as_str()), ())?;
         }
     }
     if !m.tokens.is_empty() {
@@ -3271,13 +2813,6 @@ fn apply_mutations(
             t.remove(k.as_str())?;
         }
         for (k, v) in &m.reservations_set {
-            let b = serde_json::to_vec(v).map_err(|e| EngineError::Storage(e.to_string()))?;
-            t.insert(k.as_str(), b.as_slice())?;
-        }
-    }
-    if !m.pools.is_empty() {
-        let mut t = w.open_table(POOLS)?;
-        for (k, v) in &m.pools {
             let b = serde_json::to_vec(v).map_err(|e| EngineError::Storage(e.to_string()))?;
             t.insert(k.as_str(), b.as_slice())?;
         }
@@ -3324,29 +2859,35 @@ fn apply_mutations(
             t.insert(*k, ())?;
         }
     }
-    if !m.vaults.is_empty() {
-        let mut t = w.open_table(VAULTS)?;
-        for (k, v) in &m.vaults {
-            let b = serde_json::to_vec(v).map_err(|e| EngineError::Storage(e.to_string()))?;
-            t.insert(k.as_str(), b.as_slice())?;
-        }
-    }
-    if !m.vault_account_links.is_empty() {
-        let mut t = w.open_table(VAULT_BY_ACCOUNT)?;
-        for (k, v) in &m.vault_account_links {
-            t.insert(k.as_str(), v.as_str())?;
-        }
-    }
-    if !m.withdrawals.is_empty() {
-        let mut t = w.open_table(WITHDRAWALS)?;
-        for (k, v) in &m.withdrawals {
+    if !m.intents.is_empty() {
+        let mut t = w.open_table(INTENTS)?;
+        for (k, v) in &m.intents {
             let b = serde_json::to_vec(v).map_err(|e| EngineError::Storage(e.to_string()))?;
             t.insert(*k, b.as_slice())?;
         }
     }
+    if !m.open_intents_expiry_add.is_empty() || !m.open_intents_expiry_del.is_empty() {
+        let mut t = w.open_table(OPEN_INTENTS_BY_EXPIRY)?;
+        for k in &m.open_intents_expiry_del {
+            t.remove(*k)?;
+        }
+        for k in &m.open_intents_expiry_add {
+            t.insert(*k, ())?;
+        }
+    }
+    if !m.account_open_intents.is_empty() {
+        let mut t = w.open_table(ACCOUNT_OPEN_INTENTS)?;
+        for (k, v) in &m.account_open_intents {
+            if *v == 0 {
+                t.remove(k.as_str())?;
+            } else {
+                t.insert(k.as_str(), *v)?;
+            }
+        }
+    }
     if m.next_order_id.is_some()
         || m.next_claim_id.is_some()
-        || m.next_burn_id.is_some()
+        || m.next_intent_id.is_some()
         || m.next_unstake_id.is_some()
     {
         let mut meta = w.open_table(META)?;
@@ -3356,8 +2897,8 @@ fn apply_mutations(
         if let Some(v) = m.next_claim_id {
             meta.insert("next_claim_id", v.to_be_bytes().as_slice())?;
         }
-        if let Some(v) = m.next_burn_id {
-            meta.insert("next_burn_id", v.to_be_bytes().as_slice())?;
+        if let Some(v) = m.next_intent_id {
+            meta.insert("next_intent_id", v.to_be_bytes().as_slice())?;
         }
         if let Some(v) = m.next_unstake_id {
             meta.insert("next_unstake_id", v.to_be_bytes().as_slice())?;
@@ -3389,10 +2930,8 @@ fn apply_mutations(
         meta.insert("next_event_id", next_ev.to_be_bytes().as_slice())?;
     }
 
-    // Stream canonical mutation JSON directly into Blake3 (zero large Vec allocation!).
     serde_json::to_writer(Blake3Writer(hasher), m)
         .map_err(|e| EngineError::Storage(e.to_string()))?;
-
     Ok(event_ids)
 }
 
@@ -3403,11 +2942,11 @@ fn hash_framed(h: &mut blake3::Hasher, data: &[u8]) {
 
 fn compute_checkpoint_root(w: &WriteTransaction) -> Result<blake3::Hash, EngineError> {
     let mut h = blake3::Hasher::new();
-    h.update(b"hivedex-checkpoint-v1");
+    hash_framed(&mut h, b"hivedex:checkpoint:v1");
 
-    macro_rules! hash_str_bytes_table {
-        ($tag:expr, $tbl:expr) => {{
-            hash_framed(&mut h, $tag);
+    macro_rules! hash_str_bytes {
+        ($label:expr, $tbl:expr) => {{
+            hash_framed(&mut h, $label);
             let t = w.open_table($tbl)?;
             for entry in t.iter()? {
                 let (k, v) = entry?;
@@ -3416,9 +2955,9 @@ fn compute_checkpoint_root(w: &WriteTransaction) -> Result<blake3::Hash, EngineE
             }
         }};
     }
-    macro_rules! hash_str_u128_table {
-        ($tag:expr, $tbl:expr) => {{
-            hash_framed(&mut h, $tag);
+    macro_rules! hash_str_u128 {
+        ($label:expr, $tbl:expr) => {{
+            hash_framed(&mut h, $label);
             let t = w.open_table($tbl)?;
             for entry in t.iter()? {
                 let (k, v) = entry?;
@@ -3427,20 +2966,9 @@ fn compute_checkpoint_root(w: &WriteTransaction) -> Result<blake3::Hash, EngineE
             }
         }};
     }
-    macro_rules! hash_str_u64_table {
-        ($tag:expr, $tbl:expr) => {{
-            hash_framed(&mut h, $tag);
-            let t = w.open_table($tbl)?;
-            for entry in t.iter()? {
-                let (k, v) = entry?;
-                hash_framed(&mut h, k.value().as_bytes());
-                h.update(&v.value().to_be_bytes());
-            }
-        }};
-    }
-    macro_rules! hash_u64_bytes_table {
-        ($tag:expr, $tbl:expr) => {{
-            hash_framed(&mut h, $tag);
+    macro_rules! hash_u64_bytes {
+        ($label:expr, $tbl:expr) => {{
+            hash_framed(&mut h, $label);
             let t = w.open_table($tbl)?;
             for entry in t.iter()? {
                 let (k, v) = entry?;
@@ -3450,211 +2978,40 @@ fn compute_checkpoint_root(w: &WriteTransaction) -> Result<blake3::Hash, EngineE
         }};
     }
 
-    hash_str_bytes_table!(b"TOKENS", TOKENS);
-    hash_str_bytes_table!(b"RESERVATIONS", RESERVATIONS);
-    hash_str_u128_table!(b"BALANCES", BALANCES);
-    hash_str_u128_table!(b"STAKED_BALANCES", STAKED_BALANCES);
-    hash_str_u128_table!(b"DELEGATIONS", DELEGATIONS);
-    hash_str_u128_table!(b"DELEGATED_OUT", DELEGATED_OUT);
-    hash_str_u128_table!(b"DELEGATED_IN", DELEGATED_IN);
-    hash_str_u128_table!(b"PENDING_UNSTAKE_TOTALS", PENDING_UNSTAKE_TOTALS);
-    hash_u64_bytes_table!(b"UNSTAKES", UNSTAKES);
-    hash_str_u64_table!(b"ACCOUNT_PENDING_UNSTAKES", ACCOUNT_PENDING_UNSTAKES);
-    hash_str_bytes_table!(b"POOLS", POOLS);
-    hash_str_u128_table!(b"LP_SHARES", LP_SHARES);
-    hash_u64_bytes_table!(b"ORDERS", ORDERS);
-    hash_u64_bytes_table!(b"CLAIMS", CLAIMS);
-    hash_str_bytes_table!(b"VAULTS", VAULTS);
-    hash_u64_bytes_table!(b"WITHDRAWALS", WITHDRAWALS);
-
-    // Include consensus META counters in checkpoint commitment (L-3).
-    {
-        hash_framed(&mut h, b"META_CONSENSUS");
-        let meta = w.open_table(META)?;
-        for key in [
-            "next_order_id",
-            "next_claim_id",
-            "next_burn_id",
-            "next_unstake_id",
-        ] {
-            if let Some(v) = meta.get(key)? {
-                hash_framed(&mut h, key.as_bytes());
-                hash_framed(&mut h, v.value());
-            }
-        }
-    }
+    hash_str_bytes!(b"tokens", TOKENS);
+    hash_str_bytes!(b"reservations", RESERVATIONS);
+    hash_str_u128!(b"balances", BALANCES);
+    hash_str_u128!(b"staked_balances", STAKED_BALANCES);
+    hash_str_u128!(b"delegations", DELEGATIONS);
+    hash_str_u128!(b"delegated_out", DELEGATED_OUT);
+    hash_str_u128!(b"delegated_in", DELEGATED_IN);
+    hash_str_u128!(b"pending_unstake_totals", PENDING_UNSTAKE_TOTALS);
+    hash_u64_bytes!(b"unstakes", UNSTAKES);
+    hash_u64_bytes!(b"orders", ORDERS);
+    hash_u64_bytes!(b"claims", CLAIMS);
+    hash_u64_bytes!(b"intents", INTENTS);
 
     Ok(h.finalize())
 }
 
 // ---------------------------------------------------------------------------
-// Internal redb & staged read helpers
+// Read Helpers
 // ---------------------------------------------------------------------------
 
-fn staged_balance(
-    w: &WriteTransaction,
-    m: &OpMutations,
-    account: &str,
-    symbol: &str,
-) -> Result<u128, EngineError> {
-    let k = balance_key(account, symbol);
-    if let Some(&v) = m.balances.get(&k) {
-        return Ok(v);
-    }
-    read_balance_w(w, account, symbol)
-}
-
-fn staged_staked(
-    w: &WriteTransaction,
-    m: &OpMutations,
-    account: &str,
-    symbol: &str,
-) -> Result<u128, EngineError> {
-    let k = balance_key(account, symbol);
-    if let Some(&v) = m.staked_balances.get(&k) {
-        return Ok(v);
-    }
-    let t = w.open_table(STAKED_BALANCES)?;
-    let res = t.get(k.as_str())?.map(|v| v.value()).unwrap_or(0);
-    Ok(res)
-}
-
-fn staged_delegation(
-    w: &WriteTransaction,
-    m: &OpMutations,
-    from: &str,
-    to: &str,
-    symbol: &str,
-) -> Result<u128, EngineError> {
-    let k = delegation_key(from, to, symbol);
-    if let Some(&v) = m.delegations.get(&k) {
-        return Ok(v);
-    }
-    let t = w.open_table(DELEGATIONS)?;
-    let res = t.get(k.as_str())?.map(|v| v.value()).unwrap_or(0);
-    Ok(res)
-}
-
-fn staged_delegated_out(
-    w: &WriteTransaction,
-    m: &OpMutations,
-    account: &str,
-    symbol: &str,
-) -> Result<u128, EngineError> {
-    let k = balance_key(account, symbol);
-    if let Some(&v) = m.delegated_out.get(&k) {
-        return Ok(v);
-    }
-    let t = w.open_table(DELEGATED_OUT)?;
-    let res = t.get(k.as_str())?.map(|v| v.value()).unwrap_or(0);
-    Ok(res)
-}
-
-fn staged_delegated_in(
-    w: &WriteTransaction,
-    m: &OpMutations,
-    account: &str,
-    symbol: &str,
-) -> Result<u128, EngineError> {
-    let k = balance_key(account, symbol);
-    if let Some(&v) = m.delegated_in.get(&k) {
-        return Ok(v);
-    }
-    let t = w.open_table(DELEGATED_IN)?;
-    let res = t.get(k.as_str())?.map(|v| v.value()).unwrap_or(0);
-    Ok(res)
-}
-
-fn staged_pending_unstake_total(
-    w: &WriteTransaction,
-    m: &OpMutations,
-    account: &str,
-    symbol: &str,
-) -> Result<u128, EngineError> {
-    let k = balance_key(account, symbol);
-    if let Some(&v) = m.pending_unstake_totals.get(&k) {
-        return Ok(v);
-    }
-    let t = w.open_table(PENDING_UNSTAKE_TOTALS)?;
-    let res = t.get(k.as_str())?.map(|v| v.value()).unwrap_or(0);
-    Ok(res)
-}
-
-fn staged_pending_unstake_count(
-    w: &WriteTransaction,
-    m: &OpMutations,
-    account: &str,
-    symbol: &str,
-) -> Result<u64, EngineError> {
-    let k = balance_key(account, symbol);
-    if let Some(&v) = m.account_pending_unstakes.get(&k) {
-        return Ok(v);
-    }
-    let t = w.open_table(ACCOUNT_PENDING_UNSTAKES)?;
-    let res = t.get(k.as_str())?.map(|v| v.value()).unwrap_or(0);
-    Ok(res)
-}
-
-fn sync_staker_index(
-    w: &WriteTransaction,
-    m: &mut OpMutations,
-    symbol: &str,
-    account: &str,
-) -> Result<(), EngineError> {
-    let st = staged_staked(w, m, account, symbol)?;
-    let din = staged_delegated_in(w, m, account, symbol)?;
-    let dout = staged_delegated_out(w, m, account, symbol)?;
-    let pu = staged_pending_unstake_total(w, m, account, symbol)?;
-    let key = (symbol.to_string(), account.to_string());
-    if st > 0 || din > 0 || dout > 0 || pu > 0 {
-        m.stakers_by_symbol_del.remove(&key);
-        m.stakers_by_symbol_add.insert(key);
-    } else {
-        m.stakers_by_symbol_add.remove(&key);
-        m.stakers_by_symbol_del.insert(key);
-    }
-    Ok(())
-}
-
-fn read_unstake_w(
-    w: &WriteTransaction,
-    unstake_id: u64,
-) -> Result<Option<UnstakeRecord>, EngineError> {
-    let t = w.open_table(UNSTAKES)?;
-    let res = match t.get(unstake_id)? {
-        Some(v) => Some(
-            serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?,
-        ),
-        None => None,
-    };
-    Ok(res)
-}
-
-fn staged_open_order_count(
-    w: &WriteTransaction,
-    m: &OpMutations,
-    account: &str,
-) -> Result<u64, EngineError> {
-    if let Some(&v) = m.account_open_orders.get(account) {
-        return Ok(v);
-    }
-    let t = w.open_table(ACCOUNT_OPEN_ORDERS)?;
-    let res = t.get(account)?.map(|v| v.value()).unwrap_or(0);
-    Ok(res)
-}
-
-fn read_u64_meta(
-    t: &impl ReadableTable<&'static str, &'static [u8]>,
-    key: &str,
-) -> Result<u64, EngineError> {
+fn read_u64_meta(t: &impl ReadableTable<&'static str, &'static [u8]>, key: &str) -> Result<u64, EngineError> {
     let v = t
         .get(key)?
-        .ok_or_else(|| EngineError::Storage(format!("missing meta key: {key}")))?;
+        .ok_or_else(|| EngineError::Storage(format!("missing meta key {key}")))?;
     let bytes: [u8; 8] = v
         .value()
         .try_into()
-        .map_err(|_| EngineError::Storage(format!("corrupt u64 meta: {key}")))?;
+        .map_err(|_| EngineError::Storage(format!("corrupt meta key {key}")))?;
     Ok(u64::from_be_bytes(bytes))
+}
+
+fn read_meta_u64_w(w: &WriteTransaction, key: &str) -> Result<u64, EngineError> {
+    let t = w.open_table(META)?;
+    read_u64_meta(&t, key)
 }
 
 fn read_bytes_meta(
@@ -3663,32 +3020,20 @@ fn read_bytes_meta(
 ) -> Result<Vec<u8>, EngineError> {
     let v = t
         .get(key)?
-        .ok_or_else(|| EngineError::Storage(format!("missing meta key: {key}")))?;
+        .ok_or_else(|| EngineError::Storage(format!("missing meta key {key}")))?;
     Ok(v.value().to_vec())
 }
 
-fn read_meta_u64_w(w: &WriteTransaction, key: &str) -> Result<u64, EngineError> {
-    let t = w.open_table(META)?;
-    read_u64_meta(&t, key)
+fn read_hex_meta(
+    t: &impl ReadableTable<&'static str, &'static [u8]>,
+    key: &str,
+) -> Result<String, EngineError> {
+    Ok(hex::encode(read_bytes_meta(t, key)?))
 }
 
-fn read_balance_w(w: &WriteTransaction, account: &str, symbol: &str) -> Result<u128, EngineError> {
-    let t = w.open_table(BALANCES)?;
-    let k = balance_key(account, symbol);
-    let res = t.get(k.as_str())?.map(|v| v.value()).unwrap_or(0);
-    Ok(res)
-}
-
-fn read_lp_w(w: &WriteTransaction, pool_id: &str, account: &str) -> Result<u128, EngineError> {
-    let t = w.open_table(LP_SHARES)?;
-    let k = lp_key(pool_id, account);
-    let res = t.get(k.as_str())?.map(|v| v.value()).unwrap_or(0);
-    Ok(res)
-}
-
-fn read_token_w(w: &WriteTransaction, symbol: &str) -> Result<Option<TokenRecord>, EngineError> {
+fn read_token_w(w: &WriteTransaction, sym: &str) -> Result<Option<TokenRecord>, EngineError> {
     let t = w.open_table(TOKENS)?;
-    let res = match t.get(symbol)? {
+    let res = match t.get(sym)? {
         Some(v) => Some(
             serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?,
         ),
@@ -3699,10 +3044,10 @@ fn read_token_w(w: &WriteTransaction, symbol: &str) -> Result<Option<TokenRecord
 
 fn read_reservation_w(
     w: &WriteTransaction,
-    symbol: &str,
+    sym: &str,
 ) -> Result<Option<ReservationRecord>, EngineError> {
     let t = w.open_table(RESERVATIONS)?;
-    let res = match t.get(symbol)? {
+    let res = match t.get(sym)? {
         Some(v) => Some(
             serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?,
         ),
@@ -3711,20 +3056,9 @@ fn read_reservation_w(
     Ok(res)
 }
 
-fn read_pool_w(w: &WriteTransaction, pool_id: &str) -> Result<Option<PoolRecord>, EngineError> {
-    let t = w.open_table(POOLS)?;
-    let res = match t.get(pool_id)? {
-        Some(v) => Some(
-            serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?,
-        ),
-        None => None,
-    };
-    Ok(res)
-}
-
-fn read_order_w(w: &WriteTransaction, order_id: u64) -> Result<Option<OrderRecord>, EngineError> {
+fn read_order_w(w: &WriteTransaction, oid: u64) -> Result<Option<OrderRecord>, EngineError> {
     let t = w.open_table(ORDERS)?;
-    let res = match t.get(order_id)? {
+    let res = match t.get(oid)? {
         Some(v) => Some(
             serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?,
         ),
@@ -3733,9 +3067,9 @@ fn read_order_w(w: &WriteTransaction, order_id: u64) -> Result<Option<OrderRecor
     Ok(res)
 }
 
-fn read_claim_w(w: &WriteTransaction, claim_id: u64) -> Result<Option<ClaimRecord>, EngineError> {
+fn read_claim_w(w: &WriteTransaction, cid: u64) -> Result<Option<ClaimRecord>, EngineError> {
     let t = w.open_table(CLAIMS)?;
-    let res = match t.get(claim_id)? {
+    let res = match t.get(cid)? {
         Some(v) => Some(
             serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?,
         ),
@@ -3744,9 +3078,9 @@ fn read_claim_w(w: &WriteTransaction, claim_id: u64) -> Result<Option<ClaimRecor
     Ok(res)
 }
 
-fn read_vault_w(w: &WriteTransaction, symbol: &str) -> Result<Option<VaultRecord>, EngineError> {
-    let t = w.open_table(VAULTS)?;
-    let res = match t.get(symbol)? {
+fn read_intent_w(w: &WriteTransaction, iid: u64) -> Result<Option<IntentRecord>, EngineError> {
+    let t = w.open_table(INTENTS)?;
+    let res = match t.get(iid)? {
         Some(v) => Some(
             serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?,
         ),
@@ -3755,27 +3089,143 @@ fn read_vault_w(w: &WriteTransaction, symbol: &str) -> Result<Option<VaultRecord
     Ok(res)
 }
 
-fn read_vault_symbol_by_account_w(
+fn read_unstake_w(w: &WriteTransaction, uid: u64) -> Result<Option<UnstakeRecord>, EngineError> {
+    let t = w.open_table(UNSTAKES)?;
+    let res = match t.get(uid)? {
+        Some(v) => Some(
+            serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?,
+        ),
+        None => None,
+    };
+    Ok(res)
+}
+
+fn staged_u128_table(
     w: &WriteTransaction,
+    staged: &BTreeMap<String, u128>,
+    tbl: redb::TableDefinition<&str, u128>,
     key: &str,
-) -> Result<Option<String>, EngineError> {
-    let t = w.open_table(VAULT_BY_ACCOUNT)?;
-    let res = t.get(key)?.map(|v| v.value().to_string());
+) -> Result<u128, EngineError> {
+    if let Some(v) = staged.get(key) {
+        return Ok(*v);
+    }
+    let t = w.open_table(tbl)?;
+    let res = t.get(key)?.map(|v| v.value()).unwrap_or(0);
     Ok(res)
 }
 
-fn read_withdrawal_w(
+fn staged_balance(
     w: &WriteTransaction,
-    burn_id: u64,
-) -> Result<Option<WithdrawalRecord>, EngineError> {
-    let t = w.open_table(WITHDRAWALS)?;
-    let res = match t.get(burn_id)? {
-        Some(v) => Some(
-            serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?,
-        ),
-        None => None,
-    };
+    m: &OpMutations,
+    acct: &str,
+    sym: &str,
+) -> Result<u128, EngineError> {
+    staged_u128_table(w, &m.balances, BALANCES, &balance_key(acct, sym))
+}
+
+fn staged_staked(
+    w: &WriteTransaction,
+    m: &OpMutations,
+    acct: &str,
+    sym: &str,
+) -> Result<u128, EngineError> {
+    staged_u128_table(w, &m.staked_balances, STAKED_BALANCES, &balance_key(acct, sym))
+}
+
+fn staged_order(
+    w: &WriteTransaction,
+    m: &OpMutations,
+    oid: u64,
+) -> Result<Option<OrderRecord>, EngineError> {
+    if let Some(o) = m.orders.get(&oid) {
+        return Ok(Some(o.clone()));
+    }
+    read_order_w(w, oid)
+}
+
+fn staged_intent(
+    w: &WriteTransaction,
+    m: &OpMutations,
+    iid: u64,
+) -> Result<Option<IntentRecord>, EngineError> {
+    if let Some(i) = m.intents.get(&iid) {
+        return Ok(Some(i.clone()));
+    }
+    read_intent_w(w, iid)
+}
+
+fn staged_unstake(
+    w: &WriteTransaction,
+    m: &OpMutations,
+    uid: u64,
+) -> Result<Option<UnstakeRecord>, EngineError> {
+    if let Some(u) = m.unstakes.get(&uid) {
+        return Ok(Some(u.clone()));
+    }
+    read_unstake_w(w, uid)
+}
+
+fn staged_open_order_count(
+    w: &WriteTransaction,
+    m: &OpMutations,
+    acct: &str,
+) -> Result<u64, EngineError> {
+    if let Some(c) = m.account_open_orders.get(acct) {
+        return Ok(*c);
+    }
+    let t = w.open_table(ACCOUNT_OPEN_ORDERS)?;
+    let res = t.get(acct)?.map(|v| v.value()).unwrap_or(0);
     Ok(res)
+}
+
+fn staged_open_intent_count(
+    w: &WriteTransaction,
+    m: &OpMutations,
+    acct: &str,
+) -> Result<u64, EngineError> {
+    if let Some(c) = m.account_open_intents.get(acct) {
+        return Ok(*c);
+    }
+    let t = w.open_table(ACCOUNT_OPEN_INTENTS)?;
+    let res = t.get(acct)?.map(|v| v.value()).unwrap_or(0);
+    Ok(res)
+}
+
+fn staged_pending_unstake_count(
+    w: &WriteTransaction,
+    m: &OpMutations,
+    acct: &str,
+    sym: &str,
+) -> Result<u64, EngineError> {
+    let bk = balance_key(acct, sym);
+    if let Some(c) = m.account_pending_unstakes.get(&bk) {
+        return Ok(*c);
+    }
+    let t = w.open_table(ACCOUNT_PENDING_UNSTAKES)?;
+    let res = t.get(bk.as_str())?.map(|v| v.value()).unwrap_or(0);
+    Ok(res)
+}
+
+fn sync_staker_index(
+    w: &WriteTransaction,
+    m: &mut OpMutations,
+    acct: &str,
+    sym: &str,
+) -> Result<(), EngineError> {
+    let bk = balance_key(acct, sym);
+    let stk = staged_staked(w, m, acct, sym)?;
+    let din = staged_u128_table(w, &m.delegated_in, DELEGATED_IN, &bk)?;
+    let dout = staged_u128_table(w, &m.delegated_out, DELEGATED_OUT, &bk)?;
+    let pend = staged_u128_table(w, &m.pending_unstake_totals, PENDING_UNSTAKE_TOTALS, &bk)?;
+    let pair = (sym.to_string(), acct.to_string());
+    if stk > 0 || din > 0 || dout > 0 || pend > 0 {
+        m.stakers_by_symbol_del.remove(&pair);
+        m.stakers_by_symbol_add.insert(pair);
+    } else {
+        m.stakers_by_symbol_add.remove(&pair);
+        m.stakers_by_symbol_del.insert(pair);
+    }
+    Ok(())
 }
 
 fn op_kind_name(op: &ProtocolOp) -> &'static str {
@@ -3792,13 +3242,13 @@ fn op_kind_name(op: &ProtocolOp) -> &'static str {
         ProtocolOp::TokenCancelUnstake { .. } => "token.cancel_unstake",
         ProtocolOp::TokenDelegate { .. } => "token.delegate",
         ProtocolOp::TokenUndelegate { .. } => "token.undelegate",
-        ProtocolOp::PoolCreate { .. } => "pool.create",
-        ProtocolOp::PoolAddLiquidity { .. } => "pool.add_liquidity",
-        ProtocolOp::PoolRemoveLiquidity { .. } => "pool.remove_liquidity",
-        ProtocolOp::PoolSwap { .. } => "pool.swap",
         ProtocolOp::OrderCreate { .. } => "order.create",
         ProtocolOp::OrderCancel { .. } => "order.cancel",
+        ProtocolOp::IntentSell { .. } => "intent.sell",
+        ProtocolOp::IntentCancel { .. } => "intent.cancel",
         ProtocolOp::NodeAnnounce { .. } => "node.announce",
         ProtocolOp::NodeRemove => "node.remove",
+        ProtocolOp::SolverAnnounce { .. } => "solver.announce",
+        ProtocolOp::SolverRemove => "solver.remove",
     }
 }

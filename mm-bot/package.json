@@ -1,9 +1,9 @@
 {
-  "name": "hivedex-vault-payout",
+  "name": "hivedex-mm-bot",
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Opt-in automated L1 peg-out worker for HiveDEX l1_backed vault operators (runs alongside keyless hivedexd).",
+  "description": "Open-source self-hosted Market Maker & 1-Click Intent Solver bot for HiveDEX (zero custody of user funds).",
   "scripts": {
     "start": "node index.mjs"
   },

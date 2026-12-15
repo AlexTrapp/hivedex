@@ -1,4 +1,4 @@
-//! Protocol-wide immutable consensus constants for HiveDEX v1.
+//! Protocol-wide immutable consensus constants for HiveDEX v1 (100% Zero-Custody Native L1 HIVE).
 
 pub const PROTOCOL_ID: &str = "hivedex";
 pub const PROTOCOL_VERSION: &str = "1.0.0";
@@ -30,10 +30,10 @@ pub const SYMBOL_RESERVE_HIVE_RAW: u128 = 1_000;
 /// How many Hive blocks a symbol reservation remains valid before expiring (~50 min).
 pub const RESERVATION_TTL_BLOCKS: u64 = 1_000;
 
-/// Maximum token decimal precision.
+/// Maximum token decimal precision (matches Bitcoin & Hive Engine).
 pub const MAX_TOKEN_PRECISION: u8 = 8;
 
-/// Hive L1 HIVE/HBD precision (always 3 decimals).
+/// Hive L1 HIVE precision (always 3 decimals).
 pub const HIVE_L1_PRECISION: u8 = 3;
 
 /// Maximum raw token supply (10^27) so any `u128 * u128` fits comfortably in `U256`.
@@ -46,56 +46,50 @@ pub const MAX_UNSTAKE_COOLDOWN_BLOCKS: u64 = 806_400;
 /// Maximum concurrent pending unstake/undelegate entries per `(account, symbol)` to prevent queue spam.
 pub const MAX_PENDING_UNSTAKES_PER_ACCOUNT_TOKEN: u64 = 10;
 
-/// Maximum withdraw fee for `l1_backed` vault tokens (1.00% = 100 bps).
-pub const MAX_VAULT_WITHDRAW_FEE_BPS: u16 = 100;
-
-/// Minimum `l1_backed` burn amount (1.000 HIVE or HBD = 1_000 raw units) to prevent dust withdrawal spam.
-pub const MIN_VAULT_BURN_RAW: u128 = 1_000;
-
 /// Cooldown in blocks between `token.set_meta` updates per token (~5 min).
 pub const SET_META_COOLDOWN_BLOCKS: u64 = 100;
-
-/// Uniswap v2 minimum LP liquidity permanently locked to `@null` on pool creation.
-pub const MINIMUM_LIQUIDITY: u128 = 1_000;
-
-/// Allowed AMM pool total fee tiers in basis points (25 = 0.25%, 50 = 0.50%, 100 = 1.00%).
-/// Split 50/50 between LPs and `fee_to` on hop 0 (or 100% to LPs when unreferred).
-pub const ALLOWED_FEE_TIERS: [u16; 3] = [25, 50, 100];
 
 /// Basis-point denominator (100% = 10_000 bps).
 pub const BPS_DENOM: u128 = 10_000;
 
-/// Maximum swap route hops in a single atomic `pool.swap` op.
-pub const MAX_SWAP_HOPS: usize = 3;
+/// Minimum L1 HIVE sell order fill amount (1.000 HIVE = 1_000 raw units).
+pub const DEFAULT_MIN_FILL_HIVE: u128 = 1_000;
 
-/// Minimum L1 order fill amount (1.000 HIVE or 1.000 HBD = 1_000 raw units).
-pub const DEFAULT_MIN_FILL_L1: u128 = 1_000;
-
-/// Minimum and maximum order TTL in Hive blocks (~3 minutes to ~30 days).
+/// Minimum and maximum HIVE orderbook TTL in Hive blocks (~3 minutes to ~30 days).
 pub const MIN_ORDER_TTL_BLOCKS: u64 = 60;
 pub const MAX_ORDER_TTL_BLOCKS: u64 = 864_000;
 
-/// Maximum simultaneously open orders per Hive account (prevents orderbook spam / expiry bombs).
+/// Maximum simultaneously open sell orders per Hive account (prevents orderbook spam / expiry bombs).
 pub const MAX_OPEN_ORDERS_PER_ACCOUNT: u64 = 50;
 
-/// Deterministic cap on order/claim/unstake expirations processed per block (prevents same-block OOM spikes).
+/// Minimum L1 HIVE output on a 1-click designated-solver sell intent (0.100 HIVE = 100 raw units).
+pub const MIN_INTENT_HIVE_RAW: u128 = 100;
+
+/// Minimum and maximum TTL for 1-click sell intents (~15s to ~6 minutes).
+pub const MIN_INTENT_TTL_BLOCKS: u64 = 5;
+pub const MAX_INTENT_TTL_BLOCKS: u64 = 120;
+
+/// Maximum simultaneously open sell intents per Hive account.
+pub const MAX_OPEN_INTENTS_PER_ACCOUNT: u64 = 10;
+
+/// Deterministic cap on order/claim/intent/unstake expirations processed per block.
 pub const MAX_EXPIRIES_PER_BLOCK: usize = 500;
 
-/// Minimum anti-griefing L1 claim-lock fee to `TOKEN_CREATE_FEE_ACCOUNT`: max(0.010 HIVE/HBD, 0.10% of l1_amount).
+/// Anti-griefing L1 claim-lock fee to `TOKEN_CREATE_FEE_ACCOUNT`: max(0.010 HIVE, 0.10% of hive_amount).
 pub const MIN_CLAIM_BURN_RAW: u128 = 10;
 pub const CLAIM_BURN_BPS: u16 = 10;
 
-/// Exclusive reservation window for an L1 order claim (60 Hive blocks ≈ 3 minutes).
+/// Exclusive reservation window for an L1 HIVE order claim (60 Hive blocks ≈ 3 minutes).
 pub const CLAIM_WINDOW_BLOCKS: u64 = 60;
 
 /// Minimum remaining blocks on an order required to accept a new claim (~90s).
 pub const MIN_CLAIM_REMAINING_ORDER_BLOCKS: u64 = 30;
 
-/// Frontend referrer fee on settled L1 order fills (0.25% = 25 bps).
-pub const ORDER_FILL_REFERRER_BPS: u16 = 25;
+/// Frontend referrer fee on settled L1 HIVE order fills & solver sell intents (0.25% = 25 bps).
+pub const TRADE_REFERRER_BPS: u16 = 25;
 
 /// Full-state checkpoint root interval in blocks.
 pub const CHECKPOINT_INTERVAL: u64 = 1_000;
 
-/// Non-consensus history retention window for `EVENTS` and `TX_RESULTS` (~7 days = 201,600 blocks).
+/// Non-consensus history retention window for `EVENTS` and `TX_RESULTS` on light nodes (~7 days).
 pub const HISTORY_RETENTION_BLOCKS: u64 = 201_600;

@@ -3,11 +3,10 @@ use serde::{Deserialize, Serialize};
 use crate::constants::{MAX_PAYLOAD_BYTES, PROTOCOL_ID};
 use crate::types::{
     normalize_and_validate_node_url, opt_u128_str, u128_str, validate_opt_memo,
-    validate_opt_node_field, AccountName, CustomJsonOp, L1Asset, PoolId, ProtocolError, Symbol,
-    TokenMetadata, TokenMode,
+    validate_opt_node_field, AccountName, CustomJsonOp, ProtocolError, Symbol, TokenMetadata,
 };
 
-/// All `custom_json` operations supported by HiveDEX v1.
+/// All `custom_json` operations supported by HiveDEX v1 (100% Zero-Custody Native L1 HIVE).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub enum ProtocolOp {
@@ -18,19 +17,12 @@ pub enum ProtocolOp {
         #[serde(with = "u128_str")]
         max_supply: u128,
         mintable: bool,
-        mode: TokenMode,
         /// Optional initial supply minted directly to creator on creation (prevents bricking fixed-supply tokens).
         #[serde(default, with = "opt_u128_str")]
         initial_supply: Option<u128>,
         /// Immutable unstake/undelegate cooldown in blocks (`0` = staking disabled; or `1_200..=806_400`).
         #[serde(default)]
         unstake_cooldown_blocks: Option<u64>,
-        #[serde(default)]
-        backing_asset: Option<L1Asset>,
-        #[serde(default)]
-        vault_account: Option<AccountName>,
-        #[serde(default)]
-        withdraw_fee_bps: Option<u16>,
         #[serde(default)]
         metadata: Option<TokenMetadata>,
     },
@@ -108,67 +100,37 @@ pub enum ProtocolOp {
         #[serde(with = "u128_str")]
         amount: u128,
     },
-    #[serde(rename = "pool.create")]
-    PoolCreate {
-        token_a: Symbol,
-        token_b: Symbol,
-        #[serde(with = "u128_str")]
-        amount_a: u128,
-        #[serde(with = "u128_str")]
-        amount_b: u128,
-        total_fee_bps: u16,
-    },
-    #[serde(rename = "pool.add_liquidity")]
-    PoolAddLiquidity {
-        pool_id: PoolId,
-        #[serde(with = "u128_str")]
-        amount_a_desired: u128,
-        #[serde(with = "u128_str")]
-        amount_b_desired: u128,
-        #[serde(with = "u128_str")]
-        min_a: u128,
-        #[serde(with = "u128_str")]
-        min_b: u128,
-        max_block: u64,
-    },
-    #[serde(rename = "pool.remove_liquidity")]
-    PoolRemoveLiquidity {
-        pool_id: PoolId,
-        #[serde(with = "u128_str")]
-        lp_shares: u128,
-        #[serde(with = "u128_str")]
-        min_a: u128,
-        #[serde(with = "u128_str")]
-        min_b: u128,
-        max_block: u64,
-    },
-    #[serde(rename = "pool.swap")]
-    PoolSwap {
-        route: Vec<PoolId>,
-        token_in: Symbol,
-        #[serde(with = "u128_str")]
-        amount_in: u128,
-        #[serde(with = "u128_str")]
-        min_out: u128,
-        max_block: u64,
-        #[serde(default)]
-        fee_to: Option<AccountName>,
-    },
+    /// Post a zero-custody Token -> Native L1 HIVE sell order on the order book.
     #[serde(rename = "order.create")]
     OrderCreate {
         token: Symbol,
         #[serde(with = "u128_str")]
         sell_amount: u128,
-        want_asset: L1Asset,
         #[serde(with = "u128_str")]
-        want_amount: u128,
+        want_hive: u128,
         #[serde(default, with = "opt_u128_str")]
-        min_fill_l1: Option<u128>,
+        min_fill_hive: Option<u128>,
         expiry_block: u64,
     },
     #[serde(rename = "order.cancel")]
     OrderCancel { order_id: u64 },
-    /// Announce or update a public HiveDEX indexer / RPC endpoint (non-consensus directory; free; Active or Posting auth).
+    /// 1-click designated-solver sell intent: locks `sell_amount` of `token` for `solver` to pay >= `min_hive` native L1 HIVE directly to sender.
+    #[serde(rename = "intent.sell")]
+    IntentSell {
+        token: Symbol,
+        #[serde(with = "u128_str")]
+        sell_amount: u128,
+        #[serde(with = "u128_str")]
+        min_hive: u128,
+        solver: AccountName,
+        expiry_block: u64,
+        #[serde(default)]
+        fee_to: Option<AccountName>,
+    },
+    /// Cancel an unfilled `intent.sell` early and return escrowed tokens immediately.
+    #[serde(rename = "intent.cancel")]
+    IntentCancel { intent_id: u64 },
+    /// Announce or update a public HiveDEX RPC / indexer endpoint (non-consensus directory; free; Active or Posting auth).
     #[serde(rename = "node.announce")]
     NodeAnnounce {
         url: String,
@@ -181,9 +143,25 @@ pub enum ProtocolOp {
         #[serde(default)]
         contact: Option<String>,
     },
-    /// Remove the sender's announced HiveDEX indexer / RPC endpoint (Active or Posting auth).
+    /// Remove the sender's announced HiveDEX RPC / indexer endpoint (Active or Posting auth).
     #[serde(rename = "node.remove")]
     NodeRemove,
+    /// Announce or update a public Market Maker / Liquidity Solver quote endpoint (non-consensus directory; free; Active or Posting auth).
+    #[serde(rename = "solver.announce")]
+    SolverAnnounce {
+        url: String,
+        /// List of token symbols this solver quotes (`1..=32` symbols).
+        tokens: Vec<Symbol>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        spread_bps: Option<u16>,
+        #[serde(default)]
+        contact: Option<String>,
+    },
+    /// Remove the sender's announced Market Maker / Solver endpoint (Active or Posting auth).
+    #[serde(rename = "solver.remove")]
+    SolverRemove,
 }
 
 /// Authenticated and parsed protocol operation extracted from a Hive `custom_json`.
@@ -206,10 +184,16 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
     let mut op: ProtocolOp =
         serde_json::from_str(&cj.json).map_err(|_| ProtocolError::InvalidPayload("invalid json"))?;
 
-    // Directory ops (`node.announce` / `node.remove`) accept either 1 Active OR 1 Posting authority
-    // so operators never need to place an Active key on a server.
-    // All financial / token / pool / order / stake ops strictly require exactly 1 Active authority.
-    let is_directory_op = matches!(op, ProtocolOp::NodeAnnounce { .. } | ProtocolOp::NodeRemove);
+    // Directory ops (`node.*` / `solver.*`) accept either 1 Active OR 1 Posting authority
+    // so operators never need to place an Active key on a server just to announce an endpoint.
+    // All financial / token / order / intent / stake ops strictly require exactly 1 Active authority.
+    let is_directory_op = matches!(
+        op,
+        ProtocolOp::NodeAnnounce { .. }
+            | ProtocolOp::NodeRemove
+            | ProtocolOp::SolverAnnounce { .. }
+            | ProtocolOp::SolverRemove
+    );
     let sender = if cj.required_auths.len() == 1 && cj.required_posting_auths.is_empty() {
         AccountName::parse(&cj.required_auths[0])?
     } else if is_directory_op
@@ -223,7 +207,7 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
         ));
     };
 
-    // Validate bounded optional memos / metadata / node directory fields.
+    // Validate bounded optional memos / metadata / directory fields.
     match &mut op {
         ProtocolOp::TokenCreate {
             metadata: Some(m), ..
@@ -244,39 +228,55 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
             validate_opt_node_field(region, 32)?;
             validate_opt_node_field(contact, 64)?;
         }
+        ProtocolOp::SolverAnnounce {
+            url,
+            tokens,
+            label,
+            spread_bps,
+            contact,
+        } => {
+            *url = normalize_and_validate_node_url(url)?;
+            if tokens.is_empty() || tokens.len() > 32 {
+                return Err(ProtocolError::InvalidPayload(
+                    "solver must list 1..=32 token symbols",
+                ));
+            }
+            if let Some(bps) = spread_bps {
+                if *bps > 5_000 {
+                    return Err(ProtocolError::InvalidPayload(
+                        "solver spread_bps must be <= 5000",
+                    ));
+                }
+            }
+            validate_opt_node_field(label, 48)?;
+            validate_opt_node_field(contact, 64)?;
+        }
         _ => {}
     }
 
     Ok(Some(ParsedCustomJson { sender, op }))
 }
 
-/// Deterministic memo actions triggered by native Hive L1 `transfer` ops.
+/// Deterministic memo actions triggered by native Hive L1 `HIVE` transfer ops.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum L1MemoAction {
     /// `hivedex:reserve:<SYMBOL>` — 1.000 HIVE anti-spam symbol reservation sent to `TOKEN_CREATE_FEE_ACCOUNT`
     ReserveSymbol { symbol: Symbol },
-    /// `hivedex:claim:<order_id>:<l1_amount_raw>[:<fee_to>]`
+    /// `hivedex:claim:<order_id>:<hive_raw>[:<fee_to>]` — lock fee sent to `TOKEN_CREATE_FEE_ACCOUNT`
     ClaimOrder {
         order_id: u64,
-        l1_amount: u128,
+        hive_amount: u128,
         fee_to: Option<AccountName>,
     },
-    /// `hivedex:fill:<claim_id>`
+    /// `hivedex:fill:<claim_id>` — direct L1 HIVE payment from buyer to seller
     FillClaim { claim_id: u64 },
-    /// `""` | `"hivedex:peg"` | `"hivedex:peg:<recipient>"` (when sent to a registered vault)
-    VaultPegIn { recipient: Option<AccountName> },
-    /// `"hivedex:refill"` (adds L1 reserves to a vault without minting)
-    VaultRefill,
-    /// `"hivedex:withdraw:<burn_id>"` (sent from a vault to mark withdrawal fulfilled)
-    VaultWithdrawFulfilled { burn_id: u64 },
+    /// `hivedex:fill_intent:<intent_id>` — direct L1 HIVE payment from designated solver to seller
+    FillIntent { intent_id: u64 },
 }
 
 /// Parse a Hive L1 transfer memo into a protocol trigger if it uses the `hivedex:` prefix.
 pub fn parse_l1_memo(memo: &str) -> Option<L1MemoAction> {
     let trimmed = memo.trim();
-    if trimmed.is_empty() {
-        return Some(L1MemoAction::VaultPegIn { recipient: None });
-    }
     let rest = trimmed.strip_prefix("hivedex:")?;
     let parts: Vec<&str> = rest.split(':').collect();
     match parts.as_slice() {
@@ -285,20 +285,20 @@ pub fn parse_l1_memo(memo: &str) -> Option<L1MemoAction> {
             .map(|symbol| L1MemoAction::ReserveSymbol { symbol }),
         ["claim", oid, amt] => {
             let order_id = oid.parse::<u64>().ok()?;
-            let l1_amount = amt.parse::<u128>().ok()?;
+            let hive_amount = amt.parse::<u128>().ok()?;
             Some(L1MemoAction::ClaimOrder {
                 order_id,
-                l1_amount,
+                hive_amount,
                 fee_to: None,
             })
         }
         ["claim", oid, amt, fee_acct] => {
             let order_id = oid.parse::<u64>().ok()?;
-            let l1_amount = amt.parse::<u128>().ok()?;
+            let hive_amount = amt.parse::<u128>().ok()?;
             let fee_to = AccountName::parse(fee_acct).ok()?;
             Some(L1MemoAction::ClaimOrder {
                 order_id,
-                l1_amount,
+                hive_amount,
                 fee_to: Some(fee_to),
             })
         }
@@ -306,15 +306,10 @@ pub fn parse_l1_memo(memo: &str) -> Option<L1MemoAction> {
             .parse::<u64>()
             .ok()
             .map(|claim_id| L1MemoAction::FillClaim { claim_id }),
-        ["peg"] => Some(L1MemoAction::VaultPegIn { recipient: None }),
-        ["peg", acct] => AccountName::parse(acct)
-            .ok()
-            .map(|r| L1MemoAction::VaultPegIn { recipient: Some(r) }),
-        ["refill"] => Some(L1MemoAction::VaultRefill),
-        ["withdraw", bid] => bid
+        ["fill_intent", iid] => iid
             .parse::<u64>()
             .ok()
-            .map(|burn_id| L1MemoAction::VaultWithdrawFulfilled { burn_id }),
+            .map(|intent_id| L1MemoAction::FillIntent { intent_id }),
         _ => None,
     }
 }
