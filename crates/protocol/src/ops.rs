@@ -175,8 +175,12 @@ pub enum ProtocolOp {
         min_hive: u128,
         solver: AccountName,
         expiry_block: u64,
+        /// Optional partner / integrator Hive account to receive an additional fee on top of the 0.25% base protocol fee.
         #[serde(default)]
         fee_to: Option<AccountName>,
+        /// Optional partner fee in basis points (`0..=75`, i.e. up to `0.75%`, for `1.00%` max total with the `0.25%` base fee).
+        #[serde(default)]
+        fee_bps: u16,
     },
     /// Cancel an unfilled `intent.sell` early and return escrowed tokens immediately.
     #[serde(rename = "intent.cancel")]
@@ -329,11 +333,12 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
 pub enum L1MemoAction {
     /// `hivedex:reserve:<SYMBOL>` — 50.000 HIVE token creation & symbol reservation sent to `TOKEN_CREATE_FEE_ACCOUNT` (`@hive-swap.com`)
     ReserveSymbol { symbol: Symbol },
-    /// `hivedex:claim:<order_id>:<hive_raw>[:<fee_to>]` — anti-griefing lock fee sent to `CLAIM_FEE_ACCOUNT` (`@hive-swap-fees`)
+    /// `hivedex:claim:<order_id>:<hive_raw>[:<partner_acct>[:<partner_bps>]]` — anti-griefing lock fee sent to `CLAIM_FEE_ACCOUNT` (`@hive-swap-fees`)
     ClaimOrder {
         order_id: u64,
         hive_amount: u128,
         fee_to: Option<AccountName>,
+        fee_bps: u16,
     },
     /// `hivedex:fill:<claim_id>` — direct L1 HIVE payment from buyer to seller
     FillClaim { claim_id: u64 },
@@ -357,17 +362,54 @@ pub fn parse_l1_memo(memo: &str) -> Option<L1MemoAction> {
                 order_id,
                 hive_amount,
                 fee_to: None,
+                fee_bps: 0,
             })
         }
         ["claim", oid, amt, fee_acct] => {
             let order_id = oid.parse::<u64>().ok()?;
             let hive_amount = amt.parse::<u128>().ok()?;
             let fee_to = AccountName::parse(fee_acct).ok()?;
-            Some(L1MemoAction::ClaimOrder {
-                order_id,
-                hive_amount,
-                fee_to: Some(fee_to),
-            })
+            // Backwards-compat: if a legacy client passed `hive-swap-fees`, treat as 0 extra partner fee
+            // (base 0.25% protocol fee already routes to `CLAIM_FEE_ACCOUNT` automatically).
+            if fee_to.as_str() == crate::constants::CLAIM_FEE_ACCOUNT {
+                Some(L1MemoAction::ClaimOrder {
+                    order_id,
+                    hive_amount,
+                    fee_to: None,
+                    fee_bps: 0,
+                })
+            } else {
+                Some(L1MemoAction::ClaimOrder {
+                    order_id,
+                    hive_amount,
+                    fee_to: Some(fee_to),
+                    fee_bps: crate::constants::PROTOCOL_TRADE_FEE_BPS,
+                })
+            }
+        }
+        ["claim", oid, amt, fee_acct, bps_str] => {
+            let order_id = oid.parse::<u64>().ok()?;
+            let hive_amount = amt.parse::<u128>().ok()?;
+            let fee_to = AccountName::parse(fee_acct).ok()?;
+            let fee_bps = bps_str.parse::<u16>().ok()?;
+            if fee_bps > crate::constants::MAX_PARTNER_FEE_BPS {
+                return None;
+            }
+            if fee_bps == 0 || fee_to.as_str() == crate::constants::CLAIM_FEE_ACCOUNT {
+                Some(L1MemoAction::ClaimOrder {
+                    order_id,
+                    hive_amount,
+                    fee_to: None,
+                    fee_bps: 0,
+                })
+            } else {
+                Some(L1MemoAction::ClaimOrder {
+                    order_id,
+                    hive_amount,
+                    fee_to: Some(fee_to),
+                    fee_bps,
+                })
+            }
         }
         ["fill", cid] => cid
             .parse::<u64>()

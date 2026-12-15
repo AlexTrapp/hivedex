@@ -512,4 +512,111 @@ mod tests {
         assert!(kinds.contains(&"l1.limit_order"));
         assert!(kinds.contains(&"l1.limit_cancel"));
     }
+
+    #[test]
+    fn base_protocol_fee_and_partner_fee_cap_at_one_percent() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open(dir.path().join("fees.redb"), 3000).unwrap();
+
+        // Block 3000: Reserve + create TEST token (100,000 raw to alice) + post sell order + intent
+        e.apply_block(&mk_block(
+            3000,
+            vec![HiveTransaction {
+                tx_id: "tx_setup".into(),
+                operations: vec![
+                    HiveOperation::Transfer(L1TransferOp {
+                        from: "alice".into(),
+                        to: TOKEN_CREATE_FEE_ACCOUNT.into(),
+                        amount_raw: SYMBOL_RESERVE_HIVE_RAW,
+                        asset: L1Asset::Hive,
+                        memo: "hivedex:reserve:TEST".into(),
+                    }),
+                    cj("alice", serde_json::json!({
+                        "op": "token.create",
+                        "symbol": "TEST",
+                        "precision": 3,
+                        "max_supply": "1000000",
+                        "initial_supply": "100000",
+                        "mintable": false,
+                        "unstake_cooldown_blocks": 1200
+                    })),
+                    cj("alice", serde_json::json!({
+                        "op": "order.create",
+                        "token": "TEST",
+                        "sell_amount": "10000",
+                        "want_hive": "10000",
+                        "expiry_block": 5000
+                    })),
+                    // Partner PeakD sets max 75 bps (0.75%) on an intent.sell
+                    cj("alice", serde_json::json!({
+                        "op": "intent.sell",
+                        "token": "TEST",
+                        "sell_amount": "10000",
+                        "min_hive": "5000",
+                        "solver": "mmbot",
+                        "expiry_block": 3050,
+                        "fee_to": "peakd",
+                        "fee_bps": 75
+                    })),
+                    // Exceeding 75 bps (76 bps) must fail cleanly
+                    cj("alice", serde_json::json!({
+                        "op": "intent.sell",
+                        "token": "TEST",
+                        "sell_amount": "1000",
+                        "min_hive": "1000",
+                        "solver": "mmbot",
+                        "expiry_block": 3050,
+                        "fee_to": "peakd",
+                        "fee_bps": 76
+                    })),
+                ],
+            }],
+        ))
+        .unwrap();
+
+        // Block 3001: Bob claims order #1 via PeakD (75 bps partner fee), pays Alice, and mmbot fills intent #1
+        e.apply_block(&mk_block(
+            3001,
+            vec![
+                HiveTransaction {
+                    tx_id: "tx_claim_fill".into(),
+                    operations: vec![
+                        HiveOperation::Transfer(L1TransferOp {
+                            from: "bob".into(),
+                            to: CLAIM_FEE_ACCOUNT.into(),
+                            amount_raw: 10,
+                            asset: L1Asset::Hive,
+                            memo: "hivedex:claim:1:10000:peakd:75".into(),
+                        }),
+                        HiveOperation::Transfer(L1TransferOp {
+                            from: "bob".into(),
+                            to: "alice".into(),
+                            amount_raw: 10_000,
+                            asset: L1Asset::Hive,
+                            memo: "hivedex:fill:1".into(),
+                        }),
+                        HiveOperation::Transfer(L1TransferOp {
+                            from: "mmbot".into(),
+                            to: "alice".into(),
+                            amount_raw: 5_000,
+                            asset: L1Asset::Hive,
+                            memo: "hivedex:fill_intent:1".into(),
+                        }),
+                    ],
+                },
+            ],
+        ))
+        .unwrap();
+
+        // On 10,000 TEST buy + 10,000 TEST sell:
+        // - Base protocol fee (0.25% = 25 each) -> 50 TEST to @hive-swap-fees
+        // - Partner fee (0.75% = 75 each) -> 150 TEST to @peakd
+        // - Bob gets 9,900 TEST (99.00%) & mmbot gets 9,900 TEST (99.00%)
+        assert_eq!(e.get_balance(CLAIM_FEE_ACCOUNT, "TEST").unwrap(), 50);
+        assert_eq!(e.get_balance("peakd", "TEST").unwrap(), 150);
+        assert_eq!(e.get_balance("bob", "TEST").unwrap(), 9_900);
+        assert_eq!(e.get_balance("mmbot", "TEST").unwrap(), 9_900);
+        // The 76-bps intent was rejected so only intent #1 was created
+        assert_eq!(e.list_intents(None, None, None, None, 10).unwrap().len(), 1);
+    }
 }

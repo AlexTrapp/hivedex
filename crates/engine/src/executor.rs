@@ -2757,11 +2757,17 @@ fn execute_protocol_op(
             solver,
             expiry_block,
             fee_to,
+            fee_bps,
         } => {
             if *sell_amount == 0 || *min_hive < MIN_INTENT_HIVE_RAW {
                 return Err(EngineError::Rejected(
                     "intent requires sell_amount > 0 and min_hive >= 0.100 HIVE".into(),
                 ));
+            }
+            if *fee_bps > MAX_PARTNER_FEE_BPS {
+                return Err(EngineError::Rejected(format!(
+                    "partner fee_bps exceeds maximum {MAX_PARTNER_FEE_BPS} bps (0.75%)"
+                )));
             }
             if solver.as_str() == sender || solver.as_str() == NULL_ACCOUNT {
                 return Err(EngineError::Rejected("invalid designated solver account".into()));
@@ -2794,12 +2800,21 @@ fn execute_protocol_op(
             }
             let valid_fee_to = fee_to.as_ref().and_then(|f| {
                 let s = f.as_str();
-                if s != sender && s != solver.as_str() && s != NULL_ACCOUNT {
+                if s != sender
+                    && s != solver.as_str()
+                    && s != NULL_ACCOUNT
+                    && s != CLAIM_FEE_ACCOUNT
+                {
                     Some(s.to_string())
                 } else {
                     None
                 }
             });
+            let eff_fee_bps = if valid_fee_to.is_some() {
+                if *fee_bps > 0 { *fee_bps } else { PROTOCOL_TRADE_FEE_BPS }
+            } else {
+                0
+            };
 
             let intent_id = read_meta_u64_w(w, "next_intent_id")?;
             m.balances
@@ -2814,6 +2829,7 @@ fn execute_protocol_op(
                     min_hive: *min_hive,
                     solver: solver.as_str().to_string(),
                     fee_to: valid_fee_to,
+                    fee_bps: eff_fee_bps,
                     created_block: block_num,
                     expiry_block: *expiry_block,
                     status: IntentStatus::Open,
@@ -3162,6 +3178,7 @@ fn execute_l1_transfer(
             order_id,
             hive_amount,
             fee_to,
+            fee_bps,
         } => {
             if tr.to != CLAIM_FEE_ACCOUNT {
                 return Ok(None);
@@ -3211,12 +3228,21 @@ fn execute_l1_transfer(
 
             let valid_fee_to = fee_to.and_then(|f| {
                 let s = f.as_str();
-                if s != tr.from && s != seller && s != NULL_ACCOUNT {
+                if s != tr.from
+                    && s != seller
+                    && s != NULL_ACCOUNT
+                    && s != CLAIM_FEE_ACCOUNT
+                {
                     Some(s.to_string())
                 } else {
                     None
                 }
             });
+            let eff_fee_bps = if valid_fee_to.is_some() {
+                fee_bps.min(MAX_PARTNER_FEE_BPS)
+            } else {
+                0
+            };
             m.claims.insert(
                 claim_id,
                 ClaimRecord {
@@ -3228,6 +3254,7 @@ fn execute_l1_transfer(
                     token_amount: tok_amt,
                     expected_hive: hive_amount,
                     fee_to: valid_fee_to,
+                    fee_bps: eff_fee_bps,
                     created_block: block_num,
                     expires_block,
                     status: ClaimStatus::Active,
@@ -3270,25 +3297,38 @@ fn execute_l1_transfer(
             let seller = claim.seller.clone();
             let oid = claim.order_id;
             let fee_to = claim.fee_to.clone();
+            let partner_bps = claim.fee_bps.min(MAX_PARTNER_FEE_BPS);
             let exp_blk = claim.expires_block;
             m.claims.insert(claim_id, claim);
             m.active_claims_expiry_del.insert((exp_blk, claim_id));
 
-            let ref_fee = if fee_to.is_some() {
-                compute_bps_floor(tok_amt, TRADE_REFERRER_BPS)?
+            // Base 0.25% protocol fee ALWAYS routes to `CLAIM_FEE_ACCOUNT` (`@hive-swap-fees`),
+            // plus optional partner fee up to 0.75% (`75 bps`, 1.00% max total).
+            let protocol_fee = compute_bps_floor(tok_amt, PROTOCOL_TRADE_FEE_BPS)?;
+            let partner_fee = if fee_to.is_some() && partner_bps > 0 {
+                compute_bps_floor(tok_amt, partner_bps)?
             } else {
                 0
             };
-            let buyer_net = tok_amt - ref_fee;
+            let buyer_net = tok_amt
+                .saturating_sub(protocol_fee)
+                .saturating_sub(partner_fee);
 
             let buyer_bal = staged_balance(w, &m, &buyer, &token_sym)?
                 .checked_add(buyer_net)
                 .ok_or(ProtocolError::Overflow)?;
             m.balances.insert(balance_key(&buyer, &token_sym), buyer_bal);
+            if protocol_fee > 0 {
+                let pb = staged_balance(w, &m, CLAIM_FEE_ACCOUNT, &token_sym)?
+                    .checked_add(protocol_fee)
+                    .ok_or(ProtocolError::Overflow)?;
+                m.balances
+                    .insert(balance_key(CLAIM_FEE_ACCOUNT, &token_sym), pb);
+            }
             if let Some(ref_acct) = &fee_to {
-                if ref_fee > 0 {
+                if partner_fee > 0 {
                     let rb = staged_balance(w, &m, ref_acct, &token_sym)?
-                        .checked_add(ref_fee)
+                        .checked_add(partner_fee)
                         .ok_or(ProtocolError::Overflow)?;
                     m.balances.insert(balance_key(ref_acct, &token_sym), rb);
                 }
@@ -3320,7 +3360,10 @@ fn execute_l1_transfer(
                     "token": token_sym,
                     "token_amount": tok_amt.to_string(),
                     "hive_amount": tr.amount_raw.to_string(),
-                    "referrer_fee": ref_fee.to_string(),
+                    "protocol_fee": protocol_fee.to_string(),
+                    "partner_fee": partner_fee.to_string(),
+                    "partner_fee_to": fee_to,
+                    "referrer_fee": (protocol_fee + partner_fee).to_string(),
                 }),
             ));
             let trade = SettledTrade {
@@ -3352,6 +3395,7 @@ fn execute_l1_transfer(
             let seller = intent.seller.clone();
             let solver = intent.solver.clone();
             let fee_to = intent.fee_to.clone();
+            let partner_bps = intent.fee_bps.min(MAX_PARTNER_FEE_BPS);
             let exp_blk = intent.expiry_block;
             m.intents.insert(intent_id, intent);
             m.open_intents_expiry_del.insert((exp_blk, intent_id));
@@ -3364,21 +3408,31 @@ fn execute_l1_transfer(
             m.account_open_intents
                 .insert(mkt_key, open_mkt.saturating_sub(1));
 
-            let ref_fee = if fee_to.is_some() {
-                compute_bps_floor(sell_amt, TRADE_REFERRER_BPS)?
+            let protocol_fee = compute_bps_floor(sell_amt, PROTOCOL_TRADE_FEE_BPS)?;
+            let partner_fee = if fee_to.is_some() && partner_bps > 0 {
+                compute_bps_floor(sell_amt, partner_bps)?
             } else {
                 0
             };
-            let solver_net = sell_amt - ref_fee;
+            let solver_net = sell_amt
+                .saturating_sub(protocol_fee)
+                .saturating_sub(partner_fee);
 
             let solver_bal = staged_balance(w, &m, &solver, &token_sym)?
                 .checked_add(solver_net)
                 .ok_or(ProtocolError::Overflow)?;
             m.balances.insert(balance_key(&solver, &token_sym), solver_bal);
+            if protocol_fee > 0 {
+                let pb = staged_balance(w, &m, CLAIM_FEE_ACCOUNT, &token_sym)?
+                    .checked_add(protocol_fee)
+                    .ok_or(ProtocolError::Overflow)?;
+                m.balances
+                    .insert(balance_key(CLAIM_FEE_ACCOUNT, &token_sym), pb);
+            }
             if let Some(ref_acct) = &fee_to {
-                if ref_fee > 0 {
+                if partner_fee > 0 {
                     let rb = staged_balance(w, &m, ref_acct, &token_sym)?
-                        .checked_add(ref_fee)
+                        .checked_add(partner_fee)
                         .ok_or(ProtocolError::Overflow)?;
                     m.balances.insert(balance_key(ref_acct, &token_sym), rb);
                 }
@@ -3393,7 +3447,10 @@ fn execute_l1_transfer(
                     "token": token_sym,
                     "token_amount": sell_amt.to_string(),
                     "hive_amount": tr.amount_raw.to_string(),
-                    "referrer_fee": ref_fee.to_string(),
+                    "protocol_fee": protocol_fee.to_string(),
+                    "partner_fee": partner_fee.to_string(),
+                    "partner_fee_to": fee_to,
+                    "referrer_fee": (protocol_fee + partner_fee).to_string(),
                 }),
             ));
             let trade = SettledTrade {

@@ -110,8 +110,14 @@ pub const CLAIM_WINDOW_BLOCKS: u64 = 60;
 /// Minimum remaining blocks on an order required to accept a new claim (~90s).
 pub const MIN_CLAIM_REMAINING_ORDER_BLOCKS: u64 = 30;
 
-/// Frontend referrer fee on settled L1 HIVE order fills & solver sell intents (0.25% = 25 bps).
-pub const TRADE_REFERRER_BPS: u16 = 25;
+/// Base protocol fee on ALL HiveDEX L2 swaps (order fills & solver sell intents): `0.25%` (`25 bps`) -> `CLAIM_FEE_ACCOUNT` (`@hive-swap-fees`).
+pub const PROTOCOL_TRADE_FEE_BPS: u16 = 25;
+
+/// Maximum optional partner / integrator frontend fee on top of the 0.25% base fee: `0.75%` (`75 bps`, for `1.00%` max total).
+pub const MAX_PARTNER_FEE_BPS: u16 = 75;
+
+/// Legacy alias kept for SDK / backwards compatibility (`25 bps`).
+pub const TRADE_REFERRER_BPS: u16 = PROTOCOL_TRADE_FEE_BPS;
 
 /// Full-state checkpoint root interval in blocks.
 pub const CHECKPOINT_INTERVAL: u64 = 1_000;

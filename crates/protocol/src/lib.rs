@@ -90,9 +90,21 @@ mod tests {
             Some(L1MemoAction::ClaimOrder {
                 order_id: 42,
                 hive_amount: 5_000,
-                fee_to: Some(AccountName::parse("hive-swap-fees").unwrap()),
+                fee_to: None,
+                fee_bps: 0,
             })
         );
+        assert_eq!(
+            parse_l1_memo("hivedex:claim:42:5000:peakd:75"),
+            Some(L1MemoAction::ClaimOrder {
+                order_id: 42,
+                hive_amount: 5_000,
+                fee_to: Some(AccountName::parse("peakd").unwrap()),
+                fee_bps: 75,
+            })
+        );
+        // Partner fee > 75 bps (0.75%) must be rejected cleanly
+        assert_eq!(parse_l1_memo("hivedex:claim:42:5000:peakd:76"), None);
         assert_eq!(
             parse_l1_memo("hivedex:fill:99"),
             Some(L1MemoAction::FillClaim { claim_id: 99 })

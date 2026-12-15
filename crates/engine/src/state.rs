@@ -218,6 +218,8 @@ pub struct ClaimRecord {
     #[serde(with = "u128_str")]
     pub expected_hive: u128,
     pub fee_to: Option<String>,
+    #[serde(default)]
+    pub fee_bps: u16,
     pub created_block: u64,
     pub expires_block: u64,
     pub status: ClaimStatus,
@@ -244,6 +246,8 @@ pub struct IntentRecord {
     pub min_hive: u128,
     pub solver: String,
     pub fee_to: Option<String>,
+    #[serde(default)]
+    pub fee_bps: u16,
     pub created_block: u64,
     pub expiry_block: u64,
     pub status: IntentStatus,
