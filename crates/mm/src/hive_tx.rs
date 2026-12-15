@@ -482,6 +482,20 @@ pub struct SignedHiveTransaction {
     pub signatures: Vec<String>,
 }
 
+/// `broadcast_ops` error returned after the signed transaction was sent to at least one node without a
+/// confirmed result (timeout, transport/HTTP error, RPC error). A node may still have relayed it, so callers
+/// must account the spend as if it happened. Any other `broadcast_ops` error means nothing was sent.
+#[derive(Debug)]
+pub struct BroadcastOutcomeUnknown(pub String);
+
+impl std::fmt::Display for BroadcastOutcomeUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "broadcast outcome unknown (tx may have been relayed): {}", self.0)
+    }
+}
+
+impl std::error::Error for BroadcastOutcomeUnknown {}
+
 /// Minimal failover JSON-RPC client for broadcasting signed Hive L1 transactions
 /// and querying live account transfer history (anti-double-pay verification).
 #[derive(Clone)]
@@ -683,7 +697,9 @@ impl HiveBroadcaster {
     }
 
     /// Build, sign, and synchronously broadcast a Hive L1 transaction containing `operations`.
-    /// Returns the confirmed Hive transaction ID (`id`).
+    /// Returns the confirmed Hive transaction ID (`id`). A "duplicate transaction" rejection from any node
+    /// counts as success (an earlier node relayed it before failing). Failures after the first send attempt
+    /// return [`BroadcastOutcomeUnknown`].
     pub async fn broadcast_ops(
         &self,
         operations: &[HiveOperation],
@@ -719,18 +735,48 @@ impl HiveBroadcaster {
             signatures: vec![hex::encode(sig65)],
         };
 
-        let resp: Value = self
-            .call(
-                "condenser_api.broadcast_transaction_synchronous",
-                json!([signed]),
-            )
-            .await?;
-
-        let tx_id = resp
-            .get("id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("Hive node response missing tx id: {resp}"))?;
-        Ok(tx_id.to_string())
+        // Hive tx id = first 20 bytes of SHA256(unsigned tx bytes).
+        let local_tx_id = hex::encode(&Sha256::digest(&tx_bytes)[..20]);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "condenser_api.broadcast_transaction_synchronous",
+            "params": [signed],
+        });
+        let mut last_err = String::from("no Hive RPC nodes available");
+        for node in &self.nodes {
+            match self.client.post(node).json(&payload).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    match resp.json::<RpcEnvelope<Value>>().await {
+                        Ok(env) => {
+                            if let Some(err) = env.error {
+                                if err
+                                    .to_string()
+                                    .to_ascii_lowercase()
+                                    .contains("duplicate transaction")
+                                {
+                                    // Already known to the network (e.g. relayed by a node that then timed out).
+                                    return Ok(local_tx_id);
+                                }
+                                last_err = format!("{node} RPC error: {err}");
+                            } else if let Some(resp) = env.result {
+                                let tx_id = resp
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(&local_tx_id);
+                                return Ok(tx_id.to_string());
+                            } else {
+                                last_err = format!("{node}: empty RPC result");
+                            }
+                        }
+                        Err(e) => last_err = format!("{node}: decode error: {e}"),
+                    }
+                }
+                Ok(resp) => last_err = format!("{node}: HTTP {}", resp.status()),
+                Err(e) => last_err = format!("{node}: request error: {e}"),
+            }
+        }
+        Err(BroadcastOutcomeUnknown(last_err).into())
     }
 }
 

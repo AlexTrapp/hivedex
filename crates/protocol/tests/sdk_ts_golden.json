@@ -1,14 +1,14 @@
-[
-  [
+{
+  "token_reserve": [
     "transfer",
     {
       "from": "alice",
-      "to": "hive-swap-fees",
-      "amount": "1.000 HIVE",
+      "to": "hive-swap.com",
+      "amount": "50.000 HIVE",
       "memo": "hivedex:reserve:PIZZA"
     }
   ],
-  [
+  "token_create": [
     "custom_json",
     {
       "id": "hivedex",
@@ -16,30 +16,10 @@
         "alice"
       ],
       "required_posting_auths": [],
-      "json": "{\"op\":\"token.create\",\"symbol\":\"PIZZA\",\"precision\":3,\"max_supply\":\"1000000000\",\"mintable\":true,\"mode\":\"standard\",\"initial_supply\":\"100000\",\"unstake_cooldown_blocks\":28800,\"metadata\":{\"name\":\"Hive Pizza\",\"icon_url\":\"ipfs://QmPizzaIconHash\",\"website\":\"https://hive.pizza\",\"description\":\"Community gaming token\",\"metadata_uri\":\"ipfs://QmPizzaMetaJson\"}}"
+      "json": "{\"op\":\"token.create\",\"symbol\":\"PIZZA\",\"precision\":3,\"max_supply\":\"1000000000\",\"mintable\":true,\"initial_supply\":\"100000\",\"unstake_cooldown_blocks\":28800,\"metadata\":{\"name\":\"Hive Pizza\",\"icon_url\":\"ipfs://QmPizzaIconHash\",\"website\":\"https://hive.pizza\",\"description\":\"Community gaming token\",\"metadata_uri\":\"ipfs://QmPizzaMetaJson\"}}"
     }
   ],
-  [
-    "transfer",
-    {
-      "from": "hivevault",
-      "to": "hive-swap-fees",
-      "amount": "1.000 HIVE",
-      "memo": "hivedex:reserve:WHIVE"
-    }
-  ],
-  [
-    "custom_json",
-    {
-      "id": "hivedex",
-      "required_auths": [
-        "hivevault"
-      ],
-      "required_posting_auths": [],
-      "json": "{\"op\":\"token.create\",\"symbol\":\"WHIVE\",\"precision\":3,\"max_supply\":\"100000000000\",\"mintable\":false,\"mode\":\"l1_backed\",\"backing_asset\":\"HIVE\",\"vault_account\":\"hivevault\",\"withdraw_fee_bps\":10}"
-    }
-  ],
-  [
+  "token_issue": [
     "custom_json",
     {
       "id": "hivedex",
@@ -50,7 +30,7 @@
       "json": "{\"op\":\"token.issue\",\"symbol\":\"PIZZA\",\"to\":\"bob\",\"amount\":\"1000\",\"memo\":\"welcome\"}"
     }
   ],
-  [
+  "token_renounce_mint": [
     "custom_json",
     {
       "id": "hivedex",
@@ -61,7 +41,7 @@
       "json": "{\"op\":\"token.renounce_mint\",\"symbol\":\"PIZZA\"}"
     }
   ],
-  [
+  "token_transfer_issuer": [
     "custom_json",
     {
       "id": "hivedex",
@@ -72,7 +52,7 @@
       "json": "{\"op\":\"token.transfer_issuer\",\"symbol\":\"PIZZA\",\"new_issuer\":\"bob\"}"
     }
   ],
-  [
+  "token_set_meta": [
     "custom_json",
     {
       "id": "hivedex",
@@ -83,7 +63,7 @@
       "json": "{\"op\":\"token.set_meta\",\"symbol\":\"PIZZA\",\"metadata\":{\"name\":\"Hive Pizza v2\",\"icon_url\":\"https://hive.pizza/icon.png\",\"website\":\"https://hive.pizza\",\"description\":\"Updated description\",\"metadata_uri\":\"ipfs://QmUpdatedMeta\"}}"
     }
   ],
-  [
+  "token_stake": [
     "custom_json",
     {
       "id": "hivedex",
@@ -94,7 +74,7 @@
       "json": "{\"op\":\"token.stake\",\"symbol\":\"PIZZA\",\"amount\":\"5000\",\"to\":\"bob\"}"
     }
   ],
-  [
+  "token_unstake": [
     "custom_json",
     {
       "id": "hivedex",
@@ -105,7 +85,7 @@
       "json": "{\"op\":\"token.unstake\",\"symbol\":\"PIZZA\",\"amount\":\"2000\"}"
     }
   ],
-  [
+  "token_cancel_unstake": [
     "custom_json",
     {
       "id": "hivedex",
@@ -116,7 +96,7 @@
       "json": "{\"op\":\"token.cancel_unstake\",\"unstake_id\":1}"
     }
   ],
-  [
+  "token_delegate": [
     "custom_json",
     {
       "id": "hivedex",
@@ -127,7 +107,7 @@
       "json": "{\"op\":\"token.delegate\",\"symbol\":\"PIZZA\",\"to\":\"alice\",\"amount\":\"1000\"}"
     }
   ],
-  [
+  "token_undelegate": [
     "custom_json",
     {
       "id": "hivedex",
@@ -138,7 +118,7 @@
       "json": "{\"op\":\"token.undelegate\",\"symbol\":\"PIZZA\",\"from\":\"alice\",\"amount\":\"1000\"}"
     }
   ],
-  [
+  "token_transfer": [
     "custom_json",
     {
       "id": "hivedex",
@@ -146,10 +126,10 @@
         "alice"
       ],
       "required_posting_auths": [],
-      "json": "{\"op\":\"token.transfer\",\"symbol\":\"PIZZA\",\"to\":\"bob\",\"amount\":\"500\"}"
+      "json": "{\"op\":\"token.transfer\",\"symbol\":\"PIZZA\",\"to\":\"bob\",\"amount\":\"500\",\"memo\":\"gift\"}"
     }
   ],
-  [
+  "token_burn": [
     "custom_json",
     {
       "id": "hivedex",
@@ -157,10 +137,10 @@
         "bob"
       ],
       "required_posting_auths": [],
-      "json": "{\"op\":\"token.burn\",\"symbol\":\"WHIVE\",\"amount\":\"1000\",\"memo\":\"bob\"}"
+      "json": "{\"op\":\"token.burn\",\"symbol\":\"PIZZA\",\"amount\":\"1000\"}"
     }
   ],
-  [
+  "order_create": [
     "custom_json",
     {
       "id": "hivedex",
@@ -168,54 +148,10 @@
         "alice"
       ],
       "required_posting_auths": [],
-      "json": "{\"op\":\"pool.create\",\"token_a\":\"PIZZA\",\"token_b\":\"WHIVE\",\"amount_a\":\"100000\",\"amount_b\":\"100000\",\"total_fee_bps\":50}"
+      "json": "{\"op\":\"order.create\",\"token\":\"PIZZA\",\"sell_amount\":\"10000\",\"want_hive\":\"50000\",\"min_fill_hive\":\"1000\",\"expiry_block\":95000500}"
     }
   ],
-  [
-    "custom_json",
-    {
-      "id": "hivedex",
-      "required_auths": [
-        "alice"
-      ],
-      "required_posting_auths": [],
-      "json": "{\"op\":\"pool.add_liquidity\",\"pool_id\":\"PIZZA:WHIVE:50\",\"amount_a_desired\":\"5000\",\"amount_b_desired\":\"5000\",\"min_a\":\"4900\",\"min_b\":\"4900\",\"max_block\":95000200}"
-    }
-  ],
-  [
-    "custom_json",
-    {
-      "id": "hivedex",
-      "required_auths": [
-        "alice"
-      ],
-      "required_posting_auths": [],
-      "json": "{\"op\":\"pool.remove_liquidity\",\"pool_id\":\"PIZZA:WHIVE:50\",\"lp_shares\":\"1000\",\"min_a\":\"1\",\"min_b\":\"1\",\"max_block\":95000200}"
-    }
-  ],
-  [
-    "custom_json",
-    {
-      "id": "hivedex",
-      "required_auths": [
-        "bob"
-      ],
-      "required_posting_auths": [],
-      "json": "{\"op\":\"pool.swap\",\"route\":[\"PIZZA:WHIVE:50\"],\"token_in\":\"WHIVE\",\"amount_in\":\"10000\",\"min_out\":\"9000\",\"max_block\":95000200,\"fee_to\":\"hive-swap-fees\"}"
-    }
-  ],
-  [
-    "custom_json",
-    {
-      "id": "hivedex",
-      "required_auths": [
-        "alice"
-      ],
-      "required_posting_auths": [],
-      "json": "{\"op\":\"order.create\",\"token\":\"PIZZA\",\"sell_amount\":\"10000\",\"want_asset\":\"HBD\",\"want_amount\":\"50000\",\"min_fill_l1\":\"1000\",\"expiry_block\":95000500}"
-    }
-  ],
-  [
+  "order_cancel": [
     "custom_json",
     {
       "id": "hivedex",
@@ -226,31 +162,31 @@
       "json": "{\"op\":\"order.cancel\",\"order_id\":1}"
     }
   ],
-  [
+  "order_claim": [
     "transfer",
     {
       "from": "bob",
       "to": "hive-swap-fees",
-      "amount": "0.025 HBD",
-      "memo": "hivedex:claim:1:25000:hive-swap-fees"
+      "amount": "0.025 HIVE",
+      "memo": "hivedex:claim:1:25000"
     }
   ],
-  [
+  "order_claim_partner": [
+    "transfer",
+    {
+      "from": "bob",
+      "to": "hive-swap-fees",
+      "amount": "0.025 HIVE",
+      "memo": "hivedex:claim:1:25000:peakd:50"
+    }
+  ],
+  "order_fill": [
     "transfer",
     {
       "from": "bob",
       "to": "alice",
-      "amount": "25.000 HBD",
-      "memo": "hivedex:fill:1"
-    }
-  ],
-  [
-    "transfer",
-    {
-      "from": "alice",
-      "to": "hivevault",
-      "amount": "100.000 HIVE",
-      "memo": "hivedex:peg"
+      "amount": "25.000 HIVE",
+      "memo": "hivedex:fill:7"
     }
   ]
-]
+}

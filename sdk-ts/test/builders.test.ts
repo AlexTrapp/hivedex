@@ -1,31 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import * as sdk from '../dist/index.js';
 import {
-  buildOrderCancel,
   buildOrderClaim,
   buildOrderCreate,
-  buildOrderFill,
-  buildPoolAddLiquidity,
-  buildPoolCreate,
-  buildPoolRemoveLiquidity,
-  buildPoolSwap,
-  buildTokenBurn,
-  buildTokenCancelUnstake,
-  buildTokenDelegate,
-  buildTokenIssue,
-  buildTokenRenounceMint,
   buildTokenReserveAndCreate,
-  buildTokenSetMeta,
-  buildTokenStake,
-  buildTokenTransfer,
-  buildTokenTransferIssuer,
-  buildTokenUndelegate,
-  buildTokenUnstake,
-  buildVaultPegIn,
   computeRequiredClaimBurn,
   formatRawAmount,
   parseToRawAmount,
 } from '../dist/index.js';
+import { GOLDEN_PATH, goldenOps } from './golden-ops.mjs';
+
+type Op = [string, Record<string, unknown>];
+
+function activeJson(op: Op, sender: string): Record<string, unknown> {
+  assert.equal(op[0], 'custom_json');
+  assert.equal(op[1].id, 'hivedex');
+  assert.deepEqual(op[1].required_auths, [sender]);
+  assert.deepEqual(op[1].required_posting_auths, []);
+  return JSON.parse(op[1].json as string);
+}
 
 test('exact decimal/raw conversion avoids float precision drift and validates bounds', () => {
   assert.equal(parseToRawAmount('50', 3), '50000');
@@ -38,143 +33,141 @@ test('exact decimal/raw conversion avoids float precision drift and validates bo
   assert.throws(() => formatRawAmount('-10', 3));
 });
 
-test('all Keychain op builders emit canonical hardened HiveDEX v1 payloads', () => {
-  const [reserveOp, createOp] = buildTokenReserveAndCreate({
-    sender: 'alice',
-    symbol: 'pizza',
+test('protocol constants match crates/protocol/src/constants.rs', () => {
+  assert.equal(sdk.HIVEDEX_PROTOCOL_ID, 'hivedex');
+  assert.equal(sdk.HIVEDEX_TOKEN_CREATE_FEE_ACCOUNT, 'hive-swap.com');
+  assert.equal(sdk.HIVEDEX_CLAIM_FEE_ACCOUNT, 'hive-swap-fees');
+  assert.equal(sdk.HIVEDEX_RESERVE_HIVE_RAW, '50000');
+  assert.equal(sdk.HIVEDEX_MIN_CLAIM_BURN_RAW, '10');
+  assert.equal(sdk.HIVEDEX_CLAIM_BURN_BPS, 10);
+  assert.equal(sdk.HIVEDEX_MIN_ORDER_HIVE_RAW, '1000');
+  assert.equal(sdk.HIVEDEX_PROTOCOL_TRADE_FEE_BPS, 25);
+  assert.equal(sdk.HIVEDEX_MAX_PARTNER_FEE_BPS, 75);
+});
+
+test('builders for features the protocol does not have are gone', () => {
+  for (const name of [
+    'buildVaultPegIn',
+    'buildPoolCreate',
+    'buildPoolAddLiquidity',
+    'buildPoolRemoveLiquidity',
+    'buildPoolSwap',
+    'assertValidPoolId',
+    'HIVEDEX_ALLOWED_FEE_TIERS',
+  ]) {
+    assert.equal(name in sdk, false, `${name} should not be exported`);
+  }
+});
+
+test('every builder emits the exact shape the Rust parser expects', () => {
+  const g = goldenOps() as Record<string, Op>;
+
+  // Token creation: 50.000 HIVE to @hive-swap.com, then token.create from the same account.
+  assert.deepEqual(g.token_reserve, [
+    'transfer',
+    { from: 'alice', to: 'hive-swap.com', amount: '50.000 HIVE', memo: 'hivedex:reserve:PIZZA' },
+  ]);
+  assert.deepEqual(activeJson(g.token_create, 'alice'), {
+    op: 'token.create',
+    symbol: 'PIZZA',
     precision: 3,
-    maxSupplyRaw: '1000000000',
+    max_supply: '1000000000',
     mintable: true,
-    mode: 'standard',
+    initial_supply: '100000',
+    unstake_cooldown_blocks: 28800,
+    metadata: {
+      name: 'Hive Pizza',
+      icon_url: 'ipfs://QmPizzaIconHash',
+      website: 'https://hive.pizza',
+      description: 'Community gaming token',
+      metadata_uri: 'ipfs://QmPizzaMetaJson',
+    },
   });
-  assert.equal(reserveOp[0], 'transfer');
-  assert.equal(reserveOp[1].to, 'hive-swap-fees');
-  assert.equal(reserveOp[1].amount, '1.000 HIVE');
-  assert.equal(reserveOp[1].memo, 'hivedex:reserve:PIZZA');
-  assert.equal(createOp[0], 'custom_json');
-  assert.equal(createOp[1].id, 'hivedex');
-  assert.deepEqual(createOp[1].required_auths, ['alice']);
-  assert.deepEqual(createOp[1].required_posting_auths, []);
 
-  // Rejects reserved native Hive symbols and bricked non-mintable 0-initial-supply tokens
-  assert.throws(() =>
-    buildTokenReserveAndCreate({
-      sender: 'alice',
-      symbol: 'HIVE',
-      precision: 3,
-      maxSupplyRaw: '1000000',
-      mintable: true,
-      mode: 'standard',
-    }),
-  );
-  assert.throws(() =>
-    buildTokenReserveAndCreate({
-      sender: 'alice',
-      symbol: 'BRICK',
-      precision: 3,
-      maxSupplyRaw: '1000000',
-      mintable: false,
-      mode: 'standard',
-    }),
-  );
-
-  // Rejects l1_backed hijack where vaultAccount != sender or vaultAccount == null
-  assert.throws(() =>
-    buildTokenReserveAndCreate({
-      sender: 'attacker',
-      symbol: 'EVIL',
-      precision: 3,
-      maxSupplyRaw: '1000000',
-      mintable: false,
-      mode: 'l1_backed',
-      backingAsset: 'HIVE',
-      vaultAccount: 'binance',
-    }),
-  );
-
-  const swap = buildPoolSwap({
-    sender: 'bob',
-    route: ['pizza:whive:50'],
-    tokenIn: 'whive',
-    amountInRaw: '10000',
-    minOutRaw: '9000',
-    maxBlock: 95000100,
-    feeTo: 'hive-swap-fees',
+  assert.deepEqual(activeJson(g.token_issue, 'alice'), {
+    op: 'token.issue', symbol: 'PIZZA', to: 'bob', amount: '1000', memo: 'welcome',
   });
-  const swapBody = JSON.parse(swap[1].json);
-  assert.equal(swapBody.op, 'pool.swap');
-  assert.deepEqual(swapBody.route, ['PIZZA:WHIVE:50']);
-  assert.equal(swapBody.fee_to, 'hive-swap-fees');
+  assert.deepEqual(activeJson(g.token_renounce_mint, 'alice'), { op: 'token.renounce_mint', symbol: 'PIZZA' });
+  assert.deepEqual(activeJson(g.token_transfer_issuer, 'alice'), {
+    op: 'token.transfer_issuer', symbol: 'PIZZA', new_issuer: 'bob',
+  });
+  assert.deepEqual(activeJson(g.token_set_meta, 'bob'), {
+    op: 'token.set_meta',
+    symbol: 'PIZZA',
+    metadata: {
+      name: 'Hive Pizza v2',
+      icon_url: 'https://hive.pizza/icon.png',
+      website: 'https://hive.pizza',
+      description: 'Updated description',
+      metadata_uri: 'ipfs://QmUpdatedMeta',
+    },
+  });
+  assert.deepEqual(activeJson(g.token_stake, 'alice'), { op: 'token.stake', symbol: 'PIZZA', amount: '5000', to: 'bob' });
+  assert.deepEqual(activeJson(g.token_unstake, 'bob'), { op: 'token.unstake', symbol: 'PIZZA', amount: '2000' });
+  assert.deepEqual(activeJson(g.token_cancel_unstake, 'bob'), { op: 'token.cancel_unstake', unstake_id: 1 });
+  assert.deepEqual(activeJson(g.token_delegate, 'bob'), {
+    op: 'token.delegate', symbol: 'PIZZA', to: 'alice', amount: '1000',
+  });
+  assert.deepEqual(activeJson(g.token_undelegate, 'bob'), {
+    op: 'token.undelegate', symbol: 'PIZZA', from: 'alice', amount: '1000',
+  });
+  assert.deepEqual(activeJson(g.token_transfer, 'alice'), {
+    op: 'token.transfer', symbol: 'PIZZA', to: 'bob', amount: '500', memo: 'gift',
+  });
+  assert.deepEqual(activeJson(g.token_burn, 'bob'), { op: 'token.burn', symbol: 'PIZZA', amount: '1000' });
 
-  // Rejects old 2-part PoolId without fee tier
-  assert.throws(() =>
-    buildPoolSwap({
-      sender: 'bob',
-      route: ['PIZZA:WHIVE'],
-      tokenIn: 'WHIVE',
-      amountInRaw: '10000',
-      minOutRaw: '9000',
-      maxBlock: 95000100,
-    }),
-  );
+  assert.deepEqual(activeJson(g.order_create, 'alice'), {
+    op: 'order.create',
+    token: 'PIZZA',
+    sell_amount: '10000',
+    want_hive: '50000',
+    min_fill_hive: '1000',
+    expiry_block: 95000500,
+  });
+  assert.deepEqual(activeJson(g.order_cancel, 'alice'), { op: 'order.cancel', order_id: 1 });
 
-  // Scaled claim burn: 25.000 HBD -> 0.025 HBD (25 raw); small 1.000 HIVE -> min 0.010 HIVE (10 raw)
+  // Claim: max(0.010, 0.10% of 25.000) = 0.025 HIVE lock fee to @hive-swap-fees.
+  assert.deepEqual(g.order_claim, [
+    'transfer',
+    { from: 'bob', to: 'hive-swap-fees', amount: '0.025 HIVE', memo: 'hivedex:claim:1:25000' },
+  ]);
+  assert.deepEqual(g.order_claim_partner, [
+    'transfer',
+    { from: 'bob', to: 'hive-swap-fees', amount: '0.025 HIVE', memo: 'hivedex:claim:1:25000:peakd:50' },
+  ]);
+  // Fill: exact claimed HIVE straight to the seller.
+  assert.deepEqual(g.order_fill, [
+    'transfer',
+    { from: 'bob', to: 'alice', amount: '25.000 HIVE', memo: 'hivedex:fill:7' },
+  ]);
+});
+
+test('golden file consumed by the Rust parser test is up to date', () => {
+  const committed = JSON.parse(readFileSync(GOLDEN_PATH, 'utf8'));
+  assert.deepEqual(committed, JSON.parse(JSON.stringify(goldenOps())), 'run `node test/emit-golden.mjs` after `npm run build`');
+});
+
+test('builders reject inputs the protocol would reject or ignore', () => {
+  const create = { sender: 'alice', symbol: 'PIZZA', precision: 3, maxSupplyRaw: '1000000', mintable: true };
+  assert.throws(() => buildTokenReserveAndCreate({ ...create, symbol: 'HIVE' }));
+  assert.throws(() => buildTokenReserveAndCreate({ ...create, mintable: false }));
+  assert.throws(() => buildTokenReserveAndCreate({ ...create, unstakeCooldownBlocks: 100 }));
+
+  const order = { seller: 'alice', token: 'PIZZA', sellAmountRaw: '1', wantHiveRaw: '1000', expiryBlock: 1 };
+  assert.throws(() => buildOrderCreate({ ...order, wantHiveRaw: '999' }));
+  assert.throws(() => buildOrderCreate({ ...order, minFillHiveRaw: '999' }));
+  assert.throws(() => buildOrderCreate({ ...order, minFillHiveRaw: '1001' }));
+  assert.throws(() => buildOrderCreate({ ...order, sellAmountRaw: '0' }));
+
   assert.equal(computeRequiredClaimBurn('1000'), '10');
   assert.equal(computeRequiredClaimBurn('25000'), '25');
-  const claim = buildOrderClaim({
-    buyer: 'bob',
-    orderId: 42,
-    l1AmountRaw: '25000',
-    burnAsset: 'HBD',
-    feeTo: 'hive-swap-fees',
-  });
-  assert.equal(claim[1].to, 'hive-swap-fees');
-  assert.equal(claim[1].amount, '0.025 HBD');
-  assert.equal(claim[1].memo, 'hivedex:claim:42:25000:hive-swap-fees');
-
-  // Memo injection blocked by account validation
-  assert.throws(() =>
-    buildOrderClaim({
-      buyer: 'bob',
-      orderId: 42,
-      l1AmountRaw: '25000',
-      feeTo: 'bad:colon',
-    }),
-  );
-
-  const fill = buildOrderFill({
-    buyer: 'bob',
-    seller: 'alice',
-    claimId: 7,
-    l1AmountRaw: '25000',
-    asset: 'HBD',
-  });
-  assert.equal(fill[1].to, 'alice');
-  assert.equal(fill[1].amount, '25.000 HBD');
-  assert.equal(fill[1].memo, 'hivedex:fill:7');
-
-  const others = [
-    buildTokenIssue({ issuer: 'alice', symbol: 'PIZZA', to: 'bob', amountRaw: '1000' }),
-    buildTokenRenounceMint({ issuer: 'alice', symbol: 'PIZZA' }),
-    buildTokenTransferIssuer({ issuer: 'alice', symbol: 'PIZZA', newIssuer: 'bob' }),
-    buildTokenSetMeta({
-      issuer: 'alice',
-      symbol: 'PIZZA',
-      metadata: { name: 'Pizza', icon_url: 'ipfs://QmTest', website: 'https://hive.pizza', description: 'Yum', metadata_uri: '' },
-    }),
-    buildTokenStake({ sender: 'alice', symbol: 'PIZZA', amountRaw: '1000' }),
-    buildTokenUnstake({ sender: 'alice', symbol: 'PIZZA', amountRaw: '500' }),
-    buildTokenCancelUnstake({ sender: 'alice', unstakeId: 1 }),
-    buildTokenDelegate({ sender: 'alice', symbol: 'PIZZA', to: 'bob', amountRaw: '250' }),
-    buildTokenUndelegate({ sender: 'alice', symbol: 'PIZZA', from: 'bob', amountRaw: '250' }),
-    buildTokenTransfer({ sender: 'alice', symbol: 'PIZZA', to: 'bob', amountRaw: '500' }),
-    buildTokenBurn({ sender: 'bob', symbol: 'WHIVE', amountRaw: '1000', memo: 'bob' }),
-    buildPoolCreate({ sender: 'alice', tokenA: 'PIZZA', tokenB: 'WHIVE', amountARaw: '100000', amountBRaw: '100000', totalFeeBps: 50 }),
-    buildPoolAddLiquidity({ sender: 'alice', poolId: 'PIZZA:WHIVE:50', amountADesiredRaw: '5000', amountBDesiredRaw: '5000', minARaw: '4900', minBRaw: '4900', maxBlock: 95000200 }),
-    buildPoolRemoveLiquidity({ sender: 'alice', poolId: 'PIZZA:WHIVE:50', lpSharesRaw: '1000', minARaw: '1', minBRaw: '1', maxBlock: 95000200 }),
-    buildOrderCreate({ seller: 'alice', token: 'PIZZA', sellAmountRaw: '10000', wantAsset: 'HBD', wantAmountL1Raw: '50000', expiryBlock: 95000500 }),
-    buildOrderCancel({ seller: 'alice', orderId: 1 }),
-    buildVaultPegIn({ sender: 'alice', vaultAccount: 'hivevault', amountL1Raw: '100000', asset: 'HIVE' }),
-  ];
-  assert.equal(others.length, 17);
+  assert.equal(computeRequiredClaimBurn('25001'), '26');
+  const claim = { buyer: 'bob', orderId: 42, l1AmountRaw: '25000' };
+  assert.throws(() => buildOrderClaim({ ...claim, feeTo: 'bad:colon', feeBps: 10 }));
+  assert.throws(() => buildOrderClaim({ ...claim, feeTo: 'peakd', feeBps: 76 }));
+  assert.throws(() => buildOrderClaim({ ...claim, feeTo: 'peakd' }));
+  assert.throws(() => buildOrderClaim({ ...claim, feeBps: 10 }));
+  // A 0 bps partner fee or the protocol fee account adds nothing, so the memo stays 3-part.
+  assert.equal(buildOrderClaim({ ...claim, feeTo: 'peakd', feeBps: 0 })[1].memo, 'hivedex:claim:42:25000');
+  assert.equal(buildOrderClaim({ ...claim, feeTo: 'hive-swap-fees', feeBps: 25 })[1].memo, 'hivedex:claim:42:25000');
 });

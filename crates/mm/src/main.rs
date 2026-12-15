@@ -39,8 +39,8 @@ use crate::config::{
     load_markets_from_toml, MarketFileConfig, ResolvedMarketConfig, StrategyDefaults,
 };
 use crate::hive_tx::{
-    format_hive_l1, format_utc_date, recover_hive_buffer_signer, HiveBroadcaster, HiveOperation,
-    HivePrivateKey,
+    format_hive_l1, format_utc_date, recover_hive_buffer_signer, BroadcastOutcomeUnknown,
+    HiveBroadcaster, HiveOperation, HivePrivateKey,
 };
 use crate::ledger::{FlowSample, IntentFillCommit, LimitBidRecord, MmLedger, TokenMarketState};
 use crate::strategy::{
@@ -57,6 +57,8 @@ const MAX_HBD_CONVERT_PER_TICK_RAW: u128 = 50_000; // 50.000 HBD max slice per t
 const OFFICIAL_RPC_HOST: &str = "rpc.hive-swap.com";
 const OFFICIAL_RPC_ACCOUNT: &str = "hive-swap.com";
 const MIN_NODE_REWARD_STAKE_WHOLE: u128 = 100; // 100 SWAP minimum staked to qualify for verified node rewards
+const MIN_BUYBACK_REF_CANDLES: usize = 4; // valid 1h candles required for the buyback reference price
+const MAX_BUYBACK_CANDLE_AGE_BLOCKS: u64 = 3_600; // newest valid 1h candle (1,200-block bucket) must start within ~3h of head
 
 /// Open-source, self-hosted Rust Multi-Token Market Maker & Personal Limit Buy Engine (`hivedex-mm`).
 ///
@@ -87,6 +89,7 @@ struct Args {
     account: String,
 
     /// Operator's Hive Active private key (WIF). Not required if `--dry-run` is set.
+    /// Pass it only via the `MM_ACTIVE_KEY` env var (never on the command line, where `ps` can read it).
     #[arg(long, env = "MM_ACTIVE_KEY", default_value = "", hide_env_values = true)]
     active_key: String,
 
@@ -129,6 +132,14 @@ struct Args {
     /// Anti-manipulation ceiling: skip buyback if cheapest Ask exceeds recent 1h TWAP by more than this bps (default 500 = +5%)
     #[arg(long, env = "MM_BUYBACK_MAX_PREMIUM_BPS", default_value_t = 500)]
     buyback_max_premium_bps: u16,
+
+    /// Optional absolute ceiling in HIVE per whole token the buyback will ever pay (e.g. "0.050"; empty or "0" = none)
+    #[arg(long, env = "MM_BUYBACK_MAX_PRICE_HIVE", default_value = "")]
+    buyback_max_price_hive: String,
+
+    /// Max HIVE committed to TWAP buyback claims per UTC day, lock fees included ("0" = unlimited)
+    #[arg(long, env = "MM_BUYBACK_DAILY_CAP_HIVE", default_value = "100.000")]
+    buyback_daily_cap_hive: String,
 
     /// Share of bought-back tokens permanently burned via `token.burn` in bps (default 7500 = 75%)
     #[arg(long, env = "MM_BUYBACK_BURN_BPS", default_value_t = 7500)]
@@ -227,6 +238,8 @@ struct BuybackConfig {
     pct_bps: u16,
     min_hive_raw: u128,
     max_premium_bps: u16,
+    max_price_hive: Option<f64>,
+    daily_cap_hive_raw: u128,
     burn_bps: u16,
     staker_bps: u16,
     node_bps: u16,
@@ -488,9 +501,10 @@ async fn verify_operator_signature(
                 .get_account_authorized_pubkeys(&st.account)
                 .await
                 .map_err(|e| {
+                    warn!(error = %e, "failed to fetch on-chain Hive keys");
                     (
                         StatusCode::BAD_GATEWAY,
-                        format!("failed to verify on-chain Hive keys: {e}"),
+                        "failed to verify on-chain Hive keys".to_string(),
                     )
                 })?;
             *st.auth_key_cache.write().await = Some(CachedAuthKeys {
@@ -648,11 +662,14 @@ async fn quote_handler(
             Json(json!({ "ok": false, "error": "Amount out of solver bid depth or risk caps" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": format!("quote error: {e}") })),
-        )
-            .into_response(),
+        Err(e) => {
+            warn!(token = %tok, error = %e, "quote error");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "quote unavailable" })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -785,9 +802,10 @@ async fn create_bid_handler(
     let prec = match fetch_token_precision(&st, &tok).await {
         Ok(p) => p,
         Err(e) => {
+            warn!(token = %tok, error = %e, "token lookup failed");
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": format!("token {tok} lookup failed: {e}") })),
+                Json(json!({ "ok": false, "error": format!("token {tok} lookup failed") })),
             )
                 .into_response();
         }
@@ -1629,18 +1647,29 @@ async fn run_buyback_tick(
             return Ok(());
         }
     };
-    let mut valid_closes: Vec<f64> = candles
+    // NOTE: candles aggregate every settled trade, including this bot's own buyback fills and wash trades
+    // between colluding accounts; the candle API carries no counterparty, so they cannot be excluded here.
+    // The >= 4 fresh candles rule, min(median, VWAP), the absolute ceiling and the daily cap bound the damage.
+    let valid: Vec<&CandleRecord> = candles
         .iter()
-        .filter(|c| c.close.is_finite() && c.close > 0.0 && c.volume_hive >= 1_000)
-        .map(|c| c.close)
+        .filter(|c| {
+            c.close.is_finite() && c.close > 0.0 && c.volume_hive >= 1_000 && c.volume_token > 0
+        })
         .collect();
-    if valid_closes.is_empty() {
+    let newest_bucket = valid.iter().map(|c| c.bucket_block).max().unwrap_or(0);
+    if valid.len() < MIN_BUYBACK_REF_CANDLES
+        || newest_bucket.saturating_add(MAX_BUYBACK_CANDLE_AGE_BLOCKS) < head_block
+    {
         warn!(
             token = %bb.token,
-            "skipping TWAP buyback: no >= 1.000 HIVE 1h candles yet to establish safe median TWAP"
+            valid_candles = valid.len(),
+            newest_bucket,
+            head_block,
+            "skipping TWAP buyback: need >= 4 valid (>= 1.000 HIVE) 1h candles, newest within ~3h (fail-closed)"
         );
         return Ok(());
     }
+    let mut valid_closes: Vec<f64> = valid.iter().map(|c| c.close).collect();
     valid_closes.sort_by(|a, b| a.total_cmp(b));
     let mid = valid_closes.len() / 2;
     let twap_median = if valid_closes.len() % 2 == 1 {
@@ -1648,14 +1677,27 @@ async fn run_buyback_tick(
     } else {
         (valid_closes[mid - 1] + valid_closes[mid]) * 0.5
     };
-    let max_allowed = twap_median * (1.0 + (bb.max_premium_bps as f64) / 10_000.0);
+    // Volume-weighted price over the same candles (sum HIVE / sum tokens): thin wash prints barely move it.
+    let sum_hive: u128 = valid.iter().map(|c| c.volume_hive).sum();
+    let sum_tok: u128 = valid.iter().map(|c| c.volume_token).sum();
+    let vwap = ((sum_hive as f64) / 1_000.0) / ((sum_tok as f64) / tok_scale);
+    if !vwap.is_finite() || vwap <= 0.0 {
+        warn!(token = %bb.token, "skipping TWAP buyback: invalid candle VWAP (fail-closed)");
+        return Ok(());
+    }
+    let reference = twap_median.min(vwap);
+    let mut max_allowed = reference * (1.0 + (bb.max_premium_bps as f64) / 10_000.0);
+    if let Some(cap) = bb.max_price_hive {
+        max_allowed = max_allowed.min(cap);
+    }
     if best_price_hive > max_allowed {
         warn!(
             token = %bb.token,
             best_price_hive,
             twap_median,
+            vwap,
             max_allowed,
-            "skipping TWAP buyback: cheapest Ask exceeds median TWAP anti-spike ceiling"
+            "skipping TWAP buyback: cheapest Ask exceeds TWAP anti-spike / absolute ceiling"
         );
         return Ok(());
     }
@@ -1667,6 +1709,18 @@ async fn run_buyback_tick(
     }
     let lock_fee = required_claim_burn(buy_hive)?;
     if hive_raw < buy_hive.saturating_add(lock_fee) {
+        return Ok(());
+    }
+    let today = format_utc_date(now);
+    let commit_hive = buy_hive.saturating_add(lock_fee);
+    if bb.daily_cap_hive_raw > 0
+        && st
+            .ledger
+            .buyback_daily_spent_hive(&today)?
+            .saturating_add(commit_hive)
+            > bb.daily_cap_hive_raw
+    {
+        warn!(token = %bb.token, "skipping TWAP buyback: daily buyback HIVE cap reached");
         return Ok(());
     }
 
@@ -1689,8 +1743,19 @@ async fn run_buyback_tick(
             amount_hive_raw: lock_fee,
             memo,
         };
-        let tx_id = st.hive.broadcast_ops(&[op], key).await?;
+        // Pre-commit the interval so a failed/ambiguous broadcast is not retried on the next 3s tick.
         st.ledger.set_last_buyback_unix(now)?;
+        let tx_id = match st.hive.broadcast_ops(&[op], key).await {
+            Ok(tx_id) => tx_id,
+            Err(e) => {
+                if e.is::<BroadcastOutcomeUnknown>() {
+                    // The claim may have opened on-chain: count it against the daily cap conservatively.
+                    st.ledger.record_buyback_spend(&today, commit_hive)?;
+                }
+                return Err(e);
+            }
+        };
+        st.ledger.record_buyback_spend(&today, commit_hive)?;
         info!(
             token = %bb.token,
             order_id = best_ord.order_id,
@@ -1910,24 +1975,45 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
         return Ok(());
     }
 
-    // 2. Fill open 1-click sell intents designated to this solver across all allowed tokens
-    let intents_url = format!(
-        "{}/v1/intents?solver={}&status=open&limit=50",
-        st.hivedex_rpc_url, st.account
-    );
-    let intents_resp: IntentsResp = st
-        .rpc_client
-        .get(&intents_url)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    // 2. Fill open 1-click sell intents designated to this solver. Query each allowed token separately at the
+    //    API max (200) so a flood of dust intents on one token cannot push real intents out of the window.
+    let token_filters: Vec<Option<String>> = if st.allow_all_tokens {
+        vec![None]
+    } else {
+        let mut syms = st.allowed_tokens.read().await.clone();
+        syms.extend(st.markets.read().await.keys().cloned());
+        syms.into_iter().map(Some).collect()
+    };
+    let mut open_intents: Vec<IntentRecord> = Vec::new();
+    for tok in &token_filters {
+        let mut intents_url = format!(
+            "{}/v1/intents?solver={}&status=open&limit=200",
+            st.hivedex_rpc_url, st.account
+        );
+        if let Some(sym) = tok {
+            intents_url.push_str(&format!("&token={sym}"));
+        }
+        let resp: Result<IntentsResp> = async {
+            Ok(st
+                .rpc_client
+                .get(&intents_url)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?)
+        }
+        .await;
+        match resp {
+            Ok(r) => open_intents.extend(r.intents),
+            Err(e) => warn!(token = ?tok, error = %e, "failed to fetch open solver intents"),
+        }
+    }
 
     // Track tokens that already filled 1 strategy-ladder intent this tick so the ladder/skew/circuit breaker recomputes before another fill.
     let mut filled_strategy_tokens: BTreeSet<String> = BTreeSet::new();
 
-    for intent in intents_resp.intents {
+    for intent in open_intents {
         if !is_token_allowed(st, &intent.token).await {
             continue;
         }
@@ -2072,14 +2158,21 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
         }
 
         let memo = format!("hivedex:fill_intent:{}", intent.intent_id);
-        if let Some(existing_tx) = st
+        match st
             .hive
             .find_sent_transfer_by_memo(&st.account, &intent.seller, &memo, 500)
-            .await?
+            .await
         {
-            st.ledger
-                .mark_intent_paid_existing(intent.intent_id, &existing_tx)?;
-            continue;
+            Ok(Some(existing_tx)) => {
+                st.ledger
+                    .mark_intent_paid_existing(intent.intent_id, &existing_tx)?;
+                continue;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(intent_id = intent.intent_id, error = %e, "skipping intent: L1 history check failed");
+                continue;
+            }
         }
 
         if st.dry_run {
@@ -2115,7 +2208,24 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             amount_hive_raw: intent.min_hive,
             memo,
         };
-        let tx_id = st.hive.broadcast_ops(&[op], key).await?;
+        let tx_id = match st.hive.broadcast_ops(&[op], key).await {
+            Ok(tx_id) => tx_id,
+            Err(e) if e.is::<BroadcastOutcomeUnknown>() => {
+                // The transfer may have been relayed. Record the spend as if it happened (daily caps, budget,
+                // circuit breaker, bid consumption); the pending marker stays so the intent is never paid twice.
+                warn!(
+                    intent_id = intent.intent_id,
+                    error = %e,
+                    "fill_intent broadcast outcome unknown; recording spend conservatively"
+                );
+                format!("pending:{now}")
+            }
+            Err(e) => {
+                // Nothing was sent; the pending marker keeps this intent from being retried (unchanged behaviour).
+                warn!(intent_id = intent.intent_id, error = %e, "fill_intent broadcast failed before sending");
+                continue;
+            }
+        };
 
         st.ledger.record_intent_fill_atomic(&IntentFillCommit {
             intent_id: intent.intent_id,
@@ -2227,12 +2337,28 @@ async fn main() -> Result<()> {
         let min_hive_raw = parse_decimal_to_raw(&args.buyback_min_hive, 3)
             .map_err(|e| anyhow::anyhow!("invalid MM_BUYBACK_MIN_HIVE: {e}"))?
             .max(DEFAULT_MIN_FILL_HIVE);
+        let max_price_hive = match args.buyback_max_price_hive.trim() {
+            "" => None,
+            raw => {
+                let p: f64 = raw
+                    .parse()
+                    .map_err(|e| anyhow::anyhow!("invalid MM_BUYBACK_MAX_PRICE_HIVE: {e}"))?;
+                if !p.is_finite() || p < 0.0 {
+                    bail!("invalid MM_BUYBACK_MAX_PRICE_HIVE: must be a finite price >= 0");
+                }
+                (p > 0.0).then_some(p)
+            }
+        };
+        let daily_cap_hive_raw = parse_decimal_to_raw(&args.buyback_daily_cap_hive, 3)
+            .map_err(|e| anyhow::anyhow!("invalid MM_BUYBACK_DAILY_CAP_HIVE: {e}"))?;
         Some(BuybackConfig {
             token: sym,
             interval_secs: args.buyback_interval_secs.max(30),
             pct_bps: args.buyback_pct_bps.clamp(10, 5_000),
             min_hive_raw,
             max_premium_bps: args.buyback_max_premium_bps.clamp(50, 5_000),
+            max_price_hive,
+            daily_cap_hive_raw,
             burn_bps: args.buyback_burn_bps,
             staker_bps: args.buyback_staker_bps,
             node_bps: args.buyback_node_bps,

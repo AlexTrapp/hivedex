@@ -1,16 +1,10 @@
 import {
   AccountBalances,
-  CandleInterval,
-  CandleRecord,
   ClaimRecord,
-  L1Asset,
   NodeStatus,
   OrderRecord,
-  PoolRecord,
   StakerSummary,
-  SwapQuote,
   TokenRecord,
-  VaultSummary,
 } from './types.js';
 
 export interface ConsensusCheck {
@@ -102,55 +96,15 @@ export class HiveDexClient {
     return this.getJson<AccountBalances>(`/v1/balances/${encodeURIComponent(account)}`, true);
   }
 
-  async getPools(): Promise<PoolRecord[]> {
-    const res = await this.getJson<{ pools: PoolRecord[] }>('/v1/pools');
-    return res.pools;
-  }
-
-  async getPoolCandles(
-    poolId: string,
-    interval: CandleInterval = '1h',
-    limit = 200,
-  ): Promise<CandleRecord[]> {
-    const qs = new URLSearchParams({ interval, limit: String(limit) });
-    const res = await this.getJson<{ candles: CandleRecord[] }>(
-      `/v1/pools/${encodeURIComponent(poolId.toUpperCase())}/candles?${qs.toString()}`,
-    );
-    return res.candles;
-  }
-
-  async getQuote(params: {
-    from: string;
-    to: string;
-    amountRaw: string;
-    feeTo?: string;
-  }): Promise<SwapQuote> {
-    const qs = new URLSearchParams({
-      from: params.from.toUpperCase(),
-      to: params.to.toUpperCase(),
-      amount: params.amountRaw,
-    });
-    if (params.feeTo) qs.set('fee_to', params.feeTo);
-    const res = await this.getJson<{ quote: SwapQuote }>(`/v1/quote?${qs.toString()}`, true);
-    return res.quote;
-  }
-
   async getOrders(params?: {
     token?: string;
-    asset?: L1Asset;
     status?: 'open' | 'filled' | 'cancelled' | 'expired' | 'all';
   }): Promise<{ orders: OrderRecord[]; active_claims: ClaimRecord[] }> {
     const qs = new URLSearchParams();
     if (params?.token) qs.set('token', params.token.toUpperCase());
-    if (params?.asset) qs.set('asset', params.asset);
     if (params?.status) qs.set('status', params.status);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return this.getJson<{ orders: OrderRecord[]; active_claims: ClaimRecord[] }>(`/v1/orders${suffix}`, true);
-  }
-
-  async getVaults(): Promise<VaultSummary[]> {
-    const res = await this.getJson<{ vaults: VaultSummary[] }>('/v1/vaults');
-    return res.vaults;
   }
 
   /**

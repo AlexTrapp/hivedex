@@ -1,16 +1,19 @@
 export const HIVEDEX_PROTOCOL_ID = 'hivedex';
-export const HIVEDEX_TOKEN_CREATE_FEE_ACCOUNT = 'hive-swap-fees';
-export const HIVEDEX_RESERVE_HIVE_RAW = '1000'; // 1.000 HIVE anti-spam token creation fee
-export const HIVEDEX_MIN_CLAIM_BURN_RAW = '10'; // 0.010 HIVE or HBD minimum
-export const HIVEDEX_CLAIM_BURN_BPS = 10; // 0.10% of l1_amount
-export const HIVEDEX_ALLOWED_FEE_TIERS = [25, 50, 100] as const;
+/** Destination of the token-creation / symbol-reservation fee (`hivedex:reserve:<SYMBOL>`). */
+export const HIVEDEX_TOKEN_CREATE_FEE_ACCOUNT = 'hive-swap.com';
+/** Destination of the order claim-lock fee (`hivedex:claim:...`); also receives the 0.25% base trade fee. */
+export const HIVEDEX_CLAIM_FEE_ACCOUNT = 'hive-swap-fees';
+export const HIVEDEX_RESERVE_HIVE_RAW = '50000'; // 50.000 HIVE token creation fee (minimum)
+export const HIVEDEX_MIN_CLAIM_BURN_RAW = '10'; // 0.010 HIVE minimum claim-lock fee
+export const HIVEDEX_CLAIM_BURN_BPS = 10; // 0.10% of the claimed HIVE amount
+export const HIVEDEX_MIN_ORDER_HIVE_RAW = '1000'; // 1.000 HIVE minimum want_hive / min_fill_hive
+export const HIVEDEX_PROTOCOL_TRADE_FEE_BPS = 25; // 0.25% base fee, credited by consensus to @hive-swap-fees
+export const HIVEDEX_MAX_PARTNER_FEE_BPS = 75; // 0.75% max optional partner fee on top of the base fee
 export const HIVEDEX_RESERVED_SYMBOLS = ['HIVE', 'HBD', 'VESTS', 'HP', 'STEEM', 'SBD'] as const;
 export const HIVEDEX_MIN_UNSTAKE_COOLDOWN_BLOCKS = 1200; // ~1 hour
 export const HIVEDEX_MAX_UNSTAKE_COOLDOWN_BLOCKS = 806400; // ~28 days
 
-export type FeeTierBps = (typeof HIVEDEX_ALLOWED_FEE_TIERS)[number];
 export type L1Asset = 'HIVE' | 'HBD';
-export type TokenMode = 'standard' | 'l1_backed';
 
 export interface TokenMetadata {
   name: string;
@@ -27,7 +30,6 @@ export interface TokenRecord {
   max_supply: string;
   supply: string;
   mintable: boolean;
-  mode: TokenMode;
   unstake_cooldown_blocks?: number;
   created_block: number;
   last_meta_block?: number;
@@ -54,43 +56,6 @@ export interface StakerSummary {
   pending_unstake: string;
 }
 
-export interface PoolRecord {
-  pool_id: string;
-  token_a: string;
-  token_b: string;
-  reserve_a: string;
-  reserve_b: string;
-  total_lp_shares: string;
-  total_fee_bps: FeeTierBps;
-  cumulative_vol_a: string;
-  cumulative_vol_b: string;
-  cumulative_lp_fees_a: string;
-  cumulative_lp_fees_b: string;
-  created_block: number;
-}
-
-export interface QuoteHop {
-  pool_id: string;
-  token_in: string;
-  token_out: string;
-  amount_in: string;
-  amount_out: string;
-  total_fee: string;
-  referrer_fee: string;
-  lp_fee: string;
-  total_fee_bps: number;
-}
-
-export interface SwapQuote {
-  token_in: string;
-  token_out: string;
-  amount_in: string;
-  amount_out: string;
-  referrer_fee: string;
-  route: string[];
-  hops: QuoteHop[];
-}
-
 export interface OrderRecord {
   order_id: number;
   seller: string;
@@ -98,9 +63,8 @@ export interface OrderRecord {
   sell_total: string;
   sell_available: string;
   sell_claimed: string;
-  want_asset: L1Asset;
-  want_total: string;
-  min_fill_l1: string;
+  want_hive: string;
+  min_fill_hive: string;
   created_block: number;
   expiry_block: number;
   status: 'open' | 'filled' | 'cancelled' | 'expired';
@@ -113,31 +77,12 @@ export interface ClaimRecord {
   seller: string;
   token: string;
   token_amount: string;
-  want_asset: L1Asset;
-  expected_l1_amount: string;
+  expected_hive: string;
   fee_to: string | null;
+  fee_bps: number;
   created_block: number;
   expires_block: number;
   status: 'active' | 'filled' | 'expired';
-}
-
-export interface VaultRecord {
-  symbol: string;
-  backing_asset: L1Asset;
-  vault_account: string;
-  withdraw_fee_bps: number;
-  tracked_l1_balance: string;
-  pending_withdrawals_total: string;
-  pending_withdrawals_count: number;
-  fulfilled_count: number;
-  total_payout_blocks: number;
-}
-
-export interface VaultSummary {
-  vault: VaultRecord;
-  l2_supply: string;
-  solvent: boolean;
-  avg_payout_blocks: number | null;
 }
 
 export interface NodeStatus {
@@ -154,20 +99,7 @@ export interface NodeStatus {
   archive_mode?: boolean;
   token_create_fee_hive_raw?: string;
   token_create_fee_account?: string;
-}
-
-export type CandleInterval = '5m' | '15m' | '1h' | '4h' | '1d';
-
-export interface CandleRecord {
-  bucket_block: number;
-  timestamp: string;
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-  volume_a: string;
-  volume_b: string;
-  trades: number;
+  claim_fee_account?: string;
 }
 
 export interface AccountBalances {
@@ -178,7 +110,6 @@ export interface AccountBalances {
   delegated_in?: Record<string, string>;
   pending_unstake?: Record<string, string>;
   pending_unstakes?: UnstakeRecord[];
-  lp_shares: Record<string, string>;
 }
 
 export type HiveCustomJsonTuple = [

@@ -8,6 +8,7 @@ use clap::Parser;
 use hivedex_api::{build_router, AppState, WsEvent};
 use hivedex_engine::{Engine, EngineConfig};
 use hivedex_hive_rpc::HiveRpcClient;
+use hivedex_protocol::constants::MAINNET_GENESIS_BLOCK;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tracing::{error, info, warn};
@@ -19,10 +20,10 @@ struct Cli {
     #[arg(long, env = "HIVEDEX_DATA_DIR", default_value = "./data")]
     data_dir: PathBuf,
 
-    /// Hive L1 genesis block to start indexing from.
-    /// When set to 0 on a fresh DB, initializes to current Hive L1 LIB.
-    #[arg(long, env = "HIVEDEX_GENESIS_BLOCK", default_value_t = 0)]
-    genesis_block: u64,
+    /// Hive L1 genesis block to start indexing from (default: mainnet genesis 112549930).
+    /// DEV ONLY: 0 on a fresh DB initializes to the current Hive L1 LIB, which does NOT match mainnet state.
+    #[arg(long, env = "HIVEDEX_GENESIS_BLOCK")]
+    genesis_block: Option<u64>,
 
     /// HTTP listen address for the public API.
     #[arg(long, env = "HIVEDEX_BIND", default_value = "0.0.0.0:8080")]
@@ -77,27 +78,35 @@ async fn main() -> Result<()> {
     let db_path = cli.data_dir.join("hivedex.redb");
     let genesis = match Engine::probe_genesis(&db_path)? {
         Some(existing) => {
-            if cli.genesis_block != 0 && cli.genesis_block != existing {
+            if let Some(g) = cli.genesis_block.filter(|g| *g != 0 && *g != existing) {
                 anyhow::bail!(
-                    "HIVEDEX_GENESIS_BLOCK={} does not match existing database genesis_block={}",
-                    cli.genesis_block,
-                    existing
+                    "HIVEDEX_GENESIS_BLOCK={g} does not match existing database genesis_block={existing} \
+                     (mainnet genesis is {MAINNET_GENESIS_BLOCK}; set HIVEDEX_GENESIS_BLOCK={existing} or 0 \
+                     to keep this database, or wipe the data dir to resync from mainnet genesis)"
+                );
+            }
+            if existing != MAINNET_GENESIS_BLOCK {
+                warn!(
+                    genesis_block = existing,
+                    mainnet_genesis_block = MAINNET_GENESIS_BLOCK,
+                    "existing database was NOT initialized from mainnet genesis; its state_root will not match mainnet nodes"
                 );
             }
             existing
         }
-        None => {
-            if cli.genesis_block == 0 {
+        None => match cli.genesis_block.unwrap_or(MAINNET_GENESIS_BLOCK) {
+            0 => {
                 let dgp = rpc.get_dynamic_global_properties().await?;
-                info!(
+                warn!(
                     lib = dgp.last_irreversible_block_num,
-                    "genesis_block=0 on uninitialized DB; initializing to current Hive L1 LIB"
+                    mainnet_genesis_block = MAINNET_GENESIS_BLOCK,
+                    "DEV MODE: genesis_block=0 on uninitialized DB; initializing to current Hive L1 LIB. \
+                     This node will NOT match mainnet state; use HIVEDEX_GENESIS_BLOCK={MAINNET_GENESIS_BLOCK} for mainnet"
                 );
                 dgp.last_irreversible_block_num
-            } else {
-                cli.genesis_block
             }
-        }
+            g => g,
+        },
     };
 
     let engine = Arc::new(Engine::open_with_config(

@@ -21,7 +21,7 @@ cargo test --workspace
 # Run Clippy with warnings denied (required for CI)
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run a local node synced from mainnet genesis
+# Run a local node synced from mainnet genesis (112549930 is the default; 0 = dev-only start at current LIB)
 HIVEDEX_GENESIS_BLOCK=112549930 cargo run -p hivedex-node -- --data-dir ./data --bind 127.0.0.1:8080
 ```
 

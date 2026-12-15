@@ -32,6 +32,8 @@ cp Caddyfile.example Caddyfile
 HIVEDEX_GENESIS_BLOCK=112549930 docker compose up -d --build
 ```
 
+`112549930` (mainnet genesis) is also the default for `docker compose` and `hivedexd`; `HIVEDEX_GENESIS_BLOCK=0` is for local development only (it starts at the current LIB and will not match mainnet state).
+
 > Full node requirements, archive mode, market maker setup, protocol schemas, and SDK guides live at **[hive-swap.com/docs](https://www.hive-swap.com/docs)**.
 
 ## Contributing, Security & License

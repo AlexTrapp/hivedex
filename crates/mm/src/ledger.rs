@@ -166,6 +166,24 @@ impl MmLedger {
         Ok(t.get(utc_date)?.map(|v| v.value()).unwrap_or(0))
     }
 
+    /// HIVE committed to TWAP buyback claims (claim amount + lock fee) on `utc_date`.
+    /// Kept under a `buyback:` key so it never mixes with the MM intent-fill daily total.
+    pub fn buyback_daily_spent_hive(&self, utc_date: &str) -> Result<u128> {
+        self.daily_spent_hive(&format!("buyback:{utc_date}"))
+    }
+
+    pub fn record_buyback_spend(&self, utc_date: &str, hive_raw: u128) -> Result<()> {
+        let key = format!("buyback:{utc_date}");
+        let w = self.db.begin_write()?;
+        {
+            let mut daily = w.open_table(DAILY_SPENT_HIVE)?;
+            let prev = daily.get(key.as_str())?.map(|v| v.value()).unwrap_or(0);
+            daily.insert(key.as_str(), prev.saturating_add(hive_raw))?;
+        }
+        w.commit()?;
+        Ok(())
+    }
+
     pub fn token_daily_spent_hive(&self, token: &str, utc_date: &str) -> Result<u128> {
         let key = format!("{token}:{utc_date}");
         let r = self.db.begin_read()?;

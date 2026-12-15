@@ -1,8 +1,10 @@
 import {
-  FeeTierBps,
   HIVEDEX_CLAIM_BURN_BPS,
+  HIVEDEX_CLAIM_FEE_ACCOUNT,
+  HIVEDEX_MAX_PARTNER_FEE_BPS,
   HIVEDEX_MAX_UNSTAKE_COOLDOWN_BLOCKS,
   HIVEDEX_MIN_CLAIM_BURN_RAW,
+  HIVEDEX_MIN_ORDER_HIVE_RAW,
   HIVEDEX_MIN_UNSTAKE_COOLDOWN_BLOCKS,
   HIVEDEX_PROTOCOL_ID,
   HIVEDEX_RESERVE_HIVE_RAW,
@@ -13,12 +15,10 @@ import {
   HiveTransferTuple,
   L1Asset,
   TokenMetadata,
-  TokenMode,
 } from './types.js';
 
 const MAX_U128 = BigInt('340282366920938463463374607431768211455');
 const SYMBOL_RE = /^[A-Z][A-Z0-9]{1,9}$/;
-const POOL_ID_RE = /^[A-Z][A-Z0-9]{1,9}:[A-Z][A-Z0-9]{1,9}:(25|50|100)$/;
 const HIVE_ACCOUNT_LABEL_RE = /^[a-z][a-z0-9-]*[a-z0-9]$/;
 
 export function assertValidPrecision(precision: number): void {
@@ -36,14 +36,6 @@ export function assertValidSymbol(symbol: string): string {
     throw new Error(`Reserved native Hive symbol cannot be registered: "${sym}"`);
   }
   return sym;
-}
-
-export function assertValidPoolId(poolId: string): string {
-  const pid = poolId.trim().toUpperCase();
-  if (!POOL_ID_RE.test(pid)) {
-    throw new Error(`Invalid HiveDEX pool ID (expected AAA:BBB:50): "${poolId}"`);
-  }
-  return pid;
 }
 
 export function assertValidHiveAccount(account: string): string {
@@ -110,7 +102,7 @@ export function formatHiveL1Amount(raw: string | bigint, asset: L1Asset): string
   return `${formatRawAmount(raw, 3)} ${asset}`;
 }
 
-/** Anti-griefing L1 claim burn: max(0.010, ceil(l1Amount * 10 / 10000)). */
+/** Anti-griefing L1 HIVE claim-lock fee: max(0.010, ceil(l1Amount * 10 / 10000)). */
 export function computeRequiredClaimBurn(l1AmountRaw: string | bigint): string {
   const amt = parseU128(l1AmountRaw, 'l1AmountRaw');
   if (amt === BigInt(0)) {
@@ -134,11 +126,11 @@ function makeCustomJson(sender: string, payload: Record<string, unknown>): HiveC
   ];
 }
 
-function makeTransfer(
+/** HiveDEX only acts on native L1 HIVE transfers; HBD transfers with a `hivedex:` memo are ignored. */
+function makeHiveTransfer(
   from: string,
   to: string,
   amountRaw: string | bigint,
-  asset: L1Asset,
   memo: string,
 ): HiveTransferTuple {
   const cleanFrom = assertValidHiveAccount(from);
@@ -148,15 +140,15 @@ function makeTransfer(
     {
       from: cleanFrom,
       to: cleanTo,
-      amount: formatHiveL1Amount(amountRaw, asset),
+      amount: formatHiveL1Amount(amountRaw, 'HIVE'),
       memo,
     },
   ];
 }
 
 /**
- * Batches the 1.000 HIVE anti-spam symbol reservation (`hivedex:reserve:<SYMBOL>` -> `@hive-swap-fees`)
- * plus `token.create` in one atomic Hive L1 transaction.
+ * Batches the 50.000 HIVE symbol reservation (`hivedex:reserve:<SYMBOL>` -> `@hive-swap.com`)
+ * plus `token.create` in one atomic Hive L1 transaction (Active key).
  */
 export function buildTokenReserveAndCreate(params: {
   sender: string;
@@ -166,65 +158,45 @@ export function buildTokenReserveAndCreate(params: {
   initialSupplyRaw?: string;
   unstakeCooldownBlocks?: number;
   mintable: boolean;
-  mode: TokenMode;
-  backingAsset?: L1Asset;
-  vaultAccount?: string;
-  withdrawFeeBps?: number;
   metadata?: TokenMetadata;
 }): HiveOpTuple[] {
   const sender = assertValidHiveAccount(params.sender);
   const symbol = assertValidSymbol(params.symbol);
-  const precision = params.mode === 'l1_backed' ? 3 : params.precision;
-  assertValidPrecision(precision);
+  assertValidPrecision(params.precision);
   const maxSupply = parseU128(params.maxSupplyRaw, 'maxSupplyRaw');
   if (maxSupply === BigInt(0)) {
     throw new Error('maxSupplyRaw must be > 0');
   }
+  const initSup = params.initialSupplyRaw ? parseU128(params.initialSupplyRaw, 'initialSupplyRaw') : BigInt(0);
+  if (initSup > maxSupply) {
+    throw new Error('initialSupplyRaw cannot exceed maxSupplyRaw');
+  }
+  if (!params.mintable && initSup === BigInt(0)) {
+    throw new Error('Non-mintable token requires initialSupplyRaw > 0');
+  }
+  const cd = params.unstakeCooldownBlocks ?? 0;
+  if (cd !== 0 && (!Number.isInteger(cd) || cd < HIVEDEX_MIN_UNSTAKE_COOLDOWN_BLOCKS || cd > HIVEDEX_MAX_UNSTAKE_COOLDOWN_BLOCKS)) {
+    throw new Error(`unstakeCooldownBlocks must be 0 or ${HIVEDEX_MIN_UNSTAKE_COOLDOWN_BLOCKS}..=${HIVEDEX_MAX_UNSTAKE_COOLDOWN_BLOCKS}`);
+  }
 
-  const reserveOp = makeTransfer(
+  const reserveOp = makeHiveTransfer(
     sender,
     HIVEDEX_TOKEN_CREATE_FEE_ACCOUNT,
     HIVEDEX_RESERVE_HIVE_RAW,
-    'HIVE',
     `hivedex:reserve:${symbol}`,
   );
   const payload: Record<string, unknown> = {
     op: 'token.create',
     symbol,
-    precision,
+    precision: params.precision,
     max_supply: maxSupply.toString(),
-    mintable: params.mode === 'l1_backed' ? false : params.mintable,
-    mode: params.mode,
+    mintable: params.mintable,
   };
-  if (params.mode === 'standard') {
-    const initSup = params.initialSupplyRaw ? parseU128(params.initialSupplyRaw, 'initialSupplyRaw') : BigInt(0);
-    if (initSup > maxSupply) {
-      throw new Error('initialSupplyRaw cannot exceed maxSupplyRaw');
-    }
-    if (!params.mintable && initSup === BigInt(0)) {
-      throw new Error('Non-mintable standard token requires initialSupplyRaw > 0');
-    }
-    if (initSup > BigInt(0)) {
-      payload.initial_supply = initSup.toString();
-    }
-    const cd = params.unstakeCooldownBlocks ?? 0;
-    if (cd !== 0 && (!Number.isInteger(cd) || cd < HIVEDEX_MIN_UNSTAKE_COOLDOWN_BLOCKS || cd > HIVEDEX_MAX_UNSTAKE_COOLDOWN_BLOCKS)) {
-      throw new Error(`unstakeCooldownBlocks must be 0 or ${HIVEDEX_MIN_UNSTAKE_COOLDOWN_BLOCKS}..=${HIVEDEX_MAX_UNSTAKE_COOLDOWN_BLOCKS}`);
-    }
-    if (cd > 0) {
-      payload.unstake_cooldown_blocks = cd;
-    }
-  } else {
-    if (!params.backingAsset) {
-      throw new Error('l1_backed token requires backingAsset');
-    }
-    const vaultAccount = assertValidHiveAccount(params.vaultAccount ?? '');
-    if (vaultAccount === 'null' || vaultAccount !== sender) {
-      throw new Error('l1_backed vaultAccount must equal sender and cannot be null');
-    }
-    payload.backing_asset = params.backingAsset;
-    payload.vault_account = vaultAccount;
-    payload.withdraw_fee_bps = params.withdrawFeeBps ?? 0;
+  if (initSup > BigInt(0)) {
+    payload.initial_supply = initSup.toString();
+  }
+  if (cd > 0) {
+    payload.unstake_cooldown_blocks = cd;
   }
   if (params.metadata) {
     payload.metadata = {
@@ -399,100 +371,30 @@ export function buildTokenBurn(params: {
   });
 }
 
-export function buildPoolCreate(params: {
-  sender: string;
-  tokenA: string;
-  tokenB: string;
-  amountARaw: string;
-  amountBRaw: string;
-  totalFeeBps: FeeTierBps;
-}): HiveCustomJsonTuple {
-  return makeCustomJson(params.sender, {
-    op: 'pool.create',
-    token_a: assertValidSymbol(params.tokenA),
-    token_b: assertValidSymbol(params.tokenB),
-    amount_a: parseU128(params.amountARaw, 'amountARaw').toString(),
-    amount_b: parseU128(params.amountBRaw, 'amountBRaw').toString(),
-    total_fee_bps: params.totalFeeBps,
-  });
-}
-
-export function buildPoolAddLiquidity(params: {
-  sender: string;
-  poolId: string;
-  amountADesiredRaw: string;
-  amountBDesiredRaw: string;
-  minARaw: string;
-  minBRaw: string;
-  maxBlock: number;
-}): HiveCustomJsonTuple {
-  return makeCustomJson(params.sender, {
-    op: 'pool.add_liquidity',
-    pool_id: assertValidPoolId(params.poolId),
-    amount_a_desired: parseU128(params.amountADesiredRaw, 'amountADesiredRaw').toString(),
-    amount_b_desired: parseU128(params.amountBDesiredRaw, 'amountBDesiredRaw').toString(),
-    min_a: parseU128(params.minARaw, 'minARaw').toString(),
-    min_b: parseU128(params.minBRaw, 'minBRaw').toString(),
-    max_block: params.maxBlock,
-  });
-}
-
-export function buildPoolRemoveLiquidity(params: {
-  sender: string;
-  poolId: string;
-  lpSharesRaw: string;
-  minARaw: string;
-  minBRaw: string;
-  maxBlock: number;
-}): HiveCustomJsonTuple {
-  return makeCustomJson(params.sender, {
-    op: 'pool.remove_liquidity',
-    pool_id: assertValidPoolId(params.poolId),
-    lp_shares: parseU128(params.lpSharesRaw, 'lpSharesRaw').toString(),
-    min_a: parseU128(params.minARaw, 'minARaw').toString(),
-    min_b: parseU128(params.minBRaw, 'minBRaw').toString(),
-    max_block: params.maxBlock,
-  });
-}
-
-export function buildPoolSwap(params: {
-  sender: string;
-  route: string[];
-  tokenIn: string;
-  amountInRaw: string;
-  minOutRaw: string;
-  maxBlock: number;
-  feeTo?: string;
-}): HiveCustomJsonTuple {
-  return makeCustomJson(params.sender, {
-    op: 'pool.swap',
-    route: params.route.map((p) => assertValidPoolId(p)),
-    token_in: assertValidSymbol(params.tokenIn),
-    amount_in: parseU128(params.amountInRaw, 'amountInRaw').toString(),
-    min_out: parseU128(params.minOutRaw, 'minOutRaw').toString(),
-    max_block: params.maxBlock,
-    ...(params.feeTo ? { fee_to: assertValidHiveAccount(params.feeTo) } : {}),
-  });
-}
-
+/** Post a Token -> native L1 HIVE sell order (Active key). Amounts are raw integers (HIVE has 3 decimals). */
 export function buildOrderCreate(params: {
   seller: string;
   token: string;
   sellAmountRaw: string;
-  wantAsset: L1Asset;
-  wantAmountL1Raw: string;
-  minFillL1Raw?: string;
+  wantHiveRaw: string;
+  minFillHiveRaw?: string;
   expiryBlock: number;
 }): HiveCustomJsonTuple {
+  const sellAmount = parseU128(params.sellAmountRaw, 'sellAmountRaw');
+  if (sellAmount === BigInt(0)) throw new Error('sellAmountRaw must be > 0');
+  const minHive = BigInt(HIVEDEX_MIN_ORDER_HIVE_RAW);
+  const wantHive = parseU128(params.wantHiveRaw, 'wantHiveRaw');
+  if (wantHive < minHive) throw new Error('wantHiveRaw must be at least 1.000 HIVE (1000 raw)');
+  const minFill = params.minFillHiveRaw ? parseU128(params.minFillHiveRaw, 'minFillHiveRaw') : undefined;
+  if (minFill !== undefined && (minFill < minHive || minFill > wantHive)) {
+    throw new Error('minFillHiveRaw must be 1.000 HIVE (1000 raw)..=wantHiveRaw');
+  }
   return makeCustomJson(params.seller, {
     op: 'order.create',
     token: assertValidSymbol(params.token),
-    sell_amount: parseU128(params.sellAmountRaw, 'sellAmountRaw').toString(),
-    want_asset: params.wantAsset,
-    want_amount: parseU128(params.wantAmountL1Raw, 'wantAmountL1Raw').toString(),
-    ...(params.minFillL1Raw
-      ? { min_fill_l1: parseU128(params.minFillL1Raw, 'minFillL1Raw').toString() }
-      : {}),
+    sell_amount: sellAmount.toString(),
+    want_hive: wantHive.toString(),
+    ...(minFill !== undefined ? { min_fill_hive: minFill.toString() } : {}),
     expiry_block: params.expiryBlock,
   });
 }
@@ -511,15 +413,18 @@ export function buildOrderCancel(params: {
 }
 
 /**
- * Step 1 of zero-custody L1 order fill: send max(0.010, 0.10% of l1Amount) HIVE/HBD anti-griefing
- * lock fee to `@hive-swap-fees` to reserve the order for up to 60 blocks (clamped to order.expiry_block).
+ * Step 1 of a zero-custody order fill: send the max(0.010, 0.10% of l1AmountRaw) HIVE claim-lock fee to
+ * `@hive-swap-fees` to reserve `l1AmountRaw` of the order for 60 blocks.
+ *
+ * Optional partner fee: `feeTo` receives `feeBps` (0..=75) on top of the 0.25% base protocol fee, which
+ * consensus always credits to `@hive-swap-fees`. `feeTo` and `feeBps` must be given together.
  */
 export function buildOrderClaim(params: {
   buyer: string;
   orderId: number;
   l1AmountRaw: string;
-  burnAsset?: L1Asset;
   feeTo?: string;
+  feeBps?: number;
 }): HiveTransferTuple {
   if (!Number.isInteger(params.orderId) || params.orderId <= 0) {
     throw new Error('orderId must be a positive integer');
@@ -530,47 +435,32 @@ export function buildOrderClaim(params: {
   }
   const burnRaw = computeRequiredClaimBurn(l1Amt);
   const feeTo = params.feeTo ? assertValidHiveAccount(params.feeTo) : undefined;
-  const memo = feeTo
-    ? `hivedex:claim:${params.orderId}:${l1Amt.toString()}:${feeTo}`
-    : `hivedex:claim:${params.orderId}:${l1Amt.toString()}`;
-  return makeTransfer(params.buyer, HIVEDEX_TOKEN_CREATE_FEE_ACCOUNT, burnRaw, params.burnAsset ?? 'HIVE', memo);
+  if ((feeTo === undefined) !== (params.feeBps === undefined)) {
+    throw new Error('feeTo and feeBps must be given together');
+  }
+  const feeBps = params.feeBps ?? 0;
+  if (!Number.isInteger(feeBps) || feeBps < 0 || feeBps > HIVEDEX_MAX_PARTNER_FEE_BPS) {
+    throw new Error(`feeBps must be an integer in 0..=${HIVEDEX_MAX_PARTNER_FEE_BPS}`);
+  }
+  const base = `hivedex:claim:${params.orderId}:${l1Amt.toString()}`;
+  const memo = feeTo && feeTo !== HIVEDEX_CLAIM_FEE_ACCOUNT && feeBps > 0 ? `${base}:${feeTo}:${feeBps}` : base;
+  return makeHiveTransfer(params.buyer, HIVEDEX_CLAIM_FEE_ACCOUNT, burnRaw, memo);
 }
 
-/** Step 2 of zero-custody L1 order fill: send exact L1 HIVE/HBD directly to seller. */
+/** Step 2 of a zero-custody order fill: send exactly the claimed L1 HIVE amount directly to the seller. */
 export function buildOrderFill(params: {
   buyer: string;
   seller: string;
   claimId: number;
   l1AmountRaw: string;
-  asset: L1Asset;
 }): HiveTransferTuple {
   if (!Number.isInteger(params.claimId) || params.claimId <= 0) {
     throw new Error('claimId must be a positive integer');
   }
-  return makeTransfer(
+  return makeHiveTransfer(
     params.buyer,
     params.seller,
     parseU128(params.l1AmountRaw, 'l1AmountRaw'),
-    params.asset,
     `hivedex:fill:${params.claimId}`,
-  );
-}
-
-/** Auto-mint peg-in to any `l1_backed` vault account (zero bot needed). */
-export function buildVaultPegIn(params: {
-  sender: string;
-  vaultAccount: string;
-  amountL1Raw: string;
-  asset: L1Asset;
-  recipient?: string;
-}): HiveTransferTuple {
-  const recipient = params.recipient ? assertValidHiveAccount(params.recipient) : undefined;
-  const memo = recipient ? `hivedex:peg:${recipient}` : 'hivedex:peg';
-  return makeTransfer(
-    params.sender,
-    params.vaultAccount,
-    parseU128(params.amountL1Raw, 'amountL1Raw'),
-    params.asset,
-    memo,
   );
 }

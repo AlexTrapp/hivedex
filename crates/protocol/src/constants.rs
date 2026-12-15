@@ -3,6 +3,10 @@
 pub const PROTOCOL_ID: &str = "hivedex";
 pub const PROTOCOL_VERSION: &str = "1.0.0";
 
+/// Hive L1 block the public HiveDEX mainnet state is derived from. Every mainnet node must replay
+/// from this block to reach the canonical `state_root` (default for `hivedexd --genesis-block`).
+pub const MAINNET_GENESIS_BLOCK: u64 = 112_549_930;
+
 /// Hive's native burn account.
 pub const NULL_ACCOUNT: &str = "null";
 
