@@ -18,7 +18,7 @@ import {
 
 const MAX_U128 = BigInt('340282366920938463463374607431768211455');
 const SYMBOL_RE = /^[A-Z][A-Z0-9]{1,9}$/;
-const POOL_ID_RE = /^[A-Z][A-Z0-9]{1,9}:[A-Z][A-Z0-9]{1,9}:(10|50|100)$/;
+const POOL_ID_RE = /^[A-Z][A-Z0-9]{1,9}:[A-Z][A-Z0-9]{1,9}:(25|50|100)$/;
 const HIVE_ACCOUNT_LABEL_RE = /^[a-z][a-z0-9-]*[a-z0-9]$/;
 
 export function assertValidPrecision(precision: number): void {

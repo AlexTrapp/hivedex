@@ -2093,7 +2093,7 @@ fn execute_protocol_op(
             total_fee_bps,
         } => {
             if !ALLOWED_FEE_TIERS.contains(total_fee_bps) {
-                return Err(EngineError::Rejected("fee tier must be 10, 50, or 100 bps".into()));
+                return Err(EngineError::Rejected("fee tier must be 25, 50, or 100 bps".into()));
             }
             let (pool_id, canon_a, canon_b, swapped) =
                 PoolId::canonical(token_a, token_b, *total_fee_bps)?;

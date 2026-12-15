@@ -8,7 +8,7 @@ A minimal, auditable, **zero-admin-key** Layer-2 token, AMM liquidity pool, and 
 - **Zero-custody L1 HIVE/HBD trading:** Native claim-lock orderbook settles directly on Hive L1 `transfer` ops.
 - **Low-Friction Anti-Spam Token Launches:** `1.000 HIVE` symbol reservation (`hivedex:reserve:<SYMBOL>` → `@hive-swap-fees`) batched with `token.create` in one atomic tx — stops zero-cost squatting without heavy fees or complex reward machinery.
 - **Native Token Staking & Delegation:** Optional immutable cooldown unstaking (`1h–28d`), instant staking, delegation without ownership transfer, and `GET /v1/stakers/{symbol}` snapshots (zero protocol inflation).
-- **Sustainable LP + Frontend Split:** AMM pools (`10` / `50` / `100` bps, pool ID `<A>:<B>:<fee_bps>`) split fees 50/50 between LPs and `fee_to` (or 100% to LPs when unreferred).
+- **Sustainable LP + Frontend Split:** AMM pools (`25` / `50` / `100` bps, pool ID `<A>:<B>:<fee_bps>`) split fees 50/50 between LPs and `fee_to` (or 100% to LPs when unreferred).
 - **Public Reference RPC:** `https://rpc.hive-swap.com`
 
 See [SPEC.md](./SPEC.md) for the complete protocol specification.

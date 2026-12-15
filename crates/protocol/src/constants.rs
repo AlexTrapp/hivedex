@@ -58,9 +58,9 @@ pub const SET_META_COOLDOWN_BLOCKS: u64 = 100;
 /// Uniswap v2 minimum LP liquidity permanently locked to `@null` on pool creation.
 pub const MINIMUM_LIQUIDITY: u128 = 1_000;
 
-/// Allowed AMM pool total fee tiers in basis points (10 = 0.10%, 50 = 0.50%, 100 = 1.00%).
+/// Allowed AMM pool total fee tiers in basis points (25 = 0.25%, 50 = 0.50%, 100 = 1.00%).
 /// Split 50/50 between LPs and `fee_to` on hop 0 (or 100% to LPs when unreferred).
-pub const ALLOWED_FEE_TIERS: [u16; 3] = [10, 50, 100];
+pub const ALLOWED_FEE_TIERS: [u16; 3] = [25, 50, 100];
 
 /// Basis-point denominator (100% = 10_000 bps).
 pub const BPS_DENOM: u128 = 10_000;

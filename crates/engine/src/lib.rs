@@ -341,7 +341,7 @@ mod tests {
         ));
         ops.push(cj(
             "alice",
-            serde_json::json!({"op":"pool.create","token_a":"AAA","token_b":"BBB","amount_a":"1000000","amount_b":"1000000","total_fee_bps":10}),
+            serde_json::json!({"op":"pool.create","token_a":"AAA","token_b":"BBB","amount_a":"1000000","amount_b":"1000000","total_fee_bps":25}),
         ));
         ops.push(cj(
             "alice",
@@ -366,7 +366,7 @@ mod tests {
         assert_eq!(pools.len(), 3);
         let quote = quote_best_route(&pools, "AAA", "CCC", 10_000, true).unwrap();
         // Router must pick the 10 bps pool over the 100 bps pool!
-        assert_eq!(quote.route, vec!["AAA:BBB:10", "BBB:CCC:50"]);
+        assert_eq!(quote.route, vec!["AAA:BBB:25", "BBB:CCC:50"]);
 
         let b101 = mk_block(
             101,

@@ -49,7 +49,7 @@
 
 ### 3.2 AMM Liquidity Pools (`x * y = k`)
 Canonical pool ID: `<token_a>:<token_b>:<total_fee_bps>` where `token_a < token_b` lexicographically (one pool per unordered pair per fee tier, preventing 100 bps fee-tier squatting).
-Allowed `total_fee_bps` tiers: `10` (0.10%), `50` (0.50%), `100` (1.00%).
+Allowed `total_fee_bps` tiers: `25` (0.25%), `50` (0.50%), `100` (1.00%).
 
 - **`pool.create`:** Seeds `(amount_a, amount_b)` into a new pool. Computes `lp = isqrt(amount_a * amount_b)`. Requires `lp > 1_000`. Locks `MINIMUM_LIQUIDITY = 1_000` LP units permanently to `@null`; credits `lp - 1_000` to `sender`.
 - **`pool.add_liquidity`:** Deposits optimal proportional `(used_a, used_b)` within `(amount_a_desired, amount_b_desired)` and `>= (min_a, min_b)` before `max_block`.
