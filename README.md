@@ -39,10 +39,10 @@ A minimal, auditable, **100% zero-custody** Layer-2 token, native staking, and *
 ```bash
 cp Caddyfile.example Caddyfile
 # Light community node (7-day rolling tx/event history + daily compaction)
-HIVEDEX_GENESIS_BLOCK=112546900 docker compose up -d --build
+HIVEDEX_GENESIS_BLOCK=112549930 docker compose up -d --build
 
 # Or Full Archive Mode (keep 100% of events, tx results, and all candle timeframes since genesis)
-HIVEDEX_GENESIS_BLOCK=112546900 HIVEDEX_HISTORY_DAYS=0 docker compose up -d --build
+HIVEDEX_GENESIS_BLOCK=112549930 HIVEDEX_HISTORY_DAYS=0 docker compose up -d --build
 curl http://localhost/v1/status
 ```
 
@@ -52,7 +52,7 @@ Run our native Rust `hivedex-mm` binary (~8 MiB RAM, embedded `redb`, exact `U25
 - **Limit-Only Mode (`MM_CURVE_ENABLED=false`):** Place and cancel exact resting **Buy Limit** orders straight from [hive-swap.com/swap](https://www.hive-swap.com/swap) using your Hive **Posting key** via Keychain — your bot displays green bids on the Order Book and auto-fills sellers 24/7 with real L1 HIVE!
 - **Multi-Token 10-Level Market Maker (`mm.toml`, hot-reloaded live):** Copy `mm.toml.example` → `mm.toml` to manage dozens/hundreds of tokens from one binary with **isolated per-token HIVE budgets**, **10-level geometric Bid & Ask ladders** (`1% → 20%` configurable), **Avellaneda-Stoikov inventory skew**, **velocity/volatility dynamic spreads**, **15-minute circuit breakers**, and **smart drift-threshold repricing**.
 - **Hybrid Mode (Both):** Runs custom frontend Limit Buys alongside your 10-level ladders (best bid fills first).
-- **Optional TWAP Buyback & 75/10/15 Distribution Worker (`MM_BUYBACK_TOKEN`):** Periodically converts accumulated L1 HBD fees to HIVE, buys `1%` of liquid HIVE every 5 minutes against the cheapest Ask (with `+5%` 1h TWAP spike guard), and splits acquired tokens into `75%` permanent `token.burn`, `10%` `token.distribute_stakers`, and `15%` to verified active `hivedexd` nodes weighted by stake.
+- **Optional TWAP Buyback & 75/10/10/5 Distribution Worker (`MM_BUYBACK_TOKEN`):** Periodically converts accumulated L1 HBD fees to HIVE, buys `1%` of liquid HIVE every 5 minutes against the cheapest Ask (with `+5%` 1h TWAP spike guard), and splits acquired tokens into `75%` permanent `token.burn`, `10%` `token.distribute_stakers`, `10%` to verified active `hivedexd` nodes weighted by stake, and `5%` to platform usage/points rewards.
 
 ```env
 MM_ACCOUNT=your-mm-account
