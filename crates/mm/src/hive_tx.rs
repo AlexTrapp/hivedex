@@ -498,6 +498,37 @@ impl std::error::Error for BroadcastOutcomeUnknown {}
 
 /// Minimal failover JSON-RPC client for broadcasting signed Hive L1 transactions
 /// and querying live account transfer history (anti-double-pay verification).
+#[derive(Debug, Clone)]
+pub struct IncomingHiveTransfer {
+    pub seq: u64,
+    pub tx_id: String,
+    pub op_in_trx: u64,
+    pub from: String,
+    pub amount_hive_raw: u128,
+    pub memo: String,
+}
+
+fn parse_asset_raw_3(dec: &str) -> Result<u128> {
+    let s = dec.trim();
+    let (whole, frac) = match s.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (s, ""),
+    };
+    if whole.is_empty() || !whole.chars().all(|c| c.is_ascii_digit()) {
+        bail!("invalid HIVE decimal: {dec}");
+    }
+    if frac.len() > 3 || !frac.chars().all(|c| c.is_ascii_digit()) {
+        bail!("invalid HIVE fractional part: {dec}");
+    }
+    let w: u128 = whole.parse()?;
+    let mut f_str = frac.to_string();
+    while f_str.len() < 3 {
+        f_str.push('0');
+    }
+    let f: u128 = f_str.parse()?;
+    Ok(w.saturating_mul(1_000).saturating_add(f))
+}
+
 #[derive(Clone)]
 pub struct HiveBroadcaster {
     client: Client,
@@ -694,6 +725,71 @@ impl HiveBroadcaster {
             }
         }
         Ok(None)
+    }
+
+    /// Fetch recent incoming native L1 HIVE transfers to `account` (oldest first).
+    pub async fn list_recent_incoming_hive_transfers(
+        &self,
+        account: &str,
+        limit: u32,
+    ) -> Result<Vec<IncomingHiveTransfer>> {
+        let entries: Vec<(u64, Value)> = self
+            .call(
+                "condenser_api.get_account_history",
+                json!([account, -1, limit]),
+            )
+            .await?;
+
+        let mut out = Vec::new();
+        for (seq, entry) in entries {
+            let Some(op_arr) = entry.get("op").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            if op_arr.len() != 2 || op_arr[0].as_str() != Some("transfer") {
+                continue;
+            }
+            let data = &op_arr[1];
+            if data.get("to").and_then(|v| v.as_str()) != Some(account) {
+                continue;
+            }
+            let Some(amount_str) = data.get("amount").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(hive_dec) = amount_str.strip_suffix(" HIVE") else {
+                continue;
+            };
+            let Ok(amount_hive_raw) = parse_asset_raw_3(hive_dec) else {
+                continue;
+            };
+            if amount_hive_raw == 0 {
+                continue;
+            }
+            let from = data
+                .get("from")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let memo = data
+                .get("memo")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let tx_id = entry
+                .get("trx_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let op_in_trx = entry.get("op_in_trx").and_then(|v| v.as_u64()).unwrap_or(0);
+            out.push(IncomingHiveTransfer {
+                seq,
+                tx_id,
+                op_in_trx,
+                from,
+                amount_hive_raw,
+                memo,
+            });
+        }
+        Ok(out)
     }
 
     /// Build, sign, and synchronously broadcast a Hive L1 transaction containing `operations`.

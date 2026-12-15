@@ -13,6 +13,8 @@ const TOKEN_STATE: TableDefinition<&str, &str> = TableDefinition::new("token_sta
 const LIMIT_BIDS: TableDefinition<u64, &str> = TableDefinition::new("limit_bids");
 const META_U64: TableDefinition<&str, u64> = TableDefinition::new("meta_u64");
 const USED_NONCES: TableDefinition<&str, u64> = TableDefinition::new("used_nonces");
+const FUNDED_TRANSFERS: TableDefinition<&str, u128> = TableDefinition::new("funded_transfers");
+const PROCESSED_ASK_FILLS: TableDefinition<u64, u128> = TableDefinition::new("processed_ask_fills");
 
 const KEY_NEXT_BID_ID: &str = "next_bid_id";
 const KEY_LAST_BUYBACK_UNIX: &str = "last_buyback_unix";
@@ -46,8 +48,11 @@ pub struct FlowSample {
 pub struct TokenMarketState {
     /// Current fair mid price in HIVE per whole token.
     pub fair_price_hive: f64,
-    /// Cumulative HIVE spent buying this token (net of replenishments).
+    /// Cumulative HIVE spent buying this token (net of ask-ladder replenishments).
     pub net_hive_spent_raw: u128,
+    /// Cumulative extra HIVE deposited to this market via `mm:fund:<SYMBOL>` transfers.
+    #[serde(default)]
+    pub extra_hive_budget_raw: u128,
     /// Timestamp until which buys are paused if the 15-min velocity circuit breaker tripped.
     pub circuit_breaker_until_unix: u64,
     /// Rolling recent fills (pruned to last 1 hour).
@@ -91,6 +96,8 @@ impl MmLedger {
             let _ = w.open_table(LIMIT_BIDS)?;
             let _ = w.open_table(META_U64)?;
             let _ = w.open_table(USED_NONCES)?;
+            let _ = w.open_table(FUNDED_TRANSFERS)?;
+            let _ = w.open_table(PROCESSED_ASK_FILLS)?;
         }
         w.commit()?;
         Ok(Self { db })
@@ -212,6 +219,7 @@ impl MmLedger {
         let fresh = TokenMarketState {
             fair_price_hive: initial_price_hive,
             net_hive_spent_raw: 0,
+            extra_hive_budget_raw: 0,
             circuit_breaker_until_unix: 0,
             recent_flows: Vec::new(),
             hp_vests_samples: Vec::new(),
@@ -229,6 +237,89 @@ impl MmLedger {
         }
         w.commit()?;
         Ok(())
+    }
+
+    /// Atomically credit an incoming `mm:fund:<TOKEN>` HIVE deposit exactly once (idempotent on `dedupe_key`).
+    /// Returns `Some(new_extra_hive_budget_raw)` when newly credited, or `None` if already processed.
+    pub fn credit_market_funding(
+        &self,
+        dedupe_key: &str,
+        token: &str,
+        hive_raw: u128,
+        fallback_initial_price: f64,
+    ) -> Result<Option<u128>> {
+        if hive_raw == 0 {
+            return Ok(None);
+        }
+        let w = self.db.begin_write()?;
+        let new_extra = {
+            let mut funded = w.open_table(FUNDED_TRANSFERS)?;
+            if funded.get(dedupe_key)?.is_some() {
+                return Ok(None);
+            }
+            funded.insert(dedupe_key, hive_raw)?;
+
+            let mut ts = w.open_table(TOKEN_STATE)?;
+            let existing = ts
+                .get(token)?
+                .and_then(|v| serde_json::from_str::<TokenMarketState>(v.value()).ok())
+                .filter(|s| s.fair_price_hive > 0.0);
+            let mut st = existing.unwrap_or(TokenMarketState {
+                fair_price_hive: fallback_initial_price.max(1e-9),
+                net_hive_spent_raw: 0,
+                extra_hive_budget_raw: 0,
+                circuit_breaker_until_unix: 0,
+                recent_flows: Vec::new(),
+                hp_vests_samples: Vec::new(),
+            });
+            st.extra_hive_budget_raw = st.extra_hive_budget_raw.saturating_add(hive_raw);
+            let encoded = serde_json::to_string(&st)?;
+            ts.insert(token, encoded.as_str())?;
+            st.extra_hive_budget_raw
+        };
+        w.commit()?;
+        Ok(Some(new_extra))
+    }
+
+    /// Atomically replenish `net_hive_spent_raw` from an ask-ladder sale (`order.filled` event_id).
+    /// Returns `true` if newly applied, `false` if already processed.
+    pub fn credit_ask_fill_proceeds(
+        &self,
+        event_id: u64,
+        token: &str,
+        hive_raw: u128,
+        fallback_initial_price: f64,
+    ) -> Result<bool> {
+        if hive_raw == 0 {
+            return Ok(false);
+        }
+        let w = self.db.begin_write()?;
+        {
+            let mut fills = w.open_table(PROCESSED_ASK_FILLS)?;
+            if fills.get(event_id)?.is_some() {
+                return Ok(false);
+            }
+            fills.insert(event_id, hive_raw)?;
+
+            let mut ts = w.open_table(TOKEN_STATE)?;
+            let existing = ts
+                .get(token)?
+                .and_then(|v| serde_json::from_str::<TokenMarketState>(v.value()).ok())
+                .filter(|s| s.fair_price_hive > 0.0);
+            let mut st = existing.unwrap_or(TokenMarketState {
+                fair_price_hive: fallback_initial_price.max(1e-9),
+                net_hive_spent_raw: 0,
+                extra_hive_budget_raw: 0,
+                circuit_breaker_until_unix: 0,
+                recent_flows: Vec::new(),
+                hp_vests_samples: Vec::new(),
+            });
+            st.net_hive_spent_raw = st.net_hive_spent_raw.saturating_sub(hive_raw);
+            let encoded = serde_json::to_string(&st)?;
+            ts.insert(token, encoded.as_str())?;
+        }
+        w.commit()?;
+        Ok(true)
     }
 
     /// Atomically record an intent fill (global + per-token daily spend, custom bid consumptions, and updated token state).
@@ -462,5 +553,28 @@ mod tests {
         let ledger = MmLedger::open(dir.path()).unwrap();
         assert_eq!(ledger.load_or_init_token_state("TOKA", 1.0).unwrap().net_hive_spent_raw, 5_000);
         assert_eq!(ledger.load_or_init_token_state("TOKB", 1.0).unwrap().net_hive_spent_raw, 0);
+
+        // Funding deposits are strictly idempotent and isolated per token.
+        assert_eq!(
+            ledger.credit_market_funding("tx1:0", "TOKA", 25_000, 1.0).unwrap(),
+            Some(25_000)
+        );
+        assert_eq!(
+            ledger.credit_market_funding("tx1:0", "TOKA", 25_000, 1.0).unwrap(),
+            None
+        );
+        assert_eq!(
+            ledger.load_or_init_token_state("TOKA", 1.0).unwrap().extra_hive_budget_raw,
+            25_000
+        );
+        assert_eq!(
+            ledger.load_or_init_token_state("TOKB", 1.0).unwrap().extra_hive_budget_raw,
+            0
+        );
+
+        // Ask-ladder sales replenish net_hive_spent_raw exactly once per event_id.
+        assert!(ledger.credit_ask_fill_proceeds(99, "TOKA", 2_000, 1.0).unwrap());
+        assert!(!ledger.credit_ask_fill_proceeds(99, "TOKA", 2_000, 1.0).unwrap());
+        assert_eq!(ledger.load_or_init_token_state("TOKA", 1.0).unwrap().net_hive_spent_raw, 3_000);
     }
 }

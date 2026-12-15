@@ -225,6 +225,18 @@ struct Args {
     /// Dry-run simulation mode (serves live quotes & logs fills without broadcasting Hive txs)
     #[arg(long, env = "MM_DRY_RUN", default_value_t = false)]
     dry_run: bool,
+
+    /// Automatically add newly created HiveDEX tokens with `MM_AUTO_SEED_HIVE` budget and announce them
+    #[arg(long, env = "MM_AUTO_LIST_NEW_TOKENS", default_value_t = false)]
+    auto_list_new_tokens: bool,
+
+    /// Default HIVE budget for each auto-listed newly created token (default "50.000")
+    #[arg(long, env = "MM_AUTO_SEED_HIVE", default_value = "50.000")]
+    auto_seed_hive: String,
+
+    /// Public HTTPS solver URL used when auto-updating `solver.announce` for newly listed tokens
+    #[arg(long, env = "MM_SOLVER_URL", default_value = "")]
+    solver_url: String,
 }
 
 struct CachedAuthKeys {
@@ -259,6 +271,9 @@ struct SharedState {
     limit_bids_enabled: bool,
     buyback: Option<BuybackConfig>,
     dry_run: bool,
+    auto_list_new_tokens: bool,
+    auto_seed_hive_raw: u128,
+    solver_url: String,
     global_max_single_buy_hive_raw: u128,
     global_daily_cap_hive_raw: u128,
     /// Latest live computed 10-level LadderPlan per token (updated every poll tick).
@@ -267,6 +282,9 @@ struct SharedState {
     token_precisions: RwLock<BTreeMap<String, u8>>,
     /// Cached `(hive_per_mvests, fetched_unix)` from Hive L1 dynamic global properties.
     hive_per_mvests_cache: RwLock<Option<(f64, u64)>>,
+    last_fund_scan_unix: RwLock<u64>,
+    last_token_sync_unix: RwLock<u64>,
+    last_announce_tokens: RwLock<Vec<String>>,
     ledger: Arc<MmLedger>,
     rpc_client: Client,
     /// Hardened no-redirect HTTP client for external node `/health` & points fetches.
@@ -288,6 +306,38 @@ struct StatusResp {
 #[derive(Deserialize)]
 struct TokenResp {
     token: TokenRecord,
+}
+
+#[derive(Deserialize)]
+struct TokensListResp {
+    #[serde(default)]
+    tokens: Vec<TokenRecord>,
+}
+
+#[derive(Deserialize)]
+struct EventsListResp {
+    #[serde(default)]
+    events: Vec<EventApiItem>,
+}
+
+#[derive(Deserialize)]
+struct EventApiItem {
+    event_id: u64,
+    #[serde(default)]
+    details: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct SolversListResp {
+    #[serde(default)]
+    solvers: Vec<SolverApiItem>,
+}
+
+#[derive(Deserialize)]
+struct SolverApiItem {
+    account: String,
+    #[serde(default)]
+    tokens: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -567,12 +617,17 @@ async fn collect_combined_bids_for_token(
             eff_spread = plan.effective_min_spread_bps;
             combined.extend(plan.bid_rungs.iter().cloned());
         }
-        if let Some(mcfg) = st.markets.read().await.get(token) {
-            if mcfg.max_single_buy_hive_raw > 0 {
+        if let Some(mcfg) = st.markets.read().await.get(token).cloned() {
+            let eff = st
+                .ledger
+                .load_or_init_token_state(token, mcfg.initial_price_hive)
+                .map(|ts| effective_market_config(&mcfg, &ts))
+                .unwrap_or(mcfg);
+            if eff.max_single_buy_hive_raw > 0 {
                 max_single = if max_single > 0 {
-                    max_single.min(mcfg.max_single_buy_hive_raw)
+                    max_single.min(eff.max_single_buy_hive_raw)
                 } else {
-                    mcfg.max_single_buy_hive_raw
+                    eff.max_single_buy_hive_raw
                 };
             }
         }
@@ -599,9 +654,23 @@ async fn compute_best_bid_match(
 
 async fn health_handler(State(st): State<Arc<SharedState>>) -> Response {
     let ladders = st.live_ladders.read().await;
+    let markets_cfg = st.markets.read().await;
     let markets_summary: BTreeMap<String, serde_json::Value> = ladders
         .iter()
         .map(|(sym, plan)| {
+            let (budget_raw, extra_raw, remaining_raw) = markets_cfg
+                .get(sym)
+                .map(|cfg| {
+                    let ts = st
+                        .ledger
+                        .load_or_init_token_state(sym, cfg.initial_price_hive)
+                        .ok();
+                    let extra = ts.as_ref().map(|s| s.extra_hive_budget_raw).unwrap_or(0);
+                    let spent = ts.as_ref().map(|s| s.net_hive_spent_raw).unwrap_or(0);
+                    let total = cfg.hive_budget_raw.saturating_add(extra);
+                    (total, extra, total.saturating_sub(spent))
+                })
+                .unwrap_or((0, 0, 0));
             (
                 sym.clone(),
                 json!({
@@ -615,6 +684,9 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Response {
                     "circuit_breaker_active": plan.circuit_breaker_active,
                     "bid_rungs": plan.bid_rungs.len(),
                     "ask_rungs": plan.ask_rungs.len(),
+                    "hive_budget_hive": format_hive_l1(budget_raw),
+                    "extra_funded_hive": format_hive_l1(extra_raw),
+                    "remaining_hive_budget_hive": format_hive_l1(remaining_raw),
                 }),
             )
         })
@@ -971,12 +1043,331 @@ async fn hot_reload_toml_if_changed(st: &Arc<SharedState>) {
     match load_markets_from_toml(path) {
         Ok(new_markets) => {
             let count = new_markets.len();
-            *st.markets.write().await = new_markets;
+            {
+                let mut cur = st.markets.write().await;
+                for (sym, cfg) in new_markets {
+                    cur.insert(sym, cfg);
+                }
+            }
             *st.config_mtime.write().await = Some(mtime);
             info!(path = %path.display(), markets = count, "hot-reloaded mm.toml");
         }
         Err(e) => {
             warn!(path = %path.display(), error = %e, "ignoring invalid mm.toml reload");
+        }
+    }
+}
+
+fn parse_fund_memo(memo: &str) -> Option<String> {
+    let trimmed = memo.trim();
+    if trimmed.len() <= 8 || !trimmed[..8].eq_ignore_ascii_case("mm:fund:") {
+        return None;
+    }
+    let sym = trimmed[8..].trim().to_ascii_uppercase();
+    Symbol::parse(&sym).ok()?;
+    Some(sym)
+}
+
+fn effective_market_config(
+    cfg: &ResolvedMarketConfig,
+    tok_st: &TokenMarketState,
+) -> ResolvedMarketConfig {
+    let mut out = cfg.clone();
+    if tok_st.extra_hive_budget_raw == 0 {
+        return out;
+    }
+    let base = cfg.hive_budget_raw;
+    let total = base.saturating_add(tok_st.extra_hive_budget_raw);
+    out.hive_budget_raw = total;
+    if base > 0 {
+        if cfg.circuit_breaker_15m_hive_raw > 0 {
+            let scaled = (U256::from(cfg.circuit_breaker_15m_hive_raw) * U256::from(total))
+                / U256::from(base);
+            out.circuit_breaker_15m_hive_raw = u128::try_from(scaled)
+                .unwrap_or(total)
+                .min(total)
+                .max(cfg.circuit_breaker_15m_hive_raw);
+        }
+        if cfg.max_single_buy_hive_raw > 0 {
+            let scaled = (U256::from(cfg.max_single_buy_hive_raw) * U256::from(total))
+                / U256::from(base);
+            out.max_single_buy_hive_raw = u128::try_from(scaled)
+                .unwrap_or(total)
+                .min(total)
+                .max(cfg.max_single_buy_hive_raw);
+        }
+        if cfg.daily_buy_cap_hive_raw > 0 {
+            let scaled = (U256::from(cfg.daily_buy_cap_hive_raw) * U256::from(total))
+                / U256::from(base);
+            out.daily_buy_cap_hive_raw = u128::try_from(scaled)
+                .unwrap_or(total)
+                .min(total)
+                .max(cfg.daily_buy_cap_hive_raw);
+        }
+    }
+    out
+}
+
+fn build_auto_market_config(tok: &TokenRecord, seed_hive_raw: u128) -> ResolvedMarketConfig {
+    let scale = 10f64.powi(tok.precision as i32);
+    let max_whole = (tok.max_supply as f64) / scale;
+    let seed_hive = (seed_hive_raw as f64) / 1_000.0;
+    let init_price = if max_whole > 0.0 && max_whole.is_finite() {
+        (seed_hive / max_whole).clamp(1e-6, 100.0)
+    } else {
+        0.001
+    };
+    let max_single = (seed_hive_raw / 5).max(5_000).min(seed_hive_raw);
+    let daily_cap = (seed_hive_raw / 2).max(10_000).min(seed_hive_raw);
+    let breaker_15m = ((seed_hive_raw * 3) / 10).max(5_000).min(seed_hive_raw);
+    ResolvedMarketConfig {
+        symbol: tok.symbol.clone(),
+        initial_price_hive: init_price,
+        hive_budget_raw: seed_hive_raw,
+        token_budget_str: "0".into(),
+        ladder_levels: 10,
+        min_spread_bps: 250,
+        max_range_bps: 4_500,
+        max_spread_bps: 2_000,
+        size_curve_power: 1.8,
+        inventory_skew_bps: 1_000,
+        reprice_drift_bps: 150,
+        velocity_window_secs: 900,
+        circuit_breaker_15m_hive_raw: breaker_15m,
+        circuit_cooldown_secs: 900,
+        max_single_buy_hive_raw: max_single,
+        daily_buy_cap_hive_raw: daily_cap,
+        post_ask_ladder: true,
+        post_bid_ladder: true,
+        hp_adaptive_floor: tok.hp_launch.is_some(),
+        hp_curation_apr_bps: 800,
+        hp_floor_discount_ratio: 0.50,
+        min_price_hive: init_price.min(1e-6),
+        max_price_hive: 0.0,
+    }
+}
+
+async fn sync_auto_listed_markets(st: &Arc<SharedState>, now: u64) {
+    if !st.auto_list_new_tokens || !st.curve_enabled {
+        return;
+    }
+    {
+        let last = *st.last_token_sync_unix.read().await;
+        if now < last.saturating_add(30) {
+            return;
+        }
+    }
+    *st.last_token_sync_unix.write().await = now;
+
+    let tokens_resp: TokensListResp = match st
+        .rpc_client
+        .get(format!("{}/v1/tokens", st.hivedex_rpc_url))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => match r.json().await {
+            Ok(v) => v,
+            Err(_) => return,
+        },
+        _ => return,
+    };
+
+    let mut added: Vec<String> = Vec::new();
+    {
+        let mut mkts = st.markets.write().await;
+        let mut allowed = st.allowed_tokens.write().await;
+        for tok in &tokens_resp.tokens {
+            if !mkts.contains_key(&tok.symbol) {
+                let cfg = build_auto_market_config(tok, st.auto_seed_hive_raw);
+                info!(
+                    token = %tok.symbol,
+                    seed_hive = %format_hive_l1(cfg.hive_budget_raw),
+                    init_price = cfg.initial_price_hive,
+                    hp_adaptive = cfg.hp_adaptive_floor,
+                    "auto-listed new HiveDEX token on market maker"
+                );
+                mkts.insert(tok.symbol.clone(), cfg);
+                allowed.insert(tok.symbol.clone());
+                added.push(tok.symbol.clone());
+            }
+        }
+    }
+
+    // If configured with MM_SOLVER_URL, keep on-chain solver.announce in sync with all active markets.
+    if st.solver_url.is_empty() || st.dry_run {
+        return;
+    }
+    let desired_tokens: Vec<String> = st.markets.read().await.keys().cloned().collect();
+    if desired_tokens.is_empty() {
+        return;
+    }
+    if added.is_empty() && *st.last_announce_tokens.read().await == desired_tokens {
+        return;
+    }
+    let announced_tokens: Vec<String> = match st
+        .rpc_client
+        .get(format!("{}/v1/solvers", st.hivedex_rpc_url))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r
+            .json::<SolversListResp>()
+            .await
+            .ok()
+            .and_then(|res| {
+                res.solvers
+                    .into_iter()
+                    .find(|s| s.account == st.account)
+                    .map(|s| {
+                        let mut t = s.tokens;
+                        t.sort();
+                        t
+                    })
+            })
+            .unwrap_or_default(),
+        _ => return,
+    };
+    if announced_tokens == desired_tokens {
+        *st.last_announce_tokens.write().await = desired_tokens;
+        return;
+    }
+    let Some(key) = st.active_key.as_ref() else {
+        return;
+    };
+    let payload = json!({
+        "op": "solver.announce",
+        "url": st.solver_url,
+        "tokens": desired_tokens,
+        "label": "HiveSwap Official MM & Solver",
+        "spread_bps": 250,
+    });
+    let op = HiveOperation::CustomJson {
+        required_auths: vec![st.account.clone()],
+        required_posting_auths: vec![],
+        id: PROTOCOL_ID.to_string(),
+        json: payload.to_string(),
+    };
+    match st.hive.broadcast_ops(&[op], key).await {
+        Ok(tx_id) => {
+            *st.last_announce_tokens.write().await = desired_tokens.clone();
+            info!(tokens = ?desired_tokens, tx_id = %tx_id, "updated solver.announce with active MM markets");
+        }
+        Err(e) => warn!(error = %e, "failed to broadcast updated solver.announce"),
+    }
+}
+
+async fn sync_market_funding_and_fills(st: &Arc<SharedState>, now: u64) {
+    if !st.curve_enabled {
+        return;
+    }
+    {
+        let last = *st.last_fund_scan_unix.read().await;
+        if now < last.saturating_add(15) {
+            return;
+        }
+    }
+    *st.last_fund_scan_unix.write().await = now;
+
+    // 1. Watch incoming `mm:fund:<SYMBOL>` HIVE transfers to this MM account.
+    if let Ok(transfers) = st
+        .hive
+        .list_recent_incoming_hive_transfers(&st.account, 100)
+        .await
+    {
+        for tr in transfers {
+            if tr.amount_hive_raw < MIN_INTENT_HIVE_RAW {
+                continue;
+            }
+            let Some(sym) = parse_fund_memo(&tr.memo) else {
+                continue;
+            };
+            let dedupe_key = if !tr.tx_id.is_empty() {
+                format!("{}:{}", tr.tx_id, tr.op_in_trx)
+            } else {
+                format!("seq:{}", tr.seq)
+            };
+            let mut mcfg_opt = st.markets.read().await.get(&sym).cloned();
+            if mcfg_opt.is_none() {
+                if let Ok(tok) = fetch_token_record(st, &sym).await {
+                    let seed = if st.auto_list_new_tokens {
+                        st.auto_seed_hive_raw
+                    } else {
+                        0
+                    };
+                    let cfg = build_auto_market_config(&tok, seed);
+                    st.markets.write().await.insert(sym.clone(), cfg.clone());
+                    st.allowed_tokens.write().await.insert(sym.clone());
+                    mcfg_opt = Some(cfg);
+                }
+            }
+            let Some(mcfg) = mcfg_opt else {
+                continue;
+            };
+            match st.ledger.credit_market_funding(
+                &dedupe_key,
+                &sym,
+                tr.amount_hive_raw,
+                mcfg.initial_price_hive,
+            ) {
+                Ok(Some(new_extra)) => {
+                    info!(
+                        token = %sym,
+                        from = %tr.from,
+                        amount = %format_hive_l1(tr.amount_hive_raw),
+                        total_budget = %format_hive_l1(mcfg.hive_budget_raw.saturating_add(new_extra)),
+                        "credited mm:fund HIVE deposit to market budget"
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => warn!(token = %sym, error = %e, "failed to credit mm:fund deposit"),
+            }
+        }
+    }
+
+    // 2. Replenish per-market budget when buyers fill our on-chain ask ladder (`order.filled`).
+    if let Ok(resp) = st
+        .rpc_client
+        .get(format!("{}/v1/events?kind=order.filled&limit=50", st.hivedex_rpc_url))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(ev_list) = resp.json::<EventsListResp>().await {
+                for ev in ev_list.events {
+                    if ev.details.get("seller").and_then(|v| v.as_str()) != Some(st.account.as_str()) {
+                        continue;
+                    }
+                    let Some(sym) = ev.details.get("token").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let Some(hive_raw) = ev
+                        .details
+                        .get("hive_amount")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u128>().ok())
+                    else {
+                        continue;
+                    };
+                    let init_price = st
+                        .markets
+                        .read()
+                        .await
+                        .get(sym)
+                        .map(|c| c.initial_price_hive)
+                        .unwrap_or(0.001);
+                    if let Ok(true) = st
+                        .ledger
+                        .credit_ask_fill_proceeds(ev.event_id, sym, hive_raw, init_price)
+                    {
+                        info!(
+                            token = %sym,
+                            event_id = ev.event_id,
+                            hive_replenished = %format_hive_l1(hive_raw),
+                            "replenished market HIVE budget from ask-ladder fill"
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -1942,6 +2333,9 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
     let now = now_unix_secs();
     let today = now_utc_date();
 
+    sync_auto_listed_markets(st, now).await;
+    sync_market_funding_and_fills(st, now).await;
+
     // Fetch live Hive L1 `head_block_number` (CRITICAL: LIB trails head by ~15-21 blocks!).
     let head_block = match st.hive.get_dynamic_global_properties().await {
         Ok(dgp) => dgp.head_block_number.max(status.synced_block),
@@ -1989,13 +2383,14 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             let mut tok_st = st
                 .ledger
                 .load_or_init_token_state(&cfg.symbol, cfg.initial_price_hive)?;
+            let eff_cfg = effective_market_config(cfg, &tok_st);
             // Prune flow samples older than 1 hour
             tok_st
                 .recent_flows
                 .retain(|f| f.ts_unix >= now.saturating_sub(3_600));
 
             // Block-by-block HP Launch adaptive fair price with 7-day rolling-min VESTS anti-flash-delegation guard
-            if cfg.hp_adaptive_floor {
+            if eff_cfg.hp_adaptive_floor {
                 if let Some(ref tr) = token_rec_opt {
                     if let Some(ref hp) = tr.hp_launch {
                         // Record at most 1 snapshot every 15 minutes; prune older than 7 days
@@ -2008,7 +2403,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                             tok_st
                                 .hp_vests_samples
                                 .retain(|(ts, _)| *ts >= now.saturating_sub(7 * 86_400));
-                            let _ = st.ledger.save_token_state(&cfg.symbol, &tok_st);
+                            let _ = st.ledger.save_token_state(&eff_cfg.symbol, &tok_st);
                         }
                         // Use rolling minimum over recent samples (min with current live vests) so 1-block flash HP cannot spike bids
                         let rolling_min_vests = tok_st
@@ -2019,11 +2414,11 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                             .unwrap_or(hp.total_delegated_vests)
                             .min(hp.total_delegated_vests);
                         let hpm = get_cached_hive_per_mvests(st, now).await;
-                        let rem_budget = cfg
+                        let rem_budget = eff_cfg
                             .hive_budget_raw
                             .saturating_sub(tok_st.net_hive_spent_raw);
                         tok_st.fair_price_hive = compute_hp_adaptive_fair_price_with_vests(
-                            cfg,
+                            &eff_cfg,
                             hp,
                             rolling_min_vests,
                             tr.supply,
@@ -2091,7 +2486,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 DEFAULT_MIN_FILL_HIVE
             };
             let plan = build_market_ladder_with_min_ask(
-                cfg,
+                &eff_cfg,
                 &tok_st,
                 prec,
                 total_tok_inv,
@@ -2099,12 +2494,12 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 now,
                 min_ask_hive_raw,
             );
-            next_ladders.insert(cfg.symbol.clone(), plan.clone());
+            next_ladders.insert(eff_cfg.symbol.clone(), plan.clone());
 
             // Reconcile 10-level Ask Ladder on the HiveDEX Order Book (smart drift-threshold repricing)
             if let Err(e) = reconcile_ask_ladder(
                 st,
-                cfg,
+                &eff_cfg,
                 &plan,
                 prec,
                 status.synced_block,
@@ -2244,10 +2639,11 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
         // Enforce strict per-token isolated budget & daily cap & circuit breaker
         let mcfg_opt = st.markets.read().await.get(&intent.token).cloned();
         let mut updated_tok_state: Option<TokenMarketState> = None;
-        if let Some(ref mcfg) = mcfg_opt {
+        if let Some(ref base_mcfg) = mcfg_opt {
             let mut tok_st = st
                 .ledger
-                .load_or_init_token_state(&intent.token, mcfg.initial_price_hive)?;
+                .load_or_init_token_state(&intent.token, base_mcfg.initial_price_hive)?;
+            let mcfg = effective_market_config(base_mcfg, &tok_st);
             if matched.used_strategy_ladder {
                 if tok_st.circuit_breaker_until_unix > now {
                     warn!(
@@ -2425,6 +2821,8 @@ async fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("invalid MM_MAX_SINGLE_BUY_HIVE: {e}"))?;
     let global_daily_cap_raw = parse_decimal_to_raw(&args.daily_buy_cap_hive, 3)
         .map_err(|e| anyhow::anyhow!("invalid MM_DAILY_BUY_CAP_HIVE: {e}"))?;
+    let auto_seed_hive_raw = parse_decimal_to_raw(&args.auto_seed_hive, 3)
+        .map_err(|e| anyhow::anyhow!("invalid MM_AUTO_SEED_HIVE: {e}"))?;
 
     let mut markets: BTreeMap<String, ResolvedMarketConfig> = BTreeMap::new();
     let mut config_mtime = None;
@@ -2572,11 +2970,17 @@ async fn main() -> Result<()> {
         limit_bids_enabled: args.limit_bids_enabled,
         buyback,
         dry_run: args.dry_run,
+        auto_list_new_tokens: args.auto_list_new_tokens,
+        auto_seed_hive_raw,
+        solver_url: args.solver_url.trim().trim_end_matches('/').to_string(),
         global_max_single_buy_hive_raw: global_max_single_raw,
         global_daily_cap_hive_raw: global_daily_cap_raw,
         live_ladders: RwLock::new(BTreeMap::new()),
         token_precisions: RwLock::new(BTreeMap::new()),
         hive_per_mvests_cache: RwLock::new(None),
+        last_fund_scan_unix: RwLock::new(0),
+        last_token_sync_unix: RwLock::new(0),
+        last_announce_tokens: RwLock::new(Vec::new()),
         ledger,
         rpc_client,
         probe_client,
@@ -2736,5 +3140,53 @@ mod tests {
             ""
         )
         .is_err());
+    }
+
+    #[test]
+    fn fund_memo_and_effective_budget_scaling() {
+        assert_eq!(parse_fund_memo("mm:fund:SWAP"), Some("SWAP".into()));
+        assert_eq!(parse_fund_memo("  MM:FUND:pizza  "), Some("PIZZA".into()));
+        assert_eq!(parse_fund_memo("mm:fund:HIVE"), None); // reserved symbol
+        assert_eq!(parse_fund_memo("mm:fund:"), None);
+        assert_eq!(parse_fund_memo("hello"), None);
+
+        let base = ResolvedMarketConfig {
+            symbol: "PIZZA".into(),
+            initial_price_hive: 0.001,
+            hive_budget_raw: 50_000,
+            token_budget_str: "0".into(),
+            ladder_levels: 10,
+            min_spread_bps: 250,
+            max_range_bps: 4_500,
+            max_spread_bps: 2_000,
+            size_curve_power: 1.8,
+            inventory_skew_bps: 1_000,
+            reprice_drift_bps: 150,
+            velocity_window_secs: 900,
+            circuit_breaker_15m_hive_raw: 15_000,
+            circuit_cooldown_secs: 900,
+            max_single_buy_hive_raw: 10_000,
+            daily_buy_cap_hive_raw: 25_000,
+            post_ask_ladder: true,
+            post_bid_ladder: true,
+            hp_adaptive_floor: false,
+            hp_curation_apr_bps: 800,
+            hp_floor_discount_ratio: 0.5,
+            min_price_hive: 1e-6,
+            max_price_hive: 0.0,
+        };
+        let ts = TokenMarketState {
+            fair_price_hive: 0.001,
+            net_hive_spent_raw: 0,
+            extra_hive_budget_raw: 150_000, // +150 HIVE -> 200 HIVE total (4x)
+            circuit_breaker_until_unix: 0,
+            recent_flows: vec![],
+            hp_vests_samples: vec![],
+        };
+        let eff = effective_market_config(&base, &ts);
+        assert_eq!(eff.hive_budget_raw, 200_000);
+        assert_eq!(eff.max_single_buy_hive_raw, 40_000);
+        assert_eq!(eff.daily_buy_cap_hive_raw, 100_000);
+        assert_eq!(eff.circuit_breaker_15m_hive_raw, 60_000);
     }
 }

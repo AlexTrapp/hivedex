@@ -712,6 +712,7 @@ mod tests {
         let balanced = TokenMarketState {
             fair_price_hive: 0.01,
             net_hive_spent_raw: 0,
+            extra_hive_budget_raw: 0,
             circuit_breaker_until_unix: 0,
             recent_flows: vec![],
             hp_vests_samples: vec![],
@@ -728,6 +729,7 @@ mod tests {
         let stressed = TokenMarketState {
             fair_price_hive: 0.01,
             net_hive_spent_raw: 60_000,
+            extra_hive_budget_raw: 0,
             circuit_breaker_until_unix: 0,
             recent_flows: vec![FlowSample {
                 ts_unix: 950,
@@ -766,6 +768,7 @@ mod tests {
         let st = TokenMarketState {
             fair_price_hive: 0.01,
             net_hive_spent_raw: 0,
+            extra_hive_budget_raw: 0,
             circuit_breaker_until_unix: 0,
             recent_flows: vec![],
             hp_vests_samples: vec![],
