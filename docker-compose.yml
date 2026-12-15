@@ -89,6 +89,7 @@ services:
       - "127.0.0.1:8090:8090"
     volumes:
       - mm_bot_state:/mm-state
+      - ./mm-config:/mm-config:ro
     depends_on:
       - hivedexd
     healthcheck:
