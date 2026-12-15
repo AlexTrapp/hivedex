@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::RwLock;
 
 use hivedex_protocol::*;
 use redb::{Database, ReadableTable, WriteTransaction};
@@ -188,11 +188,29 @@ impl OpMutations {
 }
 
 pub struct Engine {
-    db: Arc<Database>,
+    db: RwLock<Database>,
     genesis_block: u64,
+    history_days: u64,
+    history_retention_blocks: Option<u64>,
 }
 
 impl Engine {
+    fn begin_read(&self) -> Result<redb::ReadTransaction, EngineError> {
+        let guard = self
+            .db
+            .read()
+            .map_err(|_| EngineError::Storage("db rwlock poisoned".into()))?;
+        Ok(guard.begin_read()?)
+    }
+
+    fn begin_write(&self) -> Result<WriteTransaction, EngineError> {
+        let guard = self
+            .db
+            .read()
+            .map_err(|_| EngineError::Storage("db rwlock poisoned".into()))?;
+        Ok(guard.begin_write()?)
+    }
+
     /// Probe whether an existing DB already has a persisted `genesis_block`.
     pub fn probe_genesis(path: impl AsRef<Path>) -> Result<Option<u64>, EngineError> {
         if !path.as_ref().exists() {
@@ -215,10 +233,18 @@ impl Engine {
         }
     }
 
-    /// Open (or initialize) the database.
-    /// - Fresh DB requires `genesis_block > 0`.
-    /// - Existing DB loads persisted `genesis_block` and errors if `cli_genesis != 0 && cli_genesis != db_genesis`.
+    /// Open (or initialize) the database with default 7-day history retention.
     pub fn open(path: impl AsRef<Path>, genesis_block: u64) -> Result<Self, EngineError> {
+        Self::open_with_config(path, genesis_block, EngineConfig::default())
+    }
+
+    /// Open (or initialize) the database with custom non-consensus storage configuration
+    /// (e.g. `history_days: 0` for full archive mode since `genesis_block`).
+    pub fn open_with_config(
+        path: impl AsRef<Path>,
+        genesis_block: u64,
+        config: EngineConfig,
+    ) -> Result<Self, EngineError> {
         if let Some(parent) = path.as_ref().parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
@@ -227,9 +253,16 @@ impl Engine {
         }
         let db = Database::create(path)?;
         let persisted_genesis = init_or_verify_tables(&db, genesis_block)?;
+        let history_retention_blocks = if config.history_days == 0 {
+            None
+        } else {
+            Some(config.history_days.saturating_mul(28_800))
+        };
         Ok(Self {
-            db: Arc::new(db),
+            db: RwLock::new(db),
             genesis_block: persisted_genesis,
+            history_days: config.history_days,
+            history_retention_blocks,
         })
     }
 
@@ -237,21 +270,61 @@ impl Engine {
         self.genesis_block
     }
 
+    pub fn history_days(&self) -> u64 {
+        self.history_days
+    }
+
+    /// Physically compact freed pages in the underlying `redb` file.
+    pub fn compact(&self) -> Result<bool, EngineError> {
+        let mut guard = self
+            .db
+            .write()
+            .map_err(|_| EngineError::Storage("db rwlock poisoned".into()))?;
+        guard
+            .compact()
+            .map_err(|e| EngineError::Storage(e.to_string()))
+    }
+
+    /// List latest OHLCV candlesticks for a pool in ascending chronological order.
+    pub fn list_pool_candles(
+        &self,
+        pool_id: &str,
+        interval: CandleInterval,
+        limit: usize,
+    ) -> Result<Vec<CandleRecord>, EngineError> {
+        let cap = limit.clamp(1, 500);
+        let r = self.begin_read()?;
+        let t = r.open_table(CANDLES)?;
+        let iv = interval.as_str();
+        let mut out = Vec::new();
+        for entry in t.range((pool_id, iv, 0u64)..=(pool_id, iv, u64::MAX))?.rev() {
+            let (_, v) = entry?;
+            let rec: CandleRecord =
+                serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
+            out.push(rec);
+            if out.len() >= cap {
+                break;
+            }
+        }
+        out.reverse();
+        Ok(out)
+    }
+
     pub fn synced_block(&self) -> Result<u64, EngineError> {
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let meta = r.open_table(META)?;
         read_u64_meta(&meta, "synced_block")
     }
 
     pub fn get_state_root_at(&self, block_num: u64) -> Result<Option<String>, EngineError> {
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let rt = r.open_table(STATE_ROOTS)?;
         let res = rt.get(block_num)?.map(|v| hex::encode(v.value()));
         Ok(res)
     }
 
     pub fn status(&self) -> Result<NodeStatusSnapshot, EngineError> {
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let meta = r.open_table(META)?;
         Ok(NodeStatusSnapshot {
             protocol_id: PROTOCOL_ID.to_string(),
@@ -265,7 +338,7 @@ impl Engine {
     }
 
     pub fn reward_state(&self) -> Result<RewardEpochState, EngineError> {
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let meta = r.open_table(META)?;
         let bytes = read_bytes_meta(&meta, "reward_state")?;
         serde_json::from_slice(&bytes).map_err(|e| EngineError::Storage(e.to_string()))
@@ -281,7 +354,7 @@ impl Engine {
         offset: usize,
     ) -> Result<Vec<TokenRecord>, EngineError> {
         let cap = limit.clamp(1, 200);
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let t = r.open_table(TOKENS)?;
         let mut out = Vec::new();
         for entry in t.iter()?.skip(offset) {
@@ -297,7 +370,7 @@ impl Engine {
     }
 
     pub fn get_token(&self, symbol: &str) -> Result<Option<TokenRecord>, EngineError> {
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let t = r.open_table(TOKENS)?;
         let res = match t.get(symbol)? {
             Some(v) => Some(
@@ -310,7 +383,7 @@ impl Engine {
     }
 
     pub fn get_vault(&self, symbol: &str) -> Result<Option<(VaultRecord, u128, bool)>, EngineError> {
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let vt = r.open_table(VAULTS)?;
         let tt = r.open_table(TOKENS)?;
         let Some(v) = vt.get(symbol)? else {
@@ -332,7 +405,7 @@ impl Engine {
     }
 
     pub fn get_balance(&self, account: &str, symbol: &str) -> Result<u128, EngineError> {
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let t = r.open_table(BALANCES)?;
         let key = balance_key(account, symbol);
         let res = t.get(key.as_str())?.map(|v| v.value()).unwrap_or(0);
@@ -340,7 +413,7 @@ impl Engine {
     }
 
     pub fn get_staked_balance(&self, account: &str, symbol: &str) -> Result<u128, EngineError> {
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let t = r.open_table(STAKED_BALANCES)?;
         let key = balance_key(account, symbol);
         let res = t.get(key.as_str())?.map(|v| v.value()).unwrap_or(0);
@@ -352,7 +425,7 @@ impl Engine {
         def: redb::TableDefinition<&str, u128>,
         account: &str,
     ) -> Result<BTreeMap<String, u128>, EngineError> {
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let t = r.open_table(def)?;
         let prefix = format!("{account}:");
         let mut out = BTreeMap::new();
@@ -407,7 +480,7 @@ impl Engine {
         limit: usize,
     ) -> Result<Vec<UnstakeRecord>, EngineError> {
         let cap = limit.clamp(1, 200);
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let idx = r.open_table(PENDING_UNSTAKES_BY_UNLOCK)?;
         let ut = r.open_table(UNSTAKES)?;
         let mut out = Vec::new();
@@ -435,7 +508,7 @@ impl Engine {
         offset: usize,
     ) -> Result<Vec<StakerSummary>, EngineError> {
         let cap = limit.clamp(1, 500);
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let idx = r.open_table(STAKERS_BY_SYMBOL)?;
         let st_tbl = r.open_table(STAKED_BALANCES)?;
         let din_tbl = r.open_table(DELEGATED_IN)?;
@@ -486,7 +559,7 @@ impl Engine {
         offset: usize,
     ) -> Result<Vec<PoolRecord>, EngineError> {
         let cap = limit.clamp(1, 500);
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let t = r.open_table(POOLS)?;
         let mut out = Vec::new();
         for entry in t.iter()?.skip(offset) {
@@ -502,7 +575,7 @@ impl Engine {
     }
 
     pub fn get_pool(&self, pool_id: &str) -> Result<Option<PoolRecord>, EngineError> {
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let t = r.open_table(POOLS)?;
         let res = match t.get(pool_id)? {
             Some(v) => Some(
@@ -522,7 +595,7 @@ impl Engine {
         limit: usize,
     ) -> Result<Vec<OrderRecord>, EngineError> {
         let cap = limit.clamp(1, 200);
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let t = r.open_table(ORDERS)?;
         let mut out = Vec::new();
         if status_filter == Some(OrderStatus::Open) {
@@ -590,7 +663,7 @@ impl Engine {
         limit: usize,
     ) -> Result<Vec<ClaimRecord>, EngineError> {
         let cap = limit.clamp(1, 200);
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let idx = r.open_table(ACTIVE_CLAIMS_BY_EXPIRY)?;
         let ct = r.open_table(CLAIMS)?;
         let mut out = Vec::new();
@@ -619,7 +692,7 @@ impl Engine {
     }
 
     pub fn list_vaults(&self) -> Result<Vec<(VaultRecord, u128, bool)>, EngineError> {
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let vt = r.open_table(VAULTS)?;
         let tt = r.open_table(TOKENS)?;
         let mut out = Vec::new();
@@ -651,7 +724,7 @@ impl Engine {
         limit: usize,
     ) -> Result<Vec<WithdrawalRecord>, EngineError> {
         let cap = limit.clamp(1, 200);
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let t = r.open_table(WITHDRAWALS)?;
         let mut out = Vec::new();
         let mut scanned = 0usize;
@@ -674,7 +747,7 @@ impl Engine {
     }
 
     pub fn list_indexers(&self) -> Result<Vec<(IndexerRecord, bool)>, EngineError> {
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let meta = r.open_table(META)?;
         let synced = read_u64_meta(&meta, "synced_block")?;
         let cur_epoch = synced / EPOCH_BLOCKS;
@@ -710,7 +783,7 @@ impl Engine {
         block_num: Option<u64>,
         limit: usize,
     ) -> Result<Vec<EventRecord>, EngineError> {
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let t = r.open_table(EVENTS)?;
         let mut out = Vec::new();
         let cap = limit.clamp(1, 200);
@@ -758,7 +831,7 @@ impl Engine {
     }
 
     pub fn get_tx_results(&self, tx_id: &str) -> Result<Option<Vec<TxOpResult>>, EngineError> {
-        let r = self.db.begin_read()?;
+        let r = self.begin_read()?;
         let t = r.open_table(TX_RESULTS)?;
         let res = match t.get(tx_id)? {
             Some(v) => Some(
@@ -772,7 +845,7 @@ impl Engine {
 
     /// Deterministically apply a single irreversible Hive L1 block inside one ACID transaction.
     pub fn apply_block(&self, block: &HiveBlock) -> Result<BlockSummary, EngineError> {
-        let w = self.db.begin_write()?;
+        let w = self.begin_write()?;
         let (expected, last_block_id) = {
             let meta = w.open_table(META)?;
             let synced = read_u64_meta(&meta, "synced_block")?;
@@ -829,6 +902,18 @@ impl Engine {
                             let kind = op_kind_name(&parsed.op).to_string();
                             match execute_protocol_op(&w, block.block_num, &parsed) {
                                 Ok(muts) => {
+                                    // Record local non-consensus OHLCV candlesticks on successful swaps
+                                    // BEFORE muts overwrites old pool volumes.
+                                    if matches!(parsed.op, ProtocolOp::PoolSwap { .. })
+                                        && !muts.pools.is_empty()
+                                    {
+                                        record_swap_candles(
+                                            &w,
+                                            block.block_num,
+                                            &block.timestamp,
+                                            &muts.pools,
+                                        )?;
+                                    }
                                     let event_ids = apply_mutations(
                                         &w,
                                         &muts,
@@ -907,8 +992,8 @@ impl Engine {
             }
         }
 
-        // 4. Rolling 7-day non-consensus history pruning (`EVENTS`, `TX_RESULTS`).
-        prune_old_history(&w, block.block_num)?;
+        // 4. Optional rolling non-consensus history & short-candle pruning (disabled in archive mode).
+        prune_old_history(&w, block.block_num, self.history_retention_blocks)?;
 
         // 5. Finalize rolling state_root and periodic checkpoint_root.
         let new_root = hasher.finalize();
@@ -946,6 +1031,15 @@ impl Engine {
         }
 
         w.commit()?;
+
+        // Daily physical compaction on light nodes after pruning (~every 24h = 28,800 blocks).
+        if self.history_retention_blocks.is_some()
+            && block.block_num > self.genesis_block
+            && block.block_num.is_multiple_of(28_800)
+        {
+            let _ = self.compact();
+        }
+
         Ok(BlockSummary {
             block_num: block.block_num,
             state_root: hex::encode(new_root.as_bytes()),
@@ -990,6 +1084,8 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
         let _ = w.open_table(EVENTS_BY_BLOCK)?;
         let _ = w.open_table(TX_RESULTS)?;
         let _ = w.open_table(TX_RESULTS_BY_BLOCK)?;
+        let _ = w.open_table(CANDLES)?;
+        let _ = w.open_table(CANDLES_BY_BUCKET)?;
 
         let existing_genesis = meta
             .get("genesis_block")?
@@ -1072,36 +1168,150 @@ fn update_recent_block_ids(
     Ok(ids)
 }
 
-fn prune_old_history(w: &WriteTransaction, block_num: u64) -> Result<(), EngineError> {
-    let Some(cutoff) = block_num.checked_sub(HISTORY_RETENTION_BLOCKS) else {
-        return Ok(());
-    };
-    // Prune EVENTS <= cutoff (bounded per block so catchup never spikes)
-    {
-        let mut idx = w.open_table(EVENTS_BY_BLOCK)?;
-        let mut ev = w.open_table(EVENTS)?;
-        let keys: Vec<(u64, u64)> = idx
-            .range(..=(cutoff, u64::MAX))?
-            .take(500)
-            .filter_map(|e| e.ok().map(|(k, _)| k.value()))
-            .collect();
-        for (bn, eid) in keys {
-            idx.remove((bn, eid))?;
-            ev.remove(eid)?;
+fn record_swap_candles(
+    w: &WriteTransaction,
+    block_num: u64,
+    timestamp: &str,
+    updated_pools: &BTreeMap<String, PoolRecord>,
+) -> Result<(), EngineError> {
+    let mut updates: Vec<(String, f64, u128, u128)> = Vec::new();
+    for (pool_id, new_pool) in updated_pools {
+        let Some(old_pool) = read_pool_w(w, pool_id)? else {
+            continue;
+        };
+        let vol_a = new_pool.cumulative_vol_a.saturating_sub(old_pool.cumulative_vol_a);
+        let vol_b = new_pool.cumulative_vol_b.saturating_sub(old_pool.cumulative_vol_b);
+        if (vol_a == 0 && vol_b == 0) || new_pool.reserve_a == 0 || new_pool.reserve_b == 0 {
+            continue;
+        }
+        let prec_a = read_token_w(w, &new_pool.token_a)?
+            .map(|t| t.precision)
+            .unwrap_or(3);
+        let prec_b = read_token_w(w, &new_pool.token_b)?
+            .map(|t| t.precision)
+            .unwrap_or(3);
+        let human_a = (new_pool.reserve_a as f64) / 10f64.powi(i32::from(prec_a));
+        let human_b = (new_pool.reserve_b as f64) / 10f64.powi(i32::from(prec_b));
+        if human_a > 0.0 && human_b.is_finite() {
+            let price = human_b / human_a;
+            if price.is_finite() && price > 0.0 {
+                updates.push((pool_id.clone(), price, vol_a, vol_b));
+            }
         }
     }
-    // Prune TX_RESULTS <= cutoff
+    if updates.is_empty() {
+        return Ok(());
+    }
+
+    let mut ct = w.open_table(CANDLES)?;
+    let mut cidx = w.open_table(CANDLES_BY_BUCKET)?;
+    for (pool_id, price, vol_a, vol_b) in updates {
+        for iv in CandleInterval::ALL {
+            let iv_str = iv.as_str();
+            let bucket = (block_num / iv.blocks()) * iv.blocks();
+            let existing = ct
+                .get((pool_id.as_str(), iv_str, bucket))?
+                .map(|v| {
+                    serde_json::from_slice::<CandleRecord>(v.value())
+                        .map_err(|e| EngineError::Storage(e.to_string()))
+                })
+                .transpose()?;
+            let rec = match existing {
+                Some(mut c) => {
+                    if price > c.high {
+                        c.high = price;
+                    }
+                    if price < c.low {
+                        c.low = price;
+                    }
+                    c.close = price;
+                    c.volume_a = c.volume_a.saturating_add(vol_a);
+                    c.volume_b = c.volume_b.saturating_add(vol_b);
+                    c.trades = c.trades.saturating_add(1);
+                    c
+                }
+                None => CandleRecord {
+                    bucket_block: bucket,
+                    timestamp: timestamp.to_string(),
+                    open: price,
+                    high: price,
+                    low: price,
+                    close: price,
+                    volume_a: vol_a,
+                    volume_b: vol_b,
+                    trades: 1,
+                },
+            };
+            let bytes =
+                serde_json::to_vec(&rec).map_err(|e| EngineError::Storage(e.to_string()))?;
+            ct.insert((pool_id.as_str(), iv_str, bucket), bytes.as_slice())?;
+            cidx.insert((iv_str, bucket, pool_id.as_str()), ())?;
+        }
+    }
+    Ok(())
+}
+
+fn prune_old_history(
+    w: &WriteTransaction,
+    block_num: u64,
+    retention_blocks: Option<u64>,
+) -> Result<(), EngineError> {
+    let Some(ret) = retention_blocks else {
+        // Archive mode (`history_days == 0`): keep all events, tx_results, and candles forever!
+        return Ok(());
+    };
+    if let Some(cutoff) = block_num.checked_sub(ret) {
+        // Prune EVENTS <= cutoff (bounded per block so catchup never spikes)
+        {
+            let mut idx = w.open_table(EVENTS_BY_BLOCK)?;
+            let mut ev = w.open_table(EVENTS)?;
+            let keys: Vec<(u64, u64)> = idx
+                .range(..=(cutoff, u64::MAX))?
+                .take(500)
+                .filter_map(|e| e.ok().map(|(k, _)| k.value()))
+                .collect();
+            for (bn, eid) in keys {
+                idx.remove((bn, eid))?;
+                ev.remove(eid)?;
+            }
+        }
+        // Prune TX_RESULTS <= cutoff
+        {
+            let mut idx = w.open_table(TX_RESULTS_BY_BLOCK)?;
+            let mut tr = w.open_table(TX_RESULTS)?;
+            let keys: Vec<(u64, String)> = idx
+                .range(..=(cutoff, "\u{10FFFF}"))?
+                .take(500)
+                .filter_map(|e| e.ok().map(|(k, _)| (k.value().0, k.value().1.to_string())))
+                .collect();
+            for (bn, txid) in keys {
+                idx.remove((bn, txid.as_str()))?;
+                tr.remove(txid.as_str())?;
+            }
+        }
+    }
+
+    // Prune short-timeframe candles (`5m` > 7d, `15m` > 30d, `1h` > 180d); `4h` & `1d` kept forever.
     {
-        let mut idx = w.open_table(TX_RESULTS_BY_BLOCK)?;
-        let mut tr = w.open_table(TX_RESULTS)?;
-        let keys: Vec<(u64, String)> = idx
-            .range(..=(cutoff, "\u{10FFFF}"))?
-            .take(500)
-            .filter_map(|e| e.ok().map(|(k, _)| (k.value().0, k.value().1.to_string())))
-            .collect();
-        for (bn, txid) in keys {
-            idx.remove((bn, txid.as_str()))?;
-            tr.remove(txid.as_str())?;
+        let mut cidx = w.open_table(CANDLES_BY_BUCKET)?;
+        let mut ct = w.open_table(CANDLES)?;
+        for iv in CandleInterval::ALL {
+            let Some(iv_ret) = iv.light_retention_blocks() else {
+                continue;
+            };
+            let Some(cutoff) = block_num.checked_sub(iv_ret) else {
+                continue;
+            };
+            let iv_str = iv.as_str();
+            let keys: Vec<(u64, String)> = cidx
+                .range((iv_str, 0u64, "")..=(iv_str, cutoff, "\u{10FFFF}"))?
+                .take(200)
+                .filter_map(|e| e.ok().map(|(k, _)| (k.value().1, k.value().2.to_string())))
+                .collect();
+            for (bucket, pid) in keys {
+                cidx.remove((iv_str, bucket, pid.as_str()))?;
+                ct.remove((pid.as_str(), iv_str, bucket))?;
+            }
         }
     }
     Ok(())

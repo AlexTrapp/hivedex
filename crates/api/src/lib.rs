@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use hivedex_engine::{quote_best_route, Engine, EngineError, OrderStatus};
+use hivedex_engine::{quote_best_route, CandleInterval, Engine, EngineError, OrderStatus};
 use hivedex_protocol::{
     L1Asset, SYMBOL_RESERVE_BURN_HIVE_RAW, SYMBOL_RESERVE_REWARD_HIVE_RAW,
 };
@@ -38,6 +38,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/balances/{account}", get(get_balances))
         .route("/v1/pools", get(list_pools))
         .route("/v1/pools/{pool_id}", get(get_pool))
+        .route("/v1/pools/{pool_id}/candles", get(list_pool_candles))
         .route("/v1/quote", get(get_quote))
         .route("/v1/orders", get(list_orders))
         .route("/v1/vaults", get(list_vaults))
@@ -125,6 +126,8 @@ async fn status(State(st): State<AppState>) -> Response {
                 "state_root": s.state_root,
                 "checkpoint_root": s.checkpoint_root,
                 "op_count": s.op_count,
+                "history_days": st.engine.history_days(),
+                "archive_mode": st.engine.history_days() == 0,
             }))
             .into_response()
         }
@@ -294,6 +297,46 @@ async fn get_pool(State(st): State<AppState>, Path(pool_id): Path<String>) -> Re
     match run_engine("get_pool", Arc::clone(&st.engine), move |e| e.get_pool(&pid)).await {
         Ok(Some(pool)) => Json(json!({ "ok": true, "pool": pool })).into_response(),
         Ok(None) => api_err(StatusCode::NOT_FOUND, "NOT_FOUND", "pool not found"),
+        Err(resp) => resp,
+    }
+}
+
+#[derive(Deserialize)]
+struct CandlesQuery {
+    #[serde(default)]
+    interval: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn list_pool_candles(
+    State(st): State<AppState>,
+    Path(pool_id): Path<String>,
+    Query(q): Query<CandlesQuery>,
+) -> Response {
+    let pid = pool_id.to_ascii_uppercase();
+    let pid_resp = pid.clone();
+    let iv_str = q.interval.as_deref().unwrap_or("1h");
+    let Some(interval) = CandleInterval::parse_str(iv_str) else {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "INVALID_INTERVAL",
+            "interval must be one of: 5m, 15m, 1h, 4h, 1d",
+        );
+    };
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+    match run_engine("list_pool_candles", Arc::clone(&st.engine), move |e| {
+        e.list_pool_candles(&pid, interval, limit)
+    })
+    .await
+    {
+        Ok(candles) => Json(json!({
+            "ok": true,
+            "pool_id": pid_resp,
+            "interval": interval.as_str(),
+            "candles": candles,
+        }))
+        .into_response(),
         Err(resp) => resp,
     }
 }
@@ -671,6 +714,11 @@ mod tests {
         assert_eq!(v["reserve_fee_hive_raw"], "50000");
         assert_eq!(v["reserve_burn_hive_raw"], "25000");
         assert_eq!(v["reserve_reward_hive_raw"], "25000");
+
+        let (st, v) = get_json(&app, "/v1/pools/AAA:BBB:50/candles?interval=5m").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["interval"], "5m");
+        assert!(v["candles"].is_array());
 
         let (st, v) = get_json(&app, "/v1/tx/tx_init").await;
         assert_eq!(st, StatusCode::OK);

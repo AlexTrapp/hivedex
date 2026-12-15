@@ -173,6 +173,22 @@ export interface NodeStatus {
   state_root: string;
   checkpoint_root: string;
   op_count: number;
+  history_days?: number;
+  archive_mode?: boolean;
+}
+
+export type CandleInterval = '5m' | '15m' | '1h' | '4h' | '1d';
+
+export interface CandleRecord {
+  bucket_block: number;
+  timestamp: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume_a: string;
+  volume_b: string;
+  trades: number;
 }
 
 export interface AccountBalances {

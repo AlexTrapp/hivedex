@@ -1113,4 +1113,97 @@ mod tests {
         assert!(res[11].ok);
         assert!(!res[12].ok);
     }
+
+    #[test]
+    fn candles_multi_timeframe_archive_vs_light_consensus_parity() {
+        let dir_light = tempdir().unwrap();
+        let dir_arch = tempdir().unwrap();
+        let light = Engine::open_with_config(
+            dir_light.path().join("light.redb"),
+            1_000,
+            EngineConfig { history_days: 1 },
+        )
+        .unwrap();
+        let archive = Engine::open_with_config(
+            dir_arch.path().join("archive.redb"),
+            1_000,
+            EngineConfig { history_days: 0 },
+        )
+        .unwrap();
+
+        let mut ops = reserve_pair("alice", "null", "AAA");
+        ops.push(cj(
+            "alice",
+            serde_json::json!({"op":"token.create","symbol":"AAA","precision":3,"max_supply":"10000000","initial_supply":"500000","mintable":false,"mode":"standard"}),
+        ));
+        ops.extend(reserve_pair("alice", "null", "BBB"));
+        ops.push(cj(
+            "alice",
+            serde_json::json!({"op":"token.create","symbol":"BBB","precision":3,"max_supply":"10000000","initial_supply":"500000","mintable":false,"mode":"standard"}),
+        ));
+        ops.push(cj(
+            "alice",
+            serde_json::json!({"op":"pool.create","token_a":"AAA","token_b":"BBB","amount_a":"100000","amount_b":"100000","total_fee_bps":50}),
+        ));
+        let b1000 = mk_block(
+            1_000,
+            "w1",
+            vec![HiveTransaction {
+                tx_id: "setup".into(),
+                operations: ops,
+            }],
+        );
+        light.apply_block(&b1000).unwrap();
+        archive.apply_block(&b1000).unwrap();
+
+        // Two swaps in the same 5m bucket (blocks 1001 and 1002): first drives price down, second drives it back up
+        let b1001 = mk_block(
+            1_001,
+            "w1",
+            vec![HiveTransaction {
+                tx_id: "sw1".into(),
+                operations: vec![cj(
+                    "alice",
+                    serde_json::json!({"op":"pool.swap","route":["AAA:BBB:50"],"token_in":"AAA","amount_in":"10000","min_out":"1","max_block":1050}),
+                )],
+            }],
+        );
+        let b1002 = mk_block(
+            1_002,
+            "w1",
+            vec![HiveTransaction {
+                tx_id: "sw2".into(),
+                operations: vec![cj(
+                    "alice",
+                    serde_json::json!({"op":"pool.swap","route":["AAA:BBB:50"],"token_in":"BBB","amount_in":"25000","min_out":"1","max_block":1050}),
+                )],
+            }],
+        );
+        for b in [&b1001, &b1002] {
+            let sl = light.apply_block(b).unwrap();
+            let sa = archive.apply_block(b).unwrap();
+            assert_eq!(sl.state_root, sa.state_root);
+        }
+
+        // Verify all 5 candle intervals populated with exact OHLC + trade count = 2
+        for iv in CandleInterval::ALL {
+            let cs = archive.list_pool_candles("AAA:BBB:50", iv, 50).unwrap();
+            assert_eq!(cs.len(), 1, "expected 1 candle for {:?}", iv);
+            assert_eq!(cs[0].trades, 2);
+            assert!(cs[0].high > cs[0].low);
+            assert_eq!(cs[0].volume_a, 10_000);
+            assert_eq!(cs[0].volume_b, 25_000);
+        }
+
+        // Verify physical compaction works cleanly and consensus roots stay identical
+        light.compact().unwrap();
+        assert_eq!(
+            light.status().unwrap().state_root,
+            archive.status().unwrap().state_root
+        );
+        assert_eq!(
+            light.status().unwrap().checkpoint_root,
+            archive.status().unwrap().checkpoint_root
+        );
+    }
 }

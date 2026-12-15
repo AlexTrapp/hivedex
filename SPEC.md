@@ -93,5 +93,5 @@ Allowed `total_fee_bps` tiers: `10` (0.10%), `50` (0.50%), `100` (1.00%).
 
 - **Rolling `state_root`:** `blake3(prev_state_root || block_num_be || canonical_mutations_bytes)`. Historical roots are served via `GET /v1/state-root/{block}` for multi-node quorum consensus verification.
 - **Full Checkpoint Root:** Every `1_000` blocks, framed streaming Blake3 over all sorted consensus tables (including `WITNESS_LAST_BLOCK` and consensus `META`).
-- **History Pruning:** Non-consensus `EVENTS` and `TX_RESULTS` are pruned after 7 days (`201_600` blocks) to keep disk usage bounded.
+- **History Pruning, Archive Mode & OHLCV Candles:** Non-consensus `EVENTS`, `TX_RESULTS`, and short-timeframe candles (`5m` > 7d, `15m` > 30d, `1h` > 180d; `4h` & `1d` kept forever) are pruned by default (`HIVEDEX_HISTORY_DAYS=7`) with daily `redb` compaction. Setting `HIVEDEX_HISTORY_DAYS=0` enables **Full Archive Mode** (retaining every event, tx result, and candle timeframe since `genesis_block` with zero change to `state_root` or `checkpoint_root`).
 - **Upgrades:** Consensus changes activate strictly at hardcoded future Hive block heights (`block_num >= V2_ACTIVATION_BLOCK`).

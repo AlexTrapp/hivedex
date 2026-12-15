@@ -250,3 +250,101 @@ pub struct NodeStatusSnapshot {
     pub checkpoint_root: String,
     pub op_count: u64,
 }
+
+/// Non-consensus local node storage configuration.
+/// Does NOT affect `state_root` or `checkpoint_root` (light nodes and archive nodes share identical consensus).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineConfig {
+    /// Days of non-consensus `EVENTS`, `TX_RESULTS`, and short candles to retain.
+    /// `0` = Full Archive Mode (keep all history & candles since `genesis_block` forever).
+    /// Default = `7` days.
+    pub history_days: u64,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self { history_days: 7 }
+    }
+}
+
+/// Supported block-aligned OHLCV candlestick intervals (3-second Hive blocks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CandleInterval {
+    #[serde(rename = "5m")]
+    M5,
+    #[serde(rename = "15m")]
+    M15,
+    #[serde(rename = "1h")]
+    H1,
+    #[serde(rename = "4h")]
+    H4,
+    #[serde(rename = "1d")]
+    D1,
+}
+
+impl CandleInterval {
+    pub const ALL: [CandleInterval; 5] = [
+        CandleInterval::M5,
+        CandleInterval::M15,
+        CandleInterval::H1,
+        CandleInterval::H4,
+        CandleInterval::D1,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CandleInterval::M5 => "5m",
+            CandleInterval::M15 => "15m",
+            CandleInterval::H1 => "1h",
+            CandleInterval::H4 => "4h",
+            CandleInterval::D1 => "1d",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "5m" => Some(CandleInterval::M5),
+            "15m" => Some(CandleInterval::M15),
+            "1h" => Some(CandleInterval::H1),
+            "4h" => Some(CandleInterval::H4),
+            "1d" => Some(CandleInterval::D1),
+            _ => None,
+        }
+    }
+
+    pub fn blocks(self) -> u64 {
+        match self {
+            CandleInterval::M5 => 100,     // 5 min
+            CandleInterval::M15 => 300,    // 15 min
+            CandleInterval::H1 => 1_200,   // 1 hour
+            CandleInterval::H4 => 4_800,   // 4 hours
+            CandleInterval::D1 => 28_800,  // 24 hours
+        }
+    }
+
+    /// Retention window in blocks on light nodes (`None` = kept forever even on light nodes).
+    pub fn light_retention_blocks(self) -> Option<u64> {
+        match self {
+            CandleInterval::M5 => Some(7 * 28_800),     // 7 days
+            CandleInterval::M15 => Some(30 * 28_800),   // 30 days
+            CandleInterval::H1 => Some(180 * 28_800),   // 180 days
+            CandleInterval::H4 => None,                 // forever
+            CandleInterval::D1 => None,                 // forever
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CandleRecord {
+    pub bucket_block: u64,
+    pub timestamp: String,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    #[serde(with = "u128_str")]
+    pub volume_a: u128,
+    #[serde(with = "u128_str")]
+    pub volume_b: u128,
+    pub trades: u64,
+}

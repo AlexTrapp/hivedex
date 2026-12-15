@@ -1,5 +1,7 @@
 import {
   AccountBalances,
+  CandleInterval,
+  CandleRecord,
   ClaimRecord,
   IndexerNodeInfo,
   L1Asset,
@@ -105,6 +107,18 @@ export class HiveDexClient {
   async getPools(): Promise<PoolRecord[]> {
     const res = await this.getJson<{ pools: PoolRecord[] }>('/v1/pools');
     return res.pools;
+  }
+
+  async getPoolCandles(
+    poolId: string,
+    interval: CandleInterval = '1h',
+    limit = 200,
+  ): Promise<CandleRecord[]> {
+    const qs = new URLSearchParams({ interval, limit: String(limit) });
+    const res = await this.getJson<{ candles: CandleRecord[] }>(
+      `/v1/pools/${encodeURIComponent(poolId.toUpperCase())}/candles?${qs.toString()}`,
+    );
+    return res.candles;
   }
 
   async getQuote(params: {

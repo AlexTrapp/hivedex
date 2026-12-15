@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::Parser;
 use hivedex_api::{build_router, AppState};
-use hivedex_engine::Engine;
+use hivedex_engine::{Engine, EngineConfig};
 use hivedex_hive_rpc::HiveRpcClient;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -39,6 +39,11 @@ struct Cli {
     /// Live tail polling interval in milliseconds.
     #[arg(long, env = "HIVEDEX_POLL_MS", default_value_t = 2000)]
     poll_ms: u64,
+
+    /// Days of non-consensus EVENTS, TX_RESULTS, and short candles to retain.
+    /// Set to 0 for Full Archive Mode (keep all history & candles since genesis_block forever).
+    #[arg(long, env = "HIVEDEX_HISTORY_DAYS", default_value_t = 7)]
+    history_days: u64,
 }
 
 async fn wait_for_shutdown_signal() {
@@ -95,13 +100,21 @@ async fn main() -> Result<()> {
         }
     };
 
-    let engine = Arc::new(Engine::open(&db_path, genesis)?);
+    let engine = Arc::new(Engine::open_with_config(
+        &db_path,
+        genesis,
+        EngineConfig {
+            history_days: cli.history_days,
+        },
+    )?);
     let chain_lib = Arc::new(AtomicU64::new(engine.synced_block()?));
 
     let st_init = engine.status()?;
     info!(
         genesis_block = st_init.genesis_block,
         synced_block = st_init.synced_block,
+        history_days = cli.history_days,
+        archive_mode = cli.history_days == 0,
         state_root = %st_init.state_root,
         bind = %cli.bind,
         "starting hivedexd"
