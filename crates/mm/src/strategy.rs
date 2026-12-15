@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
 
+use hivedex_engine::state::HpLaunchState;
 use hivedex_protocol::constants::{DEFAULT_MIN_FILL_HIVE, MIN_INTENT_HIVE_RAW};
+use hivedex_protocol::math::compute_hp_launch_emission_delta;
 use ruint::aliases::U256;
 use serde::Serialize;
 
@@ -285,6 +287,86 @@ pub fn build_market_ladder(
     }
 }
 
+/// Compute a block-by-block capital-preserving fair price for an HP Delegation Fair Launch token.
+///
+/// Combines two live on-chain fundamentals:
+/// 1. **Curation-Yield Floor:** `(delegated_hp * curation_apr / 365 * discount_ratio) / live_daily_emission`
+/// 2. **Circulating-Supply Budget Cap:** `remaining_hive_budget / max(circulating_supply, 14d_emissions)`
+///
+/// As emissions progress along the curve (e.g. 4-year decay/halving), circulating supply grows and
+/// daily emissions taper — automatically adapting bids every block while ensuring `hive_budget`
+/// is never over-exposed.
+pub fn compute_hp_adaptive_fair_price(
+    cfg: &ResolvedMarketConfig,
+    hp: &HpLaunchState,
+    token_supply_raw: u128,
+    token_precision: u8,
+    remaining_hive_budget_raw: u128,
+    hive_per_mvests: f64,
+) -> f64 {
+    let tok_scale = 10f64.powi(token_precision as i32);
+    let rem_hive = (remaining_hive_budget_raw as f64) / 1_000.0;
+    if rem_hive <= 0.0 || !tok_scale.is_finite() || tok_scale <= 0.0 {
+        return cfg.min_price_hive.max(1e-8);
+    }
+
+    // Exact live next-24h emission rate along the token's emission curve
+    let window_end = hp
+        .active_blocks_elapsed
+        .saturating_add(28_800)
+        .min(hp.duration_blocks);
+    let window_blocks = window_end.saturating_sub(hp.active_blocks_elapsed);
+    let daily_emission_raw = if window_blocks > 0 {
+        let delta = compute_hp_launch_emission_delta(
+            hp.launch_supply,
+            hp.duration_blocks,
+            hp.emission_curve,
+            hp.active_blocks_elapsed,
+            window_end,
+        )
+        .unwrap_or(0);
+        if window_blocks < 28_800 {
+            delta.saturating_mul(28_800) / (window_blocks as u128)
+        } else {
+            delta
+        }
+    } else {
+        // Post-emission: anchor to average daily rate over full duration
+        let dur = hp.duration_blocks.max(28_800) as u128;
+        hp.launch_supply.saturating_mul(28_800) / dur
+    };
+    let daily_emission_whole = (daily_emission_raw as f64) / tok_scale;
+
+    // 1. Live HP-delegation curation floor
+    let delegated_hp = if hive_per_mvests.is_finite() && hive_per_mvests > 0.0 {
+        ((hp.total_delegated_vests as f64) / 1e12) * hive_per_mvests
+    } else {
+        0.0
+    };
+    let daily_curation_hive =
+        delegated_hp * ((cfg.hp_curation_apr_bps as f64) / 10_000.0) / 365.0;
+    let curation_floor = if daily_curation_hive > 0.0 && daily_emission_whole > 0.0 {
+        (daily_curation_hive * cfg.hp_floor_discount_ratio) / daily_emission_whole
+    } else {
+        cfg.min_price_hive
+    };
+
+    // 2. Circulating-supply budget cap (uses at least 14 days of emissions as Day-1 safety floor)
+    let supply_whole = (token_supply_raw as f64) / tok_scale;
+    let emitted_whole = (hp.total_emitted as f64) / tok_scale;
+    let effective_circulating = supply_whole
+        .max(emitted_whole)
+        .max(daily_emission_whole * 14.0)
+        .max(1.0);
+    let budget_cap = rem_hive / effective_circulating;
+
+    let mut price = curation_floor.max(cfg.min_price_hive).min(budget_cap);
+    if cfg.max_price_hive > 0.0 {
+        price = price.min(cfg.max_price_hive);
+    }
+    price.max(1e-8)
+}
+
 /// Compute one periodic TWAP buyback slice in raw HIVE (`max(min_hive, floor(bal * pct_bps / 10_000))`),
 /// leaving a small `0.050 HIVE` fee buffer so claim lock fees never fail. Returns `None` if balance is too low.
 pub fn compute_twap_slice_hive_raw(
@@ -532,6 +614,11 @@ mod tests {
             daily_buy_cap_hive: Some("250.000".into()),
             post_ask_ladder: true,
             post_bid_ladder: true,
+            hp_adaptive_floor: false,
+            hp_curation_apr_bps: None,
+            hp_floor_discount_ratio: None,
+            min_price_hive: None,
+            max_price_hive: None,
         };
         ResolvedMarketConfig::from_file_entry(&entry, &StrategyDefaults::default()).unwrap()
     }
@@ -648,5 +735,50 @@ mod tests {
         assert_eq!(burn2, 90_000);
         assert_eq!(stakers2, 10_000);
         assert!(payouts2.is_empty());
+    }
+
+    #[test]
+    fn hp_adaptive_fair_price_scales_with_hp_and_respects_circulating_budget_cap() {
+        let mut cfg = test_cfg();
+        cfg.initial_price_hive = 0.0002;
+        cfg.min_price_hive = 0.0002;
+        cfg.hive_budget_raw = 500_000; // 500.000 HIVE
+        cfg.hp_adaptive_floor = true;
+        cfg.hp_curation_apr_bps = 800; // 8%
+        cfg.hp_floor_discount_ratio = 0.50;
+
+        let mut hp = HpLaunchState {
+            delegatee: "hive-swap.com".into(),
+            start_block: 100,
+            duration_blocks: 42_048_000, // 4 years
+            active_blocks_elapsed: 0,
+            last_reward_block: 100,
+            emission_curve: hivedex_protocol::EmissionCurve::Decay,
+            stake_on_claim: true,
+            creator_alloc: 0,
+            launch_supply: 2_100_000_000_000_000, // 21M * 10^8
+            total_emitted: 0,
+            claimed_total: 0,
+            total_delegated_vests: 0,
+            acc_tokens_per_vest: "0".into(),
+        };
+
+        // 0 HP delegated => sits safely at min_price_hive (0.0002)
+        let p0 = compute_hp_adaptive_fair_price(&cfg, &hp, 0, 8, 500_000, 600.0);
+        assert!((p0 - 0.0002).abs() < 1e-9);
+
+        // 150,000 HP delegated (~250 MVESTS @ 600 HIVE/MVESTS) on Day 30 (~860k circulating)
+        hp.total_delegated_vests = 250_000_000_000_000; // 250 MVESTS * 10^6 raw = 150,000 HP
+        hp.active_blocks_elapsed = 28_800 * 30;
+        hp.total_emitted = 86_000_000_000_000; // 860,000 SWAP
+        let p1 = compute_hp_adaptive_fair_price(&cfg, &hp, hp.total_emitted, 8, 500_000, 600.0);
+        // Curation floor ~ (150k * 0.08 / 365 * 0.5) / 28.2k ~= 0.000582, capped by 500 / 860k ~= 0.000581
+        assert!(p1 > p0 && p1 <= 0.00059);
+
+        // Year 2 (~15M circulating) => budget cap drops smoothly to protect remaining 500 HIVE!
+        hp.active_blocks_elapsed = 42_048_000 / 2;
+        hp.total_emitted = 1_575_000_000_000_000; // 15.75M SWAP
+        let p2 = compute_hp_adaptive_fair_price(&cfg, &hp, hp.total_emitted, 8, 500_000, 600.0);
+        assert!(p2 < p1 && p2 <= 500.0 / 15_750_000.0 + 1e-9);
     }
 }

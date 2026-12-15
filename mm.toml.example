@@ -47,13 +47,17 @@ circuit_breaker_15m_hive = "12.500"  # Pause buys for 5m if >12.5 HIVE dumped in
 post_ask_ladder = true
 post_bid_ladder = true
 
-# Add as many markets as you want — one hivedex-mm process handles hundreds!
+# Optional HP-Delegation Fair Launch adaptive pricing:
+# Dynamically updates fair price every poll cycle from live delegated HP,
+# exact curve daily emissions, circulating supply, and remaining HIVE budget.
 # [[markets]]
-# symbol = "PIZZA"
+# symbol = "SWAP"
 # enabled = true
-# initial_price_hive = 0.050
-# hive_budget = "40.000"
-# token_budget = "800"
-# ladder_levels = 10
-# min_spread_bps = 100
-# max_range_bps = 2500
+# initial_price_hive = 0.0002
+# hive_budget = "500.000"
+# token_budget = "10000000"
+# hp_adaptive_floor = true
+# hp_curation_apr_bps = 800        # 8.00% estimated HP curation APR
+# hp_floor_discount_ratio = 0.50   # Bid at 50% of curation value (capital-preserving)
+# min_price_hive = 0.0002          # Floor when 0 HP is delegated
+# max_price_hive = 0.050           # Optional upper cap (0 = disabled)

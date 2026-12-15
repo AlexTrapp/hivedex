@@ -146,6 +146,22 @@ pub struct MarketFileConfig {
     pub post_ask_ladder: bool,
     #[serde(default = "default_true")]
     pub post_bid_ladder: bool,
+    /// Enable block-by-block adaptive fair pricing anchored to HP Launch delegated HP, live emission rate,
+    /// circulating supply, and remaining HIVE budget (capital-preservation mode).
+    #[serde(default)]
+    pub hp_adaptive_floor: bool,
+    /// Conservative curation APR assumption in bps for HP-backed floor pricing (default 800 = 8.0%).
+    #[serde(default)]
+    pub hp_curation_apr_bps: Option<u16>,
+    /// Discount ratio applied to curation-backed daily value (default 0.50 = bid at 50% of curation value).
+    #[serde(default)]
+    pub hp_floor_discount_ratio: Option<f64>,
+    /// Optional absolute floor price in HIVE/token (defaults to `initial_price_hive`).
+    #[serde(default)]
+    pub min_price_hive: Option<f64>,
+    /// Optional absolute ceiling price in HIVE/token (0 = no extra static cap beyond circulating budget cap).
+    #[serde(default)]
+    pub max_price_hive: Option<f64>,
 }
 
 fn default_zero_str() -> String {
@@ -173,6 +189,11 @@ pub struct ResolvedMarketConfig {
     pub daily_buy_cap_hive_raw: u128,
     pub post_ask_ladder: bool,
     pub post_bid_ladder: bool,
+    pub hp_adaptive_floor: bool,
+    pub hp_curation_apr_bps: u16,
+    pub hp_floor_discount_ratio: f64,
+    pub min_price_hive: f64,
+    pub max_price_hive: f64,
 }
 
 impl ResolvedMarketConfig {
@@ -252,6 +273,20 @@ impl ResolvedMarketConfig {
             daily_buy_cap_hive_raw,
             post_ask_ladder: entry.post_ask_ladder,
             post_bid_ladder: entry.post_bid_ladder,
+            hp_adaptive_floor: entry.hp_adaptive_floor,
+            hp_curation_apr_bps: entry.hp_curation_apr_bps.unwrap_or(800).clamp(100, 2_000),
+            hp_floor_discount_ratio: entry
+                .hp_floor_discount_ratio
+                .unwrap_or(0.50)
+                .clamp(0.05, 1.0),
+            min_price_hive: entry
+                .min_price_hive
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .unwrap_or(entry.initial_price_hive),
+            max_price_hive: entry
+                .max_price_hive
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .unwrap_or(0.0),
         })
     }
 }

@@ -42,9 +42,9 @@ use crate::hive_tx::{
 };
 use crate::ledger::{FlowSample, IntentFillCommit, LimitBidRecord, MmLedger, TokenMarketState};
 use crate::strategy::{
-    build_market_ladder, compute_twap_buyback_split, compute_twap_slice_hive_raw,
-    limit_bid_unit_price_hive, parse_decimal_to_raw, quote_combined_bids, rolling_sell_flow_hive,
-    BidBookMatch, LadderPlan, STRATEGY_BID_ID_BASE,
+    build_market_ladder, compute_hp_adaptive_fair_price, compute_twap_buyback_split,
+    compute_twap_slice_hive_raw, limit_bid_unit_price_hive, parse_decimal_to_raw,
+    quote_combined_bids, rolling_sell_flow_hive, BidBookMatch, LadderPlan, STRATEGY_BID_ID_BASE,
 };
 
 /// Open-source, self-hosted Rust Multi-Token Market Maker & Personal Limit Buy Engine (`hivedex-mm`).
@@ -225,6 +225,8 @@ struct SharedState {
     live_ladders: RwLock<BTreeMap<String, LadderPlan>>,
     /// Cached token precisions from `/v1/tokens/{symbol}`.
     token_precisions: RwLock<BTreeMap<String, u8>>,
+    /// Cached `(hive_per_mvests, fetched_unix)` from Hive L1 dynamic global properties.
+    hive_per_mvests_cache: RwLock<Option<(f64, u64)>>,
     ledger: Arc<MmLedger>,
     rpc_client: Client,
     hivedex_rpc_url: String,
@@ -803,6 +805,41 @@ async fn cancel_bid_handler(
         )
             .into_response(),
     }
+}
+
+async fn fetch_token_record(st: &Arc<SharedState>, sym: &str) -> Result<TokenRecord> {
+    let tok_resp: TokenResp = st
+        .rpc_client
+        .get(format!("{}/v1/tokens/{}", st.hivedex_rpc_url, sym))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    st.token_precisions
+        .write()
+        .await
+        .insert(sym.to_string(), tok_resp.token.precision);
+    Ok(tok_resp.token)
+}
+
+async fn get_cached_hive_per_mvests(st: &Arc<SharedState>, now: u64) -> f64 {
+    if let Some((ratio, ts)) = *st.hive_per_mvests_cache.read().await {
+        if now.saturating_sub(ts) < 60 {
+            return ratio;
+        }
+    }
+    if let Ok(dgp) = st.hive.get_dynamic_global_properties().await {
+        if let Some(ratio) = dgp.hive_per_mvests() {
+            *st.hive_per_mvests_cache.write().await = Some((ratio, now));
+            return ratio;
+        }
+    }
+    st.hive_per_mvests_cache
+        .read()
+        .await
+        .map(|(r, _)| r)
+        .unwrap_or(0.0)
 }
 
 async fn fetch_token_precision(st: &Arc<SharedState>, sym: &str) -> Result<u8> {
@@ -1428,8 +1465,18 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
         let mut next_ladders = BTreeMap::new();
 
         for cfg in &market_list {
-            let Ok(prec) = fetch_token_precision(st, &cfg.symbol).await else {
-                continue;
+            let token_rec_opt = if cfg.hp_adaptive_floor {
+                fetch_token_record(st, &cfg.symbol).await.ok()
+            } else {
+                None
+            };
+            let prec = if let Some(ref tr) = token_rec_opt {
+                tr.precision
+            } else {
+                let Ok(p) = fetch_token_precision(st, &cfg.symbol).await else {
+                    continue;
+                };
+                p
             };
             let mut tok_st = st
                 .ledger
@@ -1438,6 +1485,26 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             tok_st
                 .recent_flows
                 .retain(|f| f.ts_unix >= now.saturating_sub(3_600));
+
+            // Block-by-block HP Launch adaptive fair price (tracks delegated HP, emission curve & circulating budget cap)
+            if cfg.hp_adaptive_floor {
+                if let Some(ref tr) = token_rec_opt {
+                    if let Some(ref hp) = tr.hp_launch {
+                        let hpm = get_cached_hive_per_mvests(st, now).await;
+                        let rem_budget = cfg
+                            .hive_budget_raw
+                            .saturating_sub(tok_st.net_hive_spent_raw);
+                        tok_st.fair_price_hive = compute_hp_adaptive_fair_price(
+                            cfg,
+                            hp,
+                            tr.supply,
+                            tr.precision,
+                            rem_budget,
+                            hpm,
+                        );
+                    }
+                }
+            }
 
             // Fetch recent 5m OHLCV candles for realized volatility & market price anchoring
             let candle_closes: Vec<f64> = match st
@@ -1745,6 +1812,11 @@ async fn main() -> Result<()> {
             post_ask_ladder: args.order_sell_tokens.trim() != "0"
                 && !args.order_sell_tokens.trim().is_empty(),
             post_bid_ladder: true,
+            hp_adaptive_floor: false,
+            hp_curation_apr_bps: None,
+            hp_floor_discount_ratio: None,
+            min_price_hive: None,
+            max_price_hive: None,
         };
         let resolved = ResolvedMarketConfig::from_file_entry(&entry, &StrategyDefaults::default())?;
         markets.insert(resolved.symbol.clone(), resolved);
@@ -1831,6 +1903,7 @@ async fn main() -> Result<()> {
         global_daily_cap_hive_raw: global_daily_cap_raw,
         live_ladders: RwLock::new(BTreeMap::new()),
         token_precisions: RwLock::new(BTreeMap::new()),
+        hive_per_mvests_cache: RwLock::new(None),
         ledger,
         rpc_client,
         hivedex_rpc_url: args.hivedex_rpc_url.trim_end_matches('/').to_string(),

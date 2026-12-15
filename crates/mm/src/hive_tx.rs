@@ -447,6 +447,29 @@ pub struct DynamicGlobalProperties {
     pub head_block_number: u64,
     pub head_block_id: String,
     pub time: String,
+    #[serde(default)]
+    pub total_vesting_fund_hive: String,
+    #[serde(default)]
+    pub total_vesting_shares: String,
+}
+
+impl DynamicGlobalProperties {
+    /// Returns live HIVE per 1,000,000 VESTS (`MVESTS`), or `None` if fields are absent.
+    pub fn hive_per_mvests(&self) -> Option<f64> {
+        let (fund_raw, _) = hivedex_protocol::parse_hive_l1_amount(&self.total_vesting_fund_hive).ok()?;
+        let vests_raw = hivedex_protocol::parse_hive_vests_amount(&self.total_vesting_shares).ok()?;
+        if fund_raw == 0 || vests_raw == 0 {
+            return None;
+        }
+        let fund_hive = (fund_raw as f64) / 1_000.0;
+        let total_mvests = (vests_raw as f64) / 1e12;
+        let ratio = fund_hive / total_mvests;
+        if ratio.is_finite() && ratio > 0.0 {
+            Some(ratio)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
