@@ -2,18 +2,37 @@
 
 A minimal, auditable, **100% zero-custody** Layer-2 token, native staking, and **Native Layer-1 HIVE** Order Book + Intent Solver protocol written in Rust.
 
+- **Web App & Frontend:** [https://www.hive-swap.com](https://www.hive-swap.com)
+- **Full Documentation:** [https://www.hive-swap.com/docs](https://www.hive-swap.com/docs)
+- **Public Reference Archive RPC:** `https://rpc.hive-swap.com`
+- **Public Indexer & Solver Directory:** [https://www.hive-swap.com/nodes](https://www.hive-swap.com/nodes)
+
+---
+
 - **Zero Wrapped HIVE / Zero Central Vaults / Zero Honeypots:** Every trade settles directly in **real Layer-1 `HIVE`** between user wallets.
 - **Single binary (`hivedexd`):** Hive L1 block indexer + embedded ACID DB (`redb`) + public HTTP API (`axum`). No MongoDB, no Postgres, no private keys.
 - **Verifiable consensus:** Rolling Blake3 `state_root` every block + full-state `checkpoint_root` every 1,000 blocks.
 - **Two-Way Native L1 HIVE Trading:**
   - **Buy `HIVE → TOKEN`:** Anti-race Claim → Direct L1 HIVE transfer to seller on the Order Book.
-  - **Sell `TOKEN → HIVE` (1-Click!):** Designated-solver `intent.sell` filled in ~3–6 seconds with real native L1 HIVE straight to your wallet (or standing limit sell order on the book).
+  - **Sell `TOKEN → HIVE` (Market or Limit):** Instant Market sells via designated-solver `intent.sell` filled in ~3–6 seconds with real native L1 HIVE straight to your wallet, or Limit sell orders on the Order Book.
 - **Native HIVE OHLCV Candles:** Built-in `5m / 15m / 1h / 4h / 1d` candlesticks & market stats recorded from every settled HIVE trade.
 - **Low-Friction Anti-Spam Token Launches:** `1.000 HIVE` symbol reservation (`hivedex:reserve:<SYMBOL>` → `@hive-swap-fees`) batched with `token.create` in one atomic tx.
 - **Native Token Staking & Delegation:** Optional immutable cooldown unstaking (`1h–28d`), instant staking, delegation without ownership transfer, and `GET /v1/stakers/{symbol}` snapshots.
-- **Public Reference Archive RPC:** `https://rpc.hive-swap.com`
 
 ## Quickstart (Run Your Own Indexer in 60 Seconds)
+
+### Server Requirements (Minimum vs. Recommended)
+
+| Resource | Minimum (Light Node) | Recommended (Public Archive RPC + `hivedex-mm`) |
+| --- | --- | --- |
+| **CPU** | 1 vCPU (x86_64 or ARM64) | 2–4 vCPU |
+| **RAM** | 1 GB runtime (2 GB or swap if building on-box) | 4 GB+ (runtime: ~15 MiB `hivedexd` + ~15 MiB Caddy + ~5 MiB `hivedex-mm`) |
+| **Storage** | 10 GB SSD (7-day rolling window + compaction < 1 GB) | 40+ GB NVMe SSD (`HIVEDEX_HISTORY_DAYS=0` Full Archive + Docker layers) |
+| **Network** | 100 Mbps · TCP `80` & `443` | 500 Mbps–1 Gbps unmetered · Public HTTPS domain for Caddy TLS |
+| **OS** | Linux (Debian 12 / Ubuntu 22.04+) + Docker Compose v2 | Ubuntu 24.04 LTS + Docker Compose v2 + `ufw` (22, 80, 443 only) |
+| **Hardware Examples** | Raspberry Pi 4 / 5, home mini-PC, or ~$4–$6/mo VPS | ~$8–$15/mo VPS (OVH / Hetzner) or dedicated home server |
+
+> **Home / Raspberry Pi tip:** `hivedexd` only uses **~15 MiB RAM** at runtime (and runs natively on ARM64 Raspberry Pi 4/5 or any home Linux machine). Compiling from source (`cargo build --release`) temporarily needs ~1.5–2 GB RAM, so enable a 2 GB swapfile on 1 GB boards. For home connections behind NAT, use a Cloudflare Tunnel or reverse proxy to expose HTTPS cleanly and announce your node for free at [hive-swap.com/nodes](https://www.hive-swap.com/nodes).
 
 ```bash
 cp Caddyfile.example Caddyfile
