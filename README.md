@@ -37,10 +37,10 @@ A minimal, auditable, **100% zero-custody** Layer-2 token, native staking, and *
 ```bash
 cp Caddyfile.example Caddyfile
 # Light community node (7-day rolling tx/event history + daily compaction)
-HIVEDEX_GENESIS_BLOCK=112544900 docker compose up -d --build
+HIVEDEX_GENESIS_BLOCK=112545800 docker compose up -d --build
 
 # Or Full Archive Mode (keep 100% of events, tx results, and all candle timeframes since genesis)
-HIVEDEX_GENESIS_BLOCK=112544900 HIVEDEX_HISTORY_DAYS=0 docker compose up -d --build
+HIVEDEX_GENESIS_BLOCK=112545800 HIVEDEX_HISTORY_DAYS=0 docker compose up -d --build
 curl http://localhost/v1/status
 ```
 
