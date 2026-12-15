@@ -18,16 +18,16 @@ A minimal, auditable, **100% zero-custody** Layer-2 token, native staking, and *
 ```bash
 cp Caddyfile.example Caddyfile
 # Light community node (7-day rolling tx/event history + daily compaction)
-HIVEDEX_GENESIS_BLOCK=<GENESIS_BLOCK> docker compose up -d --build
+HIVEDEX_GENESIS_BLOCK=112543639 docker compose up -d --build
 
 # Or Full Archive Mode (keep 100% of events, tx results, and all candle timeframes since genesis)
-HIVEDEX_GENESIS_BLOCK=<GENESIS_BLOCK> HIVEDEX_HISTORY_DAYS=0 docker compose up -d --build
+HIVEDEX_GENESIS_BLOCK=112543639 HIVEDEX_HISTORY_DAYS=0 docker compose up -d --build
 curl http://localhost/v1/status
 ```
 
-## Optional: Run Your Own Market Maker / Intent Solver Bot (`mm-bot`)
+## Optional: Run Your Own Rust Market Maker / Intent Solver (`hivedex-mm`)
 
-Token creators and traders can provide instant two-way HIVE liquidity using **only their own Hive wallet** (zero custody of anyone else's funds) and keep 100% of their spread:
+Token creators and traders can provide instant two-way HIVE liquidity using our native Rust `hivedex-mm` binary (~5 MiB RAM, embedded `redb` anti-double-pay ledger, exact `U256` curve math) with **only their own Hive wallet** (zero custody of anyone else's funds) — configure via `.env` or CLI flags and keep 100% of your spread:
 
 ```env
 MM_ACCOUNT=your-mm-account
@@ -43,6 +43,7 @@ MM_DAILY_BUY_CAP_HIVE=250.000
 
 ```bash
 docker compose --profile mm up -d --build
+# Or run natively: cargo run --release --bin hivedex-mm
 ```
 
 Then announce your public HTTPS quote endpoint (`solver.announce`, free, Posting key) so HiveSwap and every other frontend auto-routes 1-click sells to your bot!

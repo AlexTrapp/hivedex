@@ -53,11 +53,12 @@ services:
         max-size: "50m"
         max-file: "5"
 
-  # Opt-in self-hosted Market Maker & 1-Click Intent Solver bot (disabled by default!).
+  # Opt-in self-hosted Rust Market Maker & 1-Click Intent Solver (`hivedex-mm`, disabled by default!).
   # Uses ONLY the operator's own Hive account & HIVE float — zero custody of user funds.
   # Start with: docker compose --profile mm up -d --build
   mm-bot:
-    build: ./mm-bot
+    build: .
+    entrypoint: ["/usr/local/bin/hivedex-mm"]
     container_name: hivedex-mm-bot
     profiles: ["mm"]
     restart: unless-stopped
@@ -82,7 +83,12 @@ services:
       - mm_bot_state:/mm-state
     depends_on:
       - hivedexd
-    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    mem_limit: 64m
     pids_limit: 64
     security_opt:
       - no-new-privileges:true

@@ -1,4 +1,4 @@
-# Multi-stage build for hivedexd (~25 MB runtime image)
+# Multi-stage build for hivedexd + hivedex-mm (~28 MB runtime image, 100% Rust)
 FROM rust:1-slim-bookworm AS builder
 
 WORKDIR /build
@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends pkg-config ca-c
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release --bin hivedexd
+RUN cargo build --release --bin hivedexd --bin hivedex-mm
 
 FROM debian:bookworm-slim
 
@@ -15,8 +15,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && useradd -m -u 1000 hivedex
 
 COPY --from=builder /build/target/release/hivedexd /usr/local/bin/hivedexd
+COPY --from=builder /build/target/release/hivedex-mm /usr/local/bin/hivedex-mm
 
-RUN mkdir -p /data && chown -R hivedex:hivedex /data
+RUN mkdir -p /data /mm-state && chown -R hivedex:hivedex /data /mm-state
 USER hivedex
 
 VOLUME ["/data"]
