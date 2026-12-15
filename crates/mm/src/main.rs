@@ -1,3 +1,4 @@
+mod config;
 mod hive_tx;
 mod ledger;
 mod strategy;
@@ -15,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
-use hivedex_engine::state::{IntentRecord, OrderRecord, TokenRecord};
+use hivedex_engine::state::{CandleRecord, IntentRecord, OrderRecord, TokenRecord};
 use hivedex_protocol::constants::MIN_INTENT_HIVE_RAW;
 use hivedex_protocol::types::{AccountName, Symbol};
 use reqwest::Client;
@@ -25,19 +26,28 @@ use tokio::sync::RwLock;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{error, info, warn};
 
+use crate::config::{
+    load_markets_from_toml, MarketFileConfig, ResolvedMarketConfig, StrategyDefaults,
+};
 use crate::hive_tx::{
     format_hive_l1, format_utc_date, recover_hive_buffer_signer, HiveBroadcaster, HiveOperation,
     HivePrivateKey,
 };
-use crate::ledger::{LimitBidRecord, MmLedger};
+use crate::ledger::{FlowSample, IntentFillCommit, LimitBidRecord, MmLedger, TokenMarketState};
 use crate::strategy::{
-    limit_bid_unit_price_hive, parse_decimal_to_raw, quote_limit_bids, LimitBidMatch,
-    SolverQuoteResponse, VirtualCurve,
+    build_market_ladder, limit_bid_unit_price_hive, parse_decimal_to_raw, quote_combined_bids,
+    rolling_sell_flow_hive, BidBookMatch, LadderPlan, STRATEGY_BID_ID_BASE,
 };
 
-/// Open-source, self-hosted Rust Market Maker & Personal Limit Buy Engine (`hivedex-mm`).
-/// Supports Limit-Only mode (`MM_CURVE_ENABLED=false`), Market-Maker mode (`MM_CURVE_ENABLED=true`),
-/// or both simultaneously. Uses ONLY the operator's own Hive wallet — zero custody of user funds.
+/// Open-source, self-hosted Rust Multi-Token Market Maker & Personal Limit Buy Engine (`hivedex-mm`).
+///
+/// Features:
+/// - **10-Level Geometric Bid & Ask Ladders** (configurable `ladder_levels`, `min_spread_bps`, `max_range_bps`)
+/// - **Avellaneda-Stoikov Inventory Skew** (shifts quotes smoothly as inventory tilts)
+/// - **Velocity & Volatility Dynamic Spreads + 15m Circuit Breaker** (toxic-flow protection)
+/// - **Smart Drift-Threshold Repricing** (only updates on-chain ask rungs when price drifts)
+/// - **Isolated Per-Token HIVE Budgets** via `mm.toml` (hot-reloaded automatically!)
+/// - **Keychain Posting-Key Signed Frontend Limit Buys** (`GET/POST /bids`, `POST /bids/cancel`)
 #[derive(Parser, Debug)]
 #[command(name = "hivedex-mm", version, about)]
 struct Args {
@@ -61,39 +71,63 @@ struct Args {
     #[arg(long, env = "MM_ACTIVE_KEY", default_value = "")]
     active_key: String,
 
-    /// Primary target HiveDEX token symbol (e.g. HONEYPOT). Used for curve MM + standing sell orders.
+    /// Optional path to multi-token TOML config file (hot-reloaded automatically when modified)
+    #[arg(long, env = "MM_CONFIG")]
+    config: Option<PathBuf>,
+
+    /// Primary target HiveDEX token symbol when not using `mm.toml` (e.g. HONEYPOT)
     #[arg(long, env = "MM_TOKEN", default_value = "")]
     token: String,
 
-    /// Optional comma-separated list of allowed token symbols for Limit Buys (defaults to MM_TOKEN; `*` allows any valid HiveDEX token)
+    /// Optional comma-separated allowed tokens for Limit Buys (`*` allows any valid HiveDEX token)
     #[arg(long, env = "MM_TOKENS", default_value = "")]
     tokens: String,
 
-    /// Enable automated x*y=k Market Maker curve quoting (set `false` for pure Limit-Buy-Only mode!)
+    /// Enable automated 10-level Market Maker ladder (set `false` for pure Limit-Buy-Only mode)
     #[arg(long, env = "MM_CURVE_ENABLED", default_value_t = true)]
     curve_enabled: bool,
 
-    /// Bid/ask spread in basis points for curve mode (25..=2000; default 100 = 1.00%)
+    /// Number of bid & ask ladder rungs per market (default 10, max 20)
+    #[arg(long, env = "MM_LADDER_LEVELS", default_value_t = 10)]
+    ladder_levels: usize,
+
+    /// Innermost rung half-spread in bps (default 100 = 1.00%)
     #[arg(long, env = "MM_SPREAD_BPS", default_value_t = 100)]
     spread_bps: u16,
 
-    /// Virtual x*y=k HIVE depth (decimal HIVE, e.g. "100")
+    /// Outermost rung distance from fair price in bps (default 2000 = 20.00%)
+    #[arg(long, env = "MM_MAX_RANGE_BPS", default_value_t = 2000)]
+    max_range_bps: u16,
+
+    /// Max dynamic spread ceiling under high volatility/velocity (default 1000 = 10.00%)
+    #[arg(long, env = "MM_MAX_SPREAD_BPS", default_value_t = 1000)]
+    max_spread_bps: u16,
+
+    /// Avellaneda-Stoikov inventory skew ceiling in bps (default 400 = +/-4.00%)
+    #[arg(long, env = "MM_INVENTORY_SKEW_BPS", default_value_t = 400)]
+    inventory_skew_bps: u16,
+
+    /// Drift threshold in bps before replacing on-chain ask ladder rungs (default 150 = 1.50%)
+    #[arg(long, env = "MM_REPRICE_DRIFT_BPS", default_value_t = 150)]
+    reprice_drift_bps: u16,
+
+    /// Env-mode HIVE budget (decimal HIVE, e.g. "100"; also used with MM_VIRTUAL_TOKENS to compute initial price)
     #[arg(long, env = "MM_VIRTUAL_HIVE", default_value = "100")]
     virtual_hive: String,
 
-    /// Virtual x*y=k token depth (whole tokens, e.g. "100000")
+    /// Env-mode token depth (whole tokens, e.g. "100000")
     #[arg(long, env = "MM_VIRTUAL_TOKENS", default_value = "100000")]
     virtual_tokens: String,
 
-    /// Optional standing sell order size in whole tokens ("0" disables auto-posting sell orders)
+    /// Env-mode ask ladder token budget (whole tokens, "0" disables on-chain ask ladder)
     #[arg(long, env = "MM_ORDER_SELL_TOKENS", default_value = "0")]
     order_sell_tokens: String,
 
-    /// Max HIVE spent per single 1-click intent fill (decimal HIVE, e.g. "50.000")
+    /// Global max HIVE spent per single intent fill (decimal HIVE, e.g. "50.000")
     #[arg(long, env = "MM_MAX_SINGLE_BUY_HIVE", default_value = "50.000")]
     max_single_buy_hive: String,
 
-    /// Max cumulative HIVE spent per UTC day (decimal HIVE, e.g. "250.000", "0" = unlimited)
+    /// Global max cumulative HIVE spent per UTC day across all tokens ("0" = unlimited)
     #[arg(long, env = "MM_DAILY_BUY_CAP_HIVE", default_value = "250.000")]
     daily_buy_cap_hive: String,
 
@@ -125,23 +159,24 @@ struct CachedAuthKeys {
 
 struct SharedState {
     account: String,
-    primary_token: Option<String>,
-    allowed_tokens: BTreeSet<String>,
+    config_path: Option<PathBuf>,
+    config_mtime: RwLock<Option<SystemTime>>,
+    markets: RwLock<BTreeMap<String, ResolvedMarketConfig>>,
+    allowed_tokens: RwLock<BTreeSet<String>>,
     allow_all_tokens: bool,
     curve_enabled: bool,
     dry_run: bool,
-    max_single_buy_hive_raw: u128,
-    daily_cap_hive_raw: u128,
-    order_sell_tokens_str: String,
-    curve: RwLock<VirtualCurve>,
+    global_max_single_buy_hive_raw: u128,
+    global_daily_cap_hive_raw: u128,
+    /// Latest live computed 10-level LadderPlan per token (updated every poll tick).
+    live_ladders: RwLock<BTreeMap<String, LadderPlan>>,
+    /// Cached token precisions from `/v1/tokens/{symbol}`.
+    token_precisions: RwLock<BTreeMap<String, u8>>,
     ledger: Arc<MmLedger>,
     rpc_client: Client,
     hivedex_rpc_url: String,
     hive: HiveBroadcaster,
     active_key: Option<HivePrivateKey>,
-    initialized_precision: RwLock<bool>,
-    default_virtual_hive_raw: u128,
-    default_virtual_tokens_str: String,
     auth_key_cache: RwLock<Option<CachedAuthKeys>>,
 }
 
@@ -154,6 +189,12 @@ struct StatusResp {
 #[derive(Deserialize)]
 struct TokenResp {
     token: TokenRecord,
+}
+
+#[derive(Deserialize)]
+struct CandlesResp {
+    #[serde(default)]
+    candles: Vec<CandleRecord>,
 }
 
 #[derive(Deserialize)]
@@ -198,6 +239,7 @@ struct PublicBidView {
     price_hive: f64,
     created_at_unix: u64,
     expires_at_unix: u64,
+    is_strategy: bool,
 }
 
 impl PublicBidView {
@@ -214,6 +256,7 @@ impl PublicBidView {
             price_hive: limit_bid_unit_price_hive(rec),
             created_at_unix: rec.created_at_unix,
             expires_at_unix: rec.expires_at_unix,
+            is_strategy: rec.bid_id >= STRATEGY_BID_ID_BASE,
         }
     }
 }
@@ -255,11 +298,16 @@ fn now_utc_date() -> String {
     format_utc_date(now_unix_secs())
 }
 
-fn is_token_allowed(st: &SharedState, sym: &str) -> bool {
-    st.allow_all_tokens || st.allowed_tokens.contains(sym)
+async fn is_token_allowed(st: &SharedState, sym: &str) -> bool {
+    if st.allow_all_tokens {
+        return true;
+    }
+    if st.allowed_tokens.read().await.contains(sym) {
+        return true;
+    }
+    st.markets.read().await.contains_key(sym)
 }
 
-/// Verify Posting/Active Keychain signature + timestamp window + anti-replay nonce.
 async fn verify_operator_signature(
     st: &Arc<SharedState>,
     account: &str,
@@ -280,8 +328,7 @@ async fn verify_operator_signature(
     }
     let now_secs = now_unix_secs();
     let now_ms = now_secs * 1_000;
-    let drift_ms = now_ms.abs_diff(timestamp_ms);
-    if drift_ms > 300_000 {
+    if now_ms.abs_diff(timestamp_ms) > 300_000 {
         return Err((
             StatusCode::UNAUTHORIZED,
             "signed request expired (clock drift > 5 minutes)".into(),
@@ -291,18 +338,15 @@ async fn verify_operator_signature(
     let recovered = recover_hive_buffer_signer(canonical_msg, signature_hex)
         .map_err(|e| (StatusCode::UNAUTHORIZED, format!("invalid Hive signature: {e}")))?;
 
-    // Fetch & cache operator's authorized STM pubkeys (posting + active) for 60s
     let authorized_keys = {
         let cached = st.auth_key_cache.read().await;
-        if let Some(c) = cached.as_ref() {
+        cached.as_ref().and_then(|c| {
             if now_secs.saturating_sub(c.fetched_unix) < 60 {
                 Some(c.keys.clone())
             } else {
                 None
             }
-        } else {
-            None
-        }
+        })
     };
     let keys = match authorized_keys {
         Some(k) => k,
@@ -342,84 +386,94 @@ async fn verify_operator_signature(
     Ok(())
 }
 
-enum BestQuote {
-    LimitBids(LimitBidMatch),
-    Curve(SolverQuoteResponse),
-}
+/// Collect all active bids for `token` (custom Keychain Limit Buys + live 10-level strategy bid ladder).
+async fn collect_combined_bids_for_token(
+    st: &Arc<SharedState>,
+    token: &str,
+) -> Result<(Vec<LimitBidRecord>, u16, u128)> {
+    let mut combined = st
+        .ledger
+        .list_open_limit_bids(Some(token), now_unix_secs())?;
+    let mut eff_spread = 0u16;
+    let mut max_single = st.global_max_single_buy_hive_raw;
 
-impl BestQuote {
-    fn response(&self) -> &SolverQuoteResponse {
-        match self {
-            BestQuote::LimitBids(m) => &m.quote,
-            BestQuote::Curve(q) => q,
+    if st.curve_enabled {
+        if let Some(plan) = st.live_ladders.read().await.get(token) {
+            eff_spread = plan.effective_min_spread_bps;
+            combined.extend(plan.bid_rungs.iter().cloned());
+        }
+        if let Some(mcfg) = st.markets.read().await.get(token) {
+            if mcfg.max_single_buy_hive_raw > 0 {
+                max_single = if max_single > 0 {
+                    max_single.min(mcfg.max_single_buy_hive_raw)
+                } else {
+                    mcfg.max_single_buy_hive_raw
+                };
+            }
         }
     }
+
+    Ok((combined, eff_spread, max_single))
 }
 
-/// Evaluate resting Limit Buy bids and (if enabled) the virtual curve, returning whichever pays the seller MORE HIVE.
-async fn compute_best_quote(
+async fn compute_best_bid_match(
     st: &Arc<SharedState>,
     token: &str,
     sell_amount_raw: u128,
-) -> Result<Option<BestQuote>> {
-    let now = now_unix_secs();
-    let open_bids = st.ledger.list_open_limit_bids(Some(token), now)?;
-    let bid_match = quote_limit_bids(
+) -> Result<Option<BidBookMatch>> {
+    let (combined, eff_spread, max_single) = collect_combined_bids_for_token(st, token).await?;
+    Ok(quote_combined_bids(
         &st.account,
         token,
         sell_amount_raw,
-        &open_bids,
-        st.max_single_buy_hive_raw,
-    );
-
-    let curve_quote = if st.curve_enabled && st.primary_token.as_deref() == Some(token) {
-        let curve = st.curve.read().await;
-        curve.quote_sell_tokens_for_hive(&st.account, token, sell_amount_raw)
-    } else {
-        None
-    };
-
-    match (bid_match, curve_quote) {
-        (Some(bm), Some(cq)) => {
-            let b_out: u128 = bm.quote.hive_out_raw.parse().unwrap_or(0);
-            let c_out: u128 = cq.hive_out_raw.parse().unwrap_or(0);
-            if b_out >= c_out {
-                Ok(Some(BestQuote::LimitBids(bm)))
-            } else {
-                Ok(Some(BestQuote::Curve(cq)))
-            }
-        }
-        (Some(bm), None) => Ok(Some(BestQuote::LimitBids(bm))),
-        (None, Some(cq)) => Ok(Some(BestQuote::Curve(cq))),
-        (None, None) => Ok(None),
-    }
+        &combined,
+        max_single,
+        eff_spread,
+    ))
 }
 
 async fn health_handler(State(st): State<Arc<SharedState>>) -> Response {
-    let curve = st.curve.read().await;
-    let mid = if st.curve_enabled { curve.mid_price_hive() } else { 0.0 };
-    let spread_f = (curve.spread_bps as f64) / 10_000.0;
-    let open_bid_count = st
+    let ladders = st.live_ladders.read().await;
+    let markets_summary: BTreeMap<String, serde_json::Value> = ladders
+        .iter()
+        .map(|(sym, plan)| {
+            (
+                sym.clone(),
+                json!({
+                    "fair_price_hive": plan.fair_price_hive,
+                    "reservation_price_hive": plan.reservation_price_hive,
+                    "inventory_ratio": plan.inventory_ratio,
+                    "skew_bps": plan.skew_bps,
+                    "realized_vol_bps": plan.realized_vol_bps,
+                    "velocity_sell_15m_hive": format_hive_l1(plan.velocity_sell_15m_hive_raw),
+                    "effective_min_spread_bps": plan.effective_min_spread_bps,
+                    "circuit_breaker_active": plan.circuit_breaker_active,
+                    "bid_rungs": plan.bid_rungs.len(),
+                    "ask_rungs": plan.ask_rungs.len(),
+                }),
+            )
+        })
+        .collect();
+    let first_spot = ladders
+        .values()
+        .next()
+        .map(|p| format!("{:.6}", p.reservation_price_hive));
+    let custom_bids = st
         .ledger
         .list_open_limit_bids(None, now_unix_secs())
         .map(|v| v.len())
         .unwrap_or(0);
+
     Json(json!({
         "ok": true,
-        "engine": "hivedex-mm-rust",
+        "engine": "hivedex-mm-rust-v2",
         "account": st.account,
-        "token": st.primary_token,
-        "tokens": st.allowed_tokens.iter().collect::<Vec<_>>(),
-        "allow_all_tokens": st.allow_all_tokens,
         "curve_enabled": st.curve_enabled,
         "limit_bids_supported": true,
-        "open_limit_bids": open_bid_count,
-        "spot_price_hive": if st.curve_enabled { Some(format!("{mid:.6}")) } else { None },
-        "mid_price_hive": mid,
-        "bid_price_hive": mid * (1.0 - spread_f),
-        "ask_price_hive": mid * (1.0 + spread_f),
-        "spread_bps": curve.spread_bps,
-        "max_single_hive": format_hive_l1(st.max_single_buy_hive_raw).trim_end_matches(" HIVE"),
+        "custom_limit_bids": custom_bids,
+        "spot_price_hive": first_spot,
+        "markets": markets_summary,
+        "max_single_hive": format_hive_l1(st.global_max_single_buy_hive_raw).trim_end_matches(" HIVE"),
         "dry_run": st.dry_run,
     }))
     .into_response()
@@ -431,7 +485,7 @@ async fn quote_handler(
 ) -> Response {
     let tok = q.token.unwrap_or_default().trim().to_ascii_uppercase();
     let amt_str = q.sell_amount.unwrap_or_default();
-    if tok.is_empty() || !is_token_allowed(&st, &tok) {
+    if tok.is_empty() || !is_token_allowed(&st, &tok).await {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": format!("Unsupported token {tok}") })),
@@ -446,11 +500,11 @@ async fn quote_handler(
             .into_response();
     };
 
-    match compute_best_quote(&st, &tok, sell_amount_raw).await {
-        Ok(Some(best)) => Json(json!({ "ok": true, "quote": best.response() })).into_response(),
+    match compute_best_bid_match(&st, &tok, sell_amount_raw).await {
+        Ok(Some(m)) => Json(json!({ "ok": true, "quote": m.quote })).into_response(),
         Ok(None) => (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Amount out of solver quote bounds" })),
+            Json(json!({ "ok": false, "error": "Amount out of solver bid depth or risk caps" })),
         )
             .into_response(),
         Err(e) => (
@@ -469,28 +523,40 @@ async fn list_bids_handler(
         .token
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| !s.is_empty());
-    match st
+
+    let mut all_bids = match st
         .ledger
         .list_open_limit_bids(tok_filter.as_deref(), now_unix_secs())
     {
-        Ok(mut bids) => {
-            bids.sort_by(|a, b| {
-                let pa = limit_bid_unit_price_hive(a);
-                let pb = limit_bid_unit_price_hive(b);
-                pb.partial_cmp(&pa).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            let views: Vec<PublicBidView> = bids
-                .iter()
-                .map(|b| PublicBidView::from_record(&st.account, b))
-                .collect();
-            Json(json!({ "ok": true, "solver": st.account, "bids": views })).into_response()
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("failed to read bids: {e}") })),
+            )
+                .into_response();
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": format!("failed to read bids: {e}") })),
-        )
-            .into_response(),
+    };
+
+    if st.curve_enabled {
+        let ladders = st.live_ladders.read().await;
+        for (sym, plan) in ladders.iter() {
+            if tok_filter.as_deref().map_or(true, |f| f == sym) {
+                all_bids.extend(plan.bid_rungs.iter().cloned());
+            }
+        }
     }
+
+    all_bids.sort_by(|a, b| {
+        let pa = limit_bid_unit_price_hive(a);
+        let pb = limit_bid_unit_price_hive(b);
+        pb.partial_cmp(&pa).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let views: Vec<PublicBidView> = all_bids
+        .iter()
+        .map(|b| PublicBidView::from_record(&st.account, b))
+        .collect();
+    Json(json!({ "ok": true, "solver": st.account, "bids": views })).into_response()
 }
 
 async fn create_bid_handler(
@@ -505,10 +571,10 @@ async fn create_bid_handler(
             .into_response();
     };
     let tok = sym.as_str().to_string();
-    if !is_token_allowed(&st, &tok) {
+    if !is_token_allowed(&st, &tok).await {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": format!("token {tok} not enabled in MM_TOKENS") })),
+            Json(json!({ "ok": false, "error": format!("token {tok} not enabled on this bot") })),
         )
             .into_response();
     }
@@ -533,12 +599,12 @@ async fn create_bid_handler(
         )
             .into_response();
     }
-    if st.max_single_buy_hive_raw > 0 && hive_raw > st.max_single_buy_hive_raw {
+    if st.global_max_single_buy_hive_raw > 0 && hive_raw > st.global_max_single_buy_hive_raw {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "ok": false,
-                "error": format!("bid exceeds MM_MAX_SINGLE_BUY_HIVE ({})", format_hive_l1(st.max_single_buy_hive_raw))
+                "error": format!("bid exceeds MM_MAX_SINGLE_BUY_HIVE ({})", format_hive_l1(st.global_max_single_buy_hive_raw))
             })),
         )
             .into_response();
@@ -568,48 +634,29 @@ async fn create_bid_handler(
         return (code, Json(json!({ "ok": false, "error": msg }))).into_response();
     }
 
-    // Fetch exact token precision from HiveDEX indexer
-    let tok_resp = match st
-        .rpc_client
-        .get(format!("{}/v1/tokens/{}", st.hivedex_rpc_url, tok))
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => match r.json::<TokenResp>().await {
-            Ok(tr) => tr,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "ok": false, "error": format!("failed to parse token metadata: {e}") })),
-                )
-                    .into_response();
-            }
-        },
-        _ => {
+    let prec = match fetch_token_precision(&st, &tok).await {
+        Ok(p) => p,
+        Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": format!("token {tok} not found on HiveDEX") })),
+                Json(json!({ "ok": false, "error": format!("token {tok} lookup failed: {e}") })),
             )
                 .into_response();
         }
     };
 
     let now = now_unix_secs();
-    match st.ledger.insert_limit_bid(
-        tok,
-        tok_resp.token.precision,
-        tokens_raw,
-        hive_raw,
-        now,
-        now + ttl_secs,
-    ) {
+    match st
+        .ledger
+        .insert_limit_bid(tok, prec, tokens_raw, hive_raw, now, now + ttl_secs)
+    {
         Ok(rec) => {
             info!(
                 bid_id = rec.bid_id,
                 token = %rec.token,
                 tokens_raw = rec.total_tokens_raw,
                 hive = %format_hive_l1(rec.total_hive_raw),
-                "created signed Limit Buy order"
+                "created Keychain-signed Limit Buy order"
             );
             Json(json!({ "ok": true, "bid": PublicBidView::from_record(&st.account, &rec) }))
                 .into_response()
@@ -626,6 +673,13 @@ async fn cancel_bid_handler(
     State(st): State<Arc<SharedState>>,
     Json(req): Json<CancelBidRequest>,
 ) -> Response {
+    if req.bid_id >= STRATEGY_BID_ID_BASE {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "strategy ladder rungs are managed via mm.toml" })),
+        )
+            .into_response();
+    }
     let canonical_msg = format!(
         "hivedex-mm:cancel_bid:{}:{}:{}:{}",
         req.account.trim().to_ascii_lowercase(),
@@ -664,7 +718,173 @@ async fn cancel_bid_handler(
     }
 }
 
+async fn fetch_token_precision(st: &Arc<SharedState>, sym: &str) -> Result<u8> {
+    if let Some(&p) = st.token_precisions.read().await.get(sym) {
+        return Ok(p);
+    }
+    let tok_resp: TokenResp = st
+        .rpc_client
+        .get(format!("{}/v1/tokens/{}", st.hivedex_rpc_url, sym))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let p = tok_resp.token.precision;
+    st.token_precisions.write().await.insert(sym.to_string(), p);
+    Ok(p)
+}
+
+async fn hot_reload_toml_if_changed(st: &Arc<SharedState>) {
+    let Some(ref path) = st.config_path else {
+        return;
+    };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return;
+    };
+    if *st.config_mtime.read().await == Some(mtime) {
+        return;
+    }
+    match load_markets_from_toml(path) {
+        Ok(new_markets) => {
+            let count = new_markets.len();
+            *st.markets.write().await = new_markets;
+            *st.config_mtime.write().await = Some(mtime);
+            info!(path = %path.display(), markets = count, "hot-reloaded mm.toml");
+        }
+        Err(e) => {
+            warn!(path = %path.display(), error = %e, "ignoring invalid mm.toml reload");
+        }
+    }
+}
+
+/// Reconcile live on-chain sell orders against target 10-level Ask Ladder using smart drift-threshold repricing.
+async fn reconcile_ask_ladder(
+    st: &Arc<SharedState>,
+    cfg: &ResolvedMarketConfig,
+    plan: &LadderPlan,
+    token_precision: u8,
+    synced_block: u64,
+    my_open_orders: &[OrderRecord],
+) -> Result<()> {
+    if !cfg.post_ask_ladder || st.dry_run || plan.ask_rungs.is_empty() {
+        return Ok(());
+    }
+    let Some(key) = st.active_key.as_ref() else {
+        return Ok(());
+    };
+
+    let tok_scale = 10f64.powi(token_precision as i32);
+    let drift_frac = (cfg.reprice_drift_bps as f64) / 10_000.0;
+
+    // Match each existing open sell order to the closest unclaimed target rung within `reprice_drift_bps`
+    let mut matched_target = vec![false; plan.ask_rungs.len()];
+    let mut stale_order_ids = Vec::new();
+
+    for order in my_open_orders {
+        if order.sell_claimed > 0 {
+            continue; // never touch an order currently locked by an active buyer claim
+        }
+        let ord_tok = (order.sell_total as f64) / tok_scale;
+        let ord_hive = (order.want_hive as f64) / 1_000.0;
+        let ord_price = if ord_tok > 0.0 { ord_hive / ord_tok } else { 0.0 };
+
+        let mut found_match = false;
+        for (idx, rung) in plan.ask_rungs.iter().enumerate() {
+            if matched_target[idx] {
+                continue;
+            }
+            let price_diff = ((ord_price - rung.price_hive).abs()) / rung.price_hive.max(1e-9);
+            let avail_ratio = if rung.sell_tokens_raw > 0 {
+                (order.sell_available as f64) / (rung.sell_tokens_raw as f64)
+            } else {
+                0.0
+            };
+            // Keep existing order if price within drift tolerance AND > 50% of target rung size remains
+            if price_diff <= drift_frac && avail_ratio >= 0.50 {
+                matched_target[idx] = true;
+                found_match = true;
+                break;
+            }
+        }
+        if !found_match {
+            stale_order_ids.push(order.order_id);
+        }
+    }
+
+    let missing_rungs: Vec<_> = plan
+        .ask_rungs
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !matched_target[*idx])
+        .map(|(_, r)| r)
+        .collect();
+
+    if stale_order_ids.is_empty() && missing_rungs.is_empty() {
+        return Ok(());
+    }
+
+    // Batch cancels first (frees locked token balance), then post missing rungs (max 10 ops per tx)
+    let mut ops: Vec<HiveOperation> = Vec::new();
+    for oid in stale_order_ids.iter().take(10) {
+        let payload = json!({ "op": "order.cancel", "order_id": oid });
+        ops.push(HiveOperation::CustomJson {
+            required_auths: vec![st.account.clone()],
+            required_posting_auths: vec![],
+            id: hivedex_protocol::constants::PROTOCOL_ID.to_string(),
+            json: payload.to_string(),
+        });
+    }
+    if !ops.is_empty() {
+        let tx_id = st.hive.broadcast_ops(&ops, key).await?;
+        info!(
+            token = %cfg.symbol,
+            cancelled = ops.len(),
+            tx_id = %tx_id,
+            "cancelled drifted/depleted ask ladder rungs"
+        );
+        // Wait for next block tick so freed tokens appear in liquid balance before reposting
+        return Ok(());
+    }
+
+    // Post missing ask rungs (up to 10 in one atomic Hive L1 tx!)
+    let mut create_ops: Vec<HiveOperation> = Vec::new();
+    for rung in missing_rungs.iter().take(10) {
+        let payload = json!({
+            "op": "order.create",
+            "token": cfg.symbol,
+            "sell_amount": rung.sell_tokens_raw.to_string(),
+            "want_hive": rung.want_hive_raw.to_string(),
+            "expiry_block": synced_block + 28_800,
+        });
+        create_ops.push(HiveOperation::CustomJson {
+            required_auths: vec![st.account.clone()],
+            required_posting_auths: vec![],
+            id: hivedex_protocol::constants::PROTOCOL_ID.to_string(),
+            json: payload.to_string(),
+        });
+    }
+    if !create_ops.is_empty() {
+        let tx_id = st.hive.broadcast_ops(&create_ops, key).await?;
+        info!(
+            token = %cfg.symbol,
+            posted_rungs = create_ops.len(),
+            spread_bps = plan.effective_min_spread_bps,
+            reservation_price = plan.reservation_price_hive,
+            tx_id = %tx_id,
+            "posted ask ladder rungs on HiveDEX Order Book"
+        );
+    }
+
+    Ok(())
+}
+
 async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
+    hot_reload_toml_if_changed(st).await;
+
     let status: StatusResp = st
         .rpc_client
         .get(format!("{}/v1/status", st.hivedex_rpc_url))
@@ -682,45 +902,107 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
         return Ok(());
     }
 
-    // Initialize virtual curve precision once if curve mode is enabled on a primary token
-    if st.curve_enabled && !*st.initialized_precision.read().await {
-        if let Some(ref primary) = st.primary_token {
-            if let Ok(resp) = st
+    let now = now_unix_secs();
+    let today = now_utc_date();
+
+    // Fetch operator's liquid balances once per tick
+    let bal_map: BTreeMap<String, String> = match st
+        .rpc_client
+        .get(format!("{}/v1/balances/{}", st.hivedex_rpc_url, st.account))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r
+            .json::<BalancesResp>()
+            .await
+            .map(|b| b.balances)
+            .unwrap_or_default(),
+        _ => BTreeMap::new(),
+    };
+
+    // 1. Recompute 10-level Avellaneda-Stoikov + Velocity/Volatility Ladder for every configured market
+    if st.curve_enabled {
+        let market_list: Vec<ResolvedMarketConfig> =
+            st.markets.read().await.values().cloned().collect();
+        let mut next_ladders = BTreeMap::new();
+
+        for cfg in &market_list {
+            let Ok(prec) = fetch_token_precision(st, &cfg.symbol).await else {
+                continue;
+            };
+            let mut tok_st = st
+                .ledger
+                .load_or_init_token_state(&cfg.symbol, cfg.initial_price_hive)?;
+            // Prune flow samples older than 1 hour
+            tok_st
+                .recent_flows
+                .retain(|f| f.ts_unix >= now.saturating_sub(3_600));
+
+            // Fetch recent 5m OHLCV candles for realized volatility & market price anchoring
+            let candle_closes: Vec<f64> = match st
                 .rpc_client
-                .get(format!("{}/v1/tokens/{}", st.hivedex_rpc_url, primary))
+                .get(format!(
+                    "{}/v1/markets/{}/candles?interval=5m&limit=12",
+                    st.hivedex_rpc_url, cfg.symbol
+                ))
                 .send()
                 .await
             {
-                if resp.status().is_success() {
-                    if let Ok(tok_resp) = resp.json::<TokenResp>().await {
-                        let prec = tok_resp.token.precision;
-                        let default_tok_raw =
-                            parse_decimal_to_raw(&st.default_virtual_tokens_str, prec)
-                                .map_err(|e| anyhow::anyhow!("invalid MM_VIRTUAL_TOKENS: {e}"))?;
-                        let (vh, vt) = st
-                            .ledger
-                            .load_or_init_reserves(st.default_virtual_hive_raw, default_tok_raw)?;
-                        {
-                            let mut curve = st.curve.write().await;
-                            curve.token_precision = prec;
-                            curve.virtual_hive_raw = vh;
-                            curve.virtual_tokens_raw = vt;
-                        }
-                        *st.initialized_precision.write().await = true;
-                        info!(
-                            token = %primary,
-                            precision = prec,
-                            virtual_hive_raw = vh,
-                            virtual_tokens_raw = vt,
-                            "initialized curve precision & reserves"
-                        );
-                    }
-                }
+                Ok(r) if r.status().is_success() => r
+                    .json::<CandlesResp>()
+                    .await
+                    .map(|cr| cr.candles.into_iter().map(|c| c.close).collect())
+                    .unwrap_or_default(),
+                _ => vec![],
+            };
+
+            let liquid_raw: u128 = bal_map
+                .get(&cfg.symbol)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+
+            // Fetch open sell orders for this token to include our locked ask inventory in valuation
+            let orders_resp: OrdersResp = match st
+                .rpc_client
+                .get(format!(
+                    "{}/v1/orders?token={}&status=open&limit=200",
+                    st.hivedex_rpc_url, cfg.symbol
+                ))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r.json().await.unwrap_or(OrdersResp { orders: vec![] }),
+                _ => OrdersResp { orders: vec![] },
+            };
+            let my_orders: Vec<OrderRecord> = orders_resp
+                .orders
+                .into_iter()
+                .filter(|o| o.seller == st.account)
+                .collect();
+            let locked_in_asks: u128 = my_orders.iter().map(|o| o.sell_available).sum();
+            let total_tok_inv = liquid_raw.saturating_add(locked_in_asks);
+
+            let plan = build_market_ladder(
+                cfg,
+                &tok_st,
+                prec,
+                total_tok_inv,
+                &candle_closes,
+                now,
+            );
+            next_ladders.insert(cfg.symbol.clone(), plan.clone());
+
+            // Reconcile 10-level Ask Ladder on the HiveDEX Order Book (smart drift-threshold repricing)
+            if let Err(e) =
+                reconcile_ask_ladder(st, cfg, &plan, prec, status.synced_block, &my_orders).await
+            {
+                warn!(token = %cfg.symbol, error = %e, "ask ladder reconciliation error");
             }
         }
+        *st.live_ladders.write().await = next_ladders;
     }
 
-    // 1. Inspect ALL open 1-click sell intents designated to this solver account
+    // 2. Fill open 1-click sell intents designated to this solver across all allowed tokens
     let intents_url = format!(
         "{}/v1/intents?solver={}&status=open&limit=50",
         st.hivedex_rpc_url, st.account
@@ -734,10 +1016,8 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
         .json()
         .await?;
 
-    let today = now_utc_date();
-
     for intent in intents_resp.intents {
-        if !is_token_allowed(st, &intent.token) {
+        if !is_token_allowed(st, &intent.token).await {
             continue;
         }
         if st.ledger.is_intent_paid(intent.intent_id)? {
@@ -747,15 +1027,16 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             continue;
         }
 
-        let Some(best) = compute_best_quote(st, &intent.token, intent.sell_amount).await? else {
+        let Some(matched) = compute_best_bid_match(st, &intent.token, intent.sell_amount).await?
+        else {
             warn!(
                 intent_id = intent.intent_id,
                 token = %intent.token,
-                "skipping intent: no open Limit Bid or curve quote covers sell_amount"
+                "skipping intent: outside bid ladder / Limit Buy depth"
             );
             continue;
         };
-        let quoted_hive_raw: u128 = best.response().hive_out_raw.parse().unwrap_or(0);
+        let quoted_hive_raw: u128 = matched.quote.hive_out_raw.parse().unwrap_or(0);
         if quoted_hive_raw < intent.min_hive {
             warn!(
                 intent_id = intent.intent_id,
@@ -766,16 +1047,69 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             continue;
         }
 
-        let spent_today = st.ledger.daily_spent_hive(&today)?;
-        if st.daily_cap_hive_raw > 0
-            && spent_today.saturating_add(intent.min_hive) > st.daily_cap_hive_raw
+        // Enforce global daily HIVE cap
+        let spent_global = st.ledger.daily_spent_hive(&today)?;
+        if st.global_daily_cap_hive_raw > 0
+            && spent_global.saturating_add(intent.min_hive) > st.global_daily_cap_hive_raw
         {
-            warn!(
-                intent_id = intent.intent_id,
-                daily_cap = %format_hive_l1(st.daily_cap_hive_raw),
-                "daily HIVE cap reached; holding fill"
-            );
+            warn!(intent_id = intent.intent_id, "global daily HIVE cap reached");
             continue;
+        }
+
+        // Enforce strict per-token isolated budget & daily cap & circuit breaker
+        let mcfg_opt = st.markets.read().await.get(&intent.token).cloned();
+        let mut updated_tok_state: Option<TokenMarketState> = None;
+        if let Some(ref mcfg) = mcfg_opt {
+            let mut tok_st = st
+                .ledger
+                .load_or_init_token_state(&intent.token, mcfg.initial_price_hive)?;
+            if matched.used_strategy_ladder {
+                if tok_st.net_hive_spent_raw.saturating_add(intent.min_hive) > mcfg.hive_budget_raw
+                {
+                    warn!(
+                        intent_id = intent.intent_id,
+                        token = %intent.token,
+                        "per-token HIVE budget exhausted; holding buy"
+                    );
+                    continue;
+                }
+                let tok_daily = st.ledger.token_daily_spent_hive(&intent.token, &today)?;
+                if mcfg.daily_buy_cap_hive_raw > 0
+                    && tok_daily.saturating_add(intent.min_hive) > mcfg.daily_buy_cap_hive_raw
+                {
+                    warn!(intent_id = intent.intent_id, token = %intent.token, "per-token daily cap reached");
+                    continue;
+                }
+            }
+
+            // Record flow & update fair price smoothly (EMA blend toward execution price)
+            tok_st.net_hive_spent_raw = tok_st.net_hive_spent_raw.saturating_add(intent.min_hive);
+            tok_st.recent_flows.push(FlowSample {
+                ts_unix: now,
+                is_sell_into_bot: true,
+                hive_raw: intent.min_hive,
+            });
+            tok_st
+                .recent_flows
+                .retain(|f| f.ts_unix >= now.saturating_sub(3_600));
+
+            let exec_price = matched.quote.price_hive;
+            if exec_price > 0.0 && exec_price.is_finite() {
+                tok_st.fair_price_hive = (tok_st.fair_price_hive * 0.70) + (exec_price * 0.30);
+            }
+            let recent_15m =
+                rolling_sell_flow_hive(&tok_st.recent_flows, now, mcfg.velocity_window_secs);
+            if mcfg.circuit_breaker_15m_hive_raw > 0
+                && recent_15m >= mcfg.circuit_breaker_15m_hive_raw
+            {
+                tok_st.circuit_breaker_until_unix = now + mcfg.circuit_cooldown_secs;
+                warn!(
+                    token = %intent.token,
+                    cooldown_secs = mcfg.circuit_cooldown_secs,
+                    "15m sell velocity circuit breaker tripped; pausing buys for cooldown"
+                );
+            }
+            updated_tok_state = Some(tok_st);
         }
 
         let memo = format!("hivedex:fill_intent:{}", intent.intent_id);
@@ -784,11 +1118,6 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             .find_sent_transfer_by_memo(&st.account, &intent.seller, &memo, 100)
             .await?
         {
-            info!(
-                intent_id = intent.intent_id,
-                tx_id = %existing_tx,
-                "intent already paid on Hive L1 history; recording in redb ledger"
-            );
             st.ledger
                 .mark_intent_paid_existing(intent.intent_id, &existing_tx)?;
             continue;
@@ -799,7 +1128,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 intent_id = intent.intent_id,
                 seller = %intent.seller,
                 token = %intent.token,
-                source = %best.response().source,
+                source = %matched.quote.source,
                 amount = %format_hive_l1(intent.min_hive),
                 "[DRY-RUN] would fill intent"
             );
@@ -814,7 +1143,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             intent_id = intent.intent_id,
             seller = %intent.seller,
             token = %intent.token,
-            source = %best.response().source,
+            source = %matched.quote.source,
             amount = %format_hive_l1(intent.min_hive),
             "broadcasting native L1 HIVE fill_intent transfer"
         );
@@ -827,114 +1156,20 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
         };
         let tx_id = st.hive.broadcast_ops(&[op], key).await?;
 
-        match best {
-            BestQuote::LimitBids(bm) => {
-                st.ledger.record_limit_bid_intent_fill(
-                    intent.intent_id,
-                    &tx_id,
-                    &today,
-                    intent.min_hive,
-                    &bm.consumptions,
-                )?;
-            }
-            BestQuote::Curve(_) => {
-                let (new_vh, new_vt) = {
-                    let mut curve = st.curve.write().await;
-                    curve.apply_buy_fill(intent.sell_amount, intent.min_hive);
-                    (curve.virtual_hive_raw, curve.virtual_tokens_raw)
-                };
-                st.ledger.record_intent_fill(
-                    intent.intent_id,
-                    &tx_id,
-                    &today,
-                    intent.min_hive,
-                    new_vh,
-                    new_vt,
-                )?;
-            }
-        }
+        st.ledger.record_intent_fill_atomic(&IntentFillCommit {
+            intent_id: intent.intent_id,
+            tx_id: &tx_id,
+            token: &intent.token,
+            utc_date: &today,
+            hive_spent_raw: intent.min_hive,
+            custom_bid_consumptions: &matched.custom_consumptions,
+            updated_token_state: updated_tok_state.as_ref(),
+        })?;
         info!(
             intent_id = intent.intent_id,
             tx_id = %tx_id,
             "filled sell intent on Hive L1"
         );
-    }
-
-    // 2. Optional standing sell order on the HIVE Order Book (curve MM mode only)
-    if st.curve_enabled
-        && !st.dry_run
-        && st.order_sell_tokens_str.trim() != "0"
-        && !st.order_sell_tokens_str.trim().is_empty()
-    {
-        if let Some(ref primary) = st.primary_token {
-            if *st.initialized_precision.read().await {
-                let precision = st.curve.read().await.token_precision;
-                let desired_raw = parse_decimal_to_raw(&st.order_sell_tokens_str, precision)
-                    .map_err(|e| anyhow::anyhow!("invalid MM_ORDER_SELL_TOKENS: {e}"))?;
-                if desired_raw > 0 {
-                    let orders_resp: OrdersResp = st
-                        .rpc_client
-                        .get(format!(
-                            "{}/v1/orders?token={}&status=open&limit=100",
-                            st.hivedex_rpc_url, primary
-                        ))
-                        .send()
-                        .await?
-                        .error_for_status()?
-                        .json()
-                        .await?;
-
-                    let has_my_order = orders_resp.orders.iter().any(|o| o.seller == st.account);
-                    if !has_my_order {
-                        let bal_resp: BalancesResp = st
-                            .rpc_client
-                            .get(format!("{}/v1/balances/{}", st.hivedex_rpc_url, st.account))
-                            .send()
-                            .await?
-                            .error_for_status()?
-                            .json()
-                            .await?;
-                        let liquid_raw: u128 = bal_resp
-                            .balances
-                            .get(primary)
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(0);
-
-                        if liquid_raw >= desired_raw {
-                            let want_hive_raw = {
-                                let curve = st.curve.read().await;
-                                curve.ask_hive_for_sell_order(desired_raw)
-                            };
-                            if let (Some(want_hive), Some(key)) =
-                                (want_hive_raw, st.active_key.as_ref())
-                            {
-                                let payload = json!({
-                                    "op": "order.create",
-                                    "token": primary,
-                                    "sell_amount": desired_raw.to_string(),
-                                    "want_hive": want_hive.to_string(),
-                                    "expiry_block": status.synced_block + 28_800,
-                                });
-                                let op = HiveOperation::CustomJson {
-                                    required_auths: vec![st.account.clone()],
-                                    required_posting_auths: vec![],
-                                    id: hivedex_protocol::constants::PROTOCOL_ID.to_string(),
-                                    json: payload.to_string(),
-                                };
-                                let tx_id = st.hive.broadcast_ops(&[op], key).await?;
-                                info!(
-                                    token = %primary,
-                                    sell_amount_raw = desired_raw,
-                                    want_hive = %format_hive_l1(want_hive),
-                                    tx_id = %tx_id,
-                                    "posted standing sell order on HiveDEX Order Book"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
     Ok(())
@@ -956,21 +1191,55 @@ async fn main() -> Result<()> {
         .as_str()
         .to_string();
 
-    let primary_token = if args.token.trim().is_empty() {
-        None
-    } else {
-        Some(
-            Symbol::parse(&args.token.trim().to_ascii_uppercase())
-                .map_err(|e| anyhow::anyhow!("invalid MM_TOKEN: {e}"))?
-                .as_str()
-                .to_string(),
-        )
-    };
+    let global_max_single_raw = parse_decimal_to_raw(&args.max_single_buy_hive, 3)
+        .map_err(|e| anyhow::anyhow!("invalid MM_MAX_SINGLE_BUY_HIVE: {e}"))?;
+    let global_daily_cap_raw = parse_decimal_to_raw(&args.daily_buy_cap_hive, 3)
+        .map_err(|e| anyhow::anyhow!("invalid MM_DAILY_BUY_CAP_HIVE: {e}"))?;
+
+    let mut markets: BTreeMap<String, ResolvedMarketConfig> = BTreeMap::new();
+    let mut config_mtime = None;
+
+    if let Some(ref cfg_path) = args.config {
+        if cfg_path.exists() {
+            markets = load_markets_from_toml(cfg_path)?;
+            config_mtime = std::fs::metadata(cfg_path).ok().and_then(|m| m.modified().ok());
+            info!(path = %cfg_path.display(), markets = markets.len(), "loaded multi-token mm.toml");
+        }
+    }
+
+    // Backwards-compatible .env single-token fallback if no mm.toml markets loaded
+    if markets.is_empty() && !args.token.trim().is_empty() {
+        let vh: f64 = args.virtual_hive.trim().parse().unwrap_or(100.0);
+        let vt: f64 = args.virtual_tokens.trim().parse().unwrap_or(100_000.0);
+        let init_price = if vt > 0.0 { (vh / vt).max(1e-8) } else { 0.001 };
+        let entry = MarketFileConfig {
+            symbol: args.token.trim().to_ascii_uppercase(),
+            enabled: true,
+            initial_price_hive: init_price,
+            hive_budget: args.virtual_hive.clone(),
+            token_budget: args.order_sell_tokens.clone(),
+            ladder_levels: Some(args.ladder_levels),
+            min_spread_bps: Some(args.spread_bps),
+            max_range_bps: Some(args.max_range_bps),
+            max_spread_bps: Some(args.max_spread_bps),
+            size_curve_power: Some(1.5),
+            inventory_skew_bps: Some(args.inventory_skew_bps),
+            reprice_drift_bps: Some(args.reprice_drift_bps),
+            circuit_breaker_15m_hive: None,
+            max_single_buy_hive: Some(args.max_single_buy_hive.clone()),
+            daily_buy_cap_hive: Some(args.daily_buy_cap_hive.clone()),
+            post_ask_ladder: args.order_sell_tokens.trim() != "0"
+                && !args.order_sell_tokens.trim().is_empty(),
+            post_bid_ladder: true,
+        };
+        let resolved = ResolvedMarketConfig::from_file_entry(&entry, &StrategyDefaults::default())?;
+        markets.insert(resolved.symbol.clone(), resolved);
+    }
 
     let mut allowed_tokens = BTreeSet::new();
     let mut allow_all_tokens = false;
-    if let Some(ref p) = primary_token {
-        allowed_tokens.insert(p.clone());
+    for sym in markets.keys() {
+        allowed_tokens.insert(sym.clone());
     }
     for raw_tok in args.tokens.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
         if raw_tok == "*" {
@@ -983,14 +1252,11 @@ async fn main() -> Result<()> {
     }
     if !allow_all_tokens && allowed_tokens.is_empty() {
         if !args.curve_enabled {
-            // Limit-Only mode with no MM_TOKEN/MM_TOKENS defaults to allowing any HiveDEX token
             allow_all_tokens = true;
         } else {
-            bail!("MM_TOKEN (or MM_TOKENS) is required when MM_CURVE_ENABLED=true");
+            bail!("Configure MM_CONFIG (mm.toml) or MM_TOKEN when MM_CURVE_ENABLED=true");
         }
     }
-
-    let spread_bps = args.spread_bps.clamp(25, 2000);
 
     let active_key = if args.dry_run {
         None
@@ -1001,14 +1267,6 @@ async fn main() -> Result<()> {
         Some(HivePrivateKey::from_wif(&args.active_key).context("invalid MM_ACTIVE_KEY")?)
     };
 
-    let virtual_hive_raw = parse_decimal_to_raw(&args.virtual_hive, 3)
-        .map_err(|e| anyhow::anyhow!("invalid MM_VIRTUAL_HIVE: {e}"))?;
-    let max_single_raw = parse_decimal_to_raw(&args.max_single_buy_hive, 3)
-        .map_err(|e| anyhow::anyhow!("invalid MM_MAX_SINGLE_BUY_HIVE: {e}"))?;
-    let daily_cap_raw = parse_decimal_to_raw(&args.daily_buy_cap_hive, 3)
-        .map_err(|e| anyhow::anyhow!("invalid MM_DAILY_BUY_CAP_HIVE: {e}"))?;
-    let init_tokens_raw = parse_decimal_to_raw(&args.virtual_tokens, 3).unwrap_or(100_000_000);
-
     let nodes: Vec<String> = args
         .hive_api_nodes
         .split(',')
@@ -1017,41 +1275,33 @@ async fn main() -> Result<()> {
         .collect();
     let hive = HiveBroadcaster::new(nodes)?;
     let ledger = Arc::new(MmLedger::open(&args.state_dir)?);
-
     let rpc_client = Client::builder()
         .timeout(Duration::from_secs(8))
-        .user_agent("hivedex-mm/0.1")
+        .user_agent("hivedex-mm/0.2")
         .build()?;
 
+    let market_count = markets.len();
     let shared = Arc::new(SharedState {
         account: account.clone(),
-        primary_token: primary_token.clone(),
-        allowed_tokens,
+        config_path: args.config,
+        config_mtime: RwLock::new(config_mtime),
+        markets: RwLock::new(markets),
+        allowed_tokens: RwLock::new(allowed_tokens),
         allow_all_tokens,
         curve_enabled: args.curve_enabled,
         dry_run: args.dry_run,
-        max_single_buy_hive_raw: max_single_raw,
-        daily_cap_hive_raw: daily_cap_raw,
-        order_sell_tokens_str: args.order_sell_tokens,
-        curve: RwLock::new(VirtualCurve {
-            virtual_hive_raw,
-            virtual_tokens_raw: init_tokens_raw,
-            spread_bps,
-            max_single_buy_hive_raw: max_single_raw,
-            token_precision: 3,
-        }),
+        global_max_single_buy_hive_raw: global_max_single_raw,
+        global_daily_cap_hive_raw: global_daily_cap_raw,
+        live_ladders: RwLock::new(BTreeMap::new()),
+        token_precisions: RwLock::new(BTreeMap::new()),
         ledger,
         rpc_client,
         hivedex_rpc_url: args.hivedex_rpc_url.trim_end_matches('/').to_string(),
         hive,
         active_key,
-        initialized_precision: RwLock::new(false),
-        default_virtual_hive_raw: virtual_hive_raw,
-        default_virtual_tokens_str: args.virtual_tokens,
         auth_key_cache: RwLock::new(None),
     });
 
-    // Background polling loop
     let poll_state = Arc::clone(&shared);
     let poll_ms = args.poll_ms.max(1500);
     tokio::spawn(async move {
@@ -1086,11 +1336,11 @@ async fn main() -> Result<()> {
     info!(
         addr = %addr,
         account = %account,
-        primary_token = ?primary_token,
+        markets = market_count,
         curve_enabled = args.curve_enabled,
         allow_all_tokens = allow_all_tokens,
         dry_run = args.dry_run,
-        "hivedex-mm (Rust) listening"
+        "hivedex-mm v2 (10-level ladder + skew + velocity) listening"
     );
 
     axum::serve(listener, app)

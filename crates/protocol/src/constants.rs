@@ -62,8 +62,11 @@ pub const DEFAULT_MIN_FILL_HIVE: u128 = 1_000;
 pub const MIN_ORDER_TTL_BLOCKS: u64 = 60;
 pub const MAX_ORDER_TTL_BLOCKS: u64 = 864_000;
 
-/// Maximum simultaneously open sell orders per Hive account (prevents orderbook spam / expiry bombs).
-pub const MAX_OPEN_ORDERS_PER_ACCOUNT: u64 = 50;
+/// Maximum simultaneously open sell orders per `(account, token)` market (fits 10+ ladder tiers cleanly).
+pub const MAX_OPEN_ORDERS_PER_ACCOUNT_TOKEN: u64 = 25;
+
+/// Global safety ceiling on open sell orders per account across all markets combined.
+pub const MAX_OPEN_ORDERS_GLOBAL_PER_ACCOUNT: u64 = 2_000;
 
 /// Minimum L1 HIVE output on a 1-click designated-solver sell intent (0.100 HIVE = 100 raw units).
 pub const MIN_INTENT_HIVE_RAW: u128 = 100;
@@ -72,8 +75,11 @@ pub const MIN_INTENT_HIVE_RAW: u128 = 100;
 pub const MIN_INTENT_TTL_BLOCKS: u64 = 5;
 pub const MAX_INTENT_TTL_BLOCKS: u64 = 120;
 
-/// Maximum simultaneously open sell intents per Hive account.
-pub const MAX_OPEN_INTENTS_PER_ACCOUNT: u64 = 10;
+/// Maximum simultaneously open sell intents per `(account, token)` market.
+pub const MAX_OPEN_INTENTS_PER_ACCOUNT_TOKEN: u64 = 10;
+
+/// Global safety ceiling on open sell intents per account across all markets combined.
+pub const MAX_OPEN_INTENTS_GLOBAL_PER_ACCOUNT: u64 = 200;
 
 /// Deterministic cap on order/claim/intent/unstake expirations processed per block.
 pub const MAX_EXPIRIES_PER_BLOCK: usize = 500;

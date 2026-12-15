@@ -236,4 +236,56 @@ mod tests {
             1
         );
     }
+
+    #[test]
+    fn per_market_order_cap_allows_multi_token_ladders() {
+        let d = tempdir().unwrap();
+        let e = Engine::open(d.path().join("caps.redb"), 100).unwrap();
+
+        // Create TOKA and TOKB
+        e.apply_block(&mk_block(
+            100,
+            vec![HiveTransaction {
+                tx_id: "t1".into(),
+                operations: vec![
+                    l1_hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:TOKA"),
+                    cj("alice", serde_json::json!({
+                        "op": "token.create", "symbol": "TOKA", "precision": 3,
+                        "max_supply": "100000000", "initial_supply": "100000000", "mintable": false
+                    })),
+                    l1_hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:TOKB"),
+                    cj("alice", serde_json::json!({
+                        "op": "token.create", "symbol": "TOKB", "precision": 3,
+                        "max_supply": "100000000", "initial_supply": "100000000", "mintable": false
+                    })),
+                ],
+            }],
+        ))
+        .unwrap();
+
+        // Open 25 orders in TOKA (all succeed) + 26th in TOKA (rejected!) + 10 orders in TOKB (all succeed!)
+        let mut ops = Vec::new();
+        for _ in 0..26 {
+            ops.push(cj("alice", serde_json::json!({
+                "op": "order.create", "token": "TOKA",
+                "sell_amount": "1000", "want_hive": "1000", "expiry_block": 500
+            })));
+        }
+        for _ in 0..10 {
+            ops.push(cj("alice", serde_json::json!({
+                "op": "order.create", "token": "TOKB",
+                "sell_amount": "1000", "want_hive": "1000", "expiry_block": 500
+            })));
+        }
+        e.apply_block(&mk_block(
+            101,
+            vec![HiveTransaction { tx_id: "t2".into(), operations: ops }],
+        ))
+        .unwrap();
+
+        let toka_orders = e.list_orders(Some("TOKA"), Some(OrderStatus::Open), 100).unwrap();
+        let tokb_orders = e.list_orders(Some("TOKB"), Some(OrderStatus::Open), 100).unwrap();
+        assert_eq!(toka_orders.len(), 25); // capped at 25 per (account, token)
+        assert_eq!(tokb_orders.len(), 10); // independent per-market quota works!
+    }
 }

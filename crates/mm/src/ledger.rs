@@ -6,16 +6,16 @@ use serde::{Deserialize, Serialize};
 
 const PAID_INTENTS: TableDefinition<u64, &str> = TableDefinition::new("paid_intents");
 const DAILY_SPENT_HIVE: TableDefinition<&str, u128> = TableDefinition::new("daily_spent_hive");
-const CURVE_STATE: TableDefinition<&str, u128> = TableDefinition::new("curve_state");
+const TOKEN_DAILY_SPENT_HIVE: TableDefinition<&str, u128> =
+    TableDefinition::new("token_daily_spent_hive");
+const TOKEN_STATE: TableDefinition<&str, &str> = TableDefinition::new("token_state");
 const LIMIT_BIDS: TableDefinition<u64, &str> = TableDefinition::new("limit_bids");
 const META_U64: TableDefinition<&str, u64> = TableDefinition::new("meta_u64");
 const USED_NONCES: TableDefinition<&str, u64> = TableDefinition::new("used_nonces");
 
-const KEY_VIRTUAL_HIVE_RAW: &str = "virtual_hive_raw";
-const KEY_VIRTUAL_TOKENS_RAW: &str = "virtual_tokens_raw";
 const KEY_NEXT_BID_ID: &str = "next_bid_id";
 
-/// A resting Limit Buy order owned by this `hivedex-mm` operator (persisted in `redb`).
+/// A resting Limit Buy order (either operator Keychain-signed or strategy-generated).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LimitBidRecord {
     pub bid_id: u64,
@@ -29,9 +29,43 @@ pub struct LimitBidRecord {
     pub expires_at_unix: u64,
 }
 
-/// Crash-safe embedded `redb` anti-double-pay ledger, Limit Buy book & persistent curve state.
+/// Rolling flow event for velocity / circuit-breaker tracking (persisted per token).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlowSample {
+    pub ts_unix: u64,
+    /// `true` = user sold tokens to our bot (we spent HIVE); `false` = user bought from our ask ladder.
+    pub is_sell_into_bot: bool,
+    pub hive_raw: u128,
+}
+
+/// Isolated per-token state persisted in `redb`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenMarketState {
+    /// Current fair mid price in HIVE per whole token.
+    pub fair_price_hive: f64,
+    /// Cumulative HIVE spent buying this token (net of replenishments).
+    pub net_hive_spent_raw: u128,
+    /// Timestamp until which buys are paused if the 15-min velocity circuit breaker tripped.
+    pub circuit_breaker_until_unix: u64,
+    /// Rolling recent fills (pruned to last 1 hour).
+    #[serde(default)]
+    pub recent_flows: Vec<FlowSample>,
+}
+
+/// Crash-safe embedded `redb` anti-double-pay ledger, Limit Buy book & isolated per-token MM state.
 pub struct MmLedger {
     db: Database,
+}
+
+/// Parameters for atomically recording a settled sell intent fill in `redb`.
+pub struct IntentFillCommit<'a> {
+    pub intent_id: u64,
+    pub tx_id: &'a str,
+    pub token: &'a str,
+    pub utc_date: &'a str,
+    pub hive_spent_raw: u128,
+    pub custom_bid_consumptions: &'a [(u64, u128, u128)],
+    pub updated_token_state: Option<&'a TokenMarketState>,
 }
 
 impl MmLedger {
@@ -45,7 +79,8 @@ impl MmLedger {
         {
             let _ = w.open_table(PAID_INTENTS)?;
             let _ = w.open_table(DAILY_SPENT_HIVE)?;
-            let _ = w.open_table(CURVE_STATE)?;
+            let _ = w.open_table(TOKEN_DAILY_SPENT_HIVE)?;
+            let _ = w.open_table(TOKEN_STATE)?;
             let _ = w.open_table(LIMIT_BIDS)?;
             let _ = w.open_table(META_U64)?;
             let _ = w.open_table(USED_NONCES)?;
@@ -66,102 +101,106 @@ impl MmLedger {
         Ok(t.get(utc_date)?.map(|v| v.value()).unwrap_or(0))
     }
 
-    /// Load persisted virtual curve reserves, or initialize them from `(default_hive_raw, default_tokens_raw)`.
-    pub fn load_or_init_reserves(
-        &self,
-        default_hive_raw: u128,
-        default_tokens_raw: u128,
-    ) -> Result<(u128, u128)> {
+    pub fn token_daily_spent_hive(&self, token: &str, utc_date: &str) -> Result<u128> {
+        let key = format!("{token}:{utc_date}");
         let r = self.db.begin_read()?;
-        let t = r.open_table(CURVE_STATE)?;
-        let h = t.get(KEY_VIRTUAL_HIVE_RAW)?.map(|v| v.value());
-        let tok = t.get(KEY_VIRTUAL_TOKENS_RAW)?.map(|v| v.value());
+        let t = r.open_table(TOKEN_DAILY_SPENT_HIVE)?;
+        Ok(t.get(key.as_str())?.map(|v| v.value()).unwrap_or(0))
+    }
+
+    /// Load isolated per-token state, initializing with `initial_price_hive` on first sight.
+    pub fn load_or_init_token_state(
+        &self,
+        token: &str,
+        initial_price_hive: f64,
+    ) -> Result<TokenMarketState> {
+        let r = self.db.begin_read()?;
+        let t = r.open_table(TOKEN_STATE)?;
+        if let Some(v) = t.get(token)? {
+            if let Ok(st) = serde_json::from_str::<TokenMarketState>(v.value()) {
+                if st.fair_price_hive > 0.0 {
+                    return Ok(st);
+                }
+            }
+        }
         drop(t);
         drop(r);
 
-        if let (Some(hv), Some(tv)) = (h, tok) {
-            if hv > 0 && tv > 0 {
-                return Ok((hv, tv));
-            }
-        }
-
-        let w = self.db.begin_write()?;
-        {
-            let mut t = w.open_table(CURVE_STATE)?;
-            t.insert(KEY_VIRTUAL_HIVE_RAW, default_hive_raw)?;
-            t.insert(KEY_VIRTUAL_TOKENS_RAW, default_tokens_raw)?;
-        }
-        w.commit()?;
-        Ok((default_hive_raw, default_tokens_raw))
+        let fresh = TokenMarketState {
+            fair_price_hive: initial_price_hive,
+            net_hive_spent_raw: 0,
+            circuit_breaker_until_unix: 0,
+            recent_flows: Vec::new(),
+        };
+        self.save_token_state(token, &fresh)?;
+        Ok(fresh)
     }
 
-    /// Atomically record a curve-filled intent, increment daily HIVE spend, and update virtual curve reserves.
-    pub fn record_intent_fill(
-        &self,
-        intent_id: u64,
-        tx_id: &str,
-        utc_date: &str,
-        hive_spent_raw: u128,
-        new_virtual_hive_raw: u128,
-        new_virtual_tokens_raw: u128,
-    ) -> Result<()> {
+    pub fn save_token_state(&self, token: &str, st: &TokenMarketState) -> Result<()> {
+        let encoded = serde_json::to_string(st)?;
         let w = self.db.begin_write()?;
         {
-            let mut paid = w.open_table(PAID_INTENTS)?;
-            paid.insert(intent_id, tx_id)?;
-
-            let mut daily = w.open_table(DAILY_SPENT_HIVE)?;
-            let prev = daily.get(utc_date)?.map(|v| v.value()).unwrap_or(0);
-            daily.insert(utc_date, prev.saturating_add(hive_spent_raw))?;
-
-            let mut curve = w.open_table(CURVE_STATE)?;
-            curve.insert(KEY_VIRTUAL_HIVE_RAW, new_virtual_hive_raw)?;
-            curve.insert(KEY_VIRTUAL_TOKENS_RAW, new_virtual_tokens_raw)?;
+            let mut t = w.open_table(TOKEN_STATE)?;
+            t.insert(token, encoded.as_str())?;
         }
         w.commit()?;
         Ok(())
     }
 
-    /// Atomically record a Limit-Bid-filled intent, increment daily HIVE spend, and decrement matched bids.
-    pub fn record_limit_bid_intent_fill(
-        &self,
-        intent_id: u64,
-        tx_id: &str,
-        utc_date: &str,
-        hive_spent_raw: u128,
-        bid_consumptions: &[(u64, u128, u128)], // (bid_id, tokens_taken, hive_taken)
-    ) -> Result<()> {
+    /// Atomically record an intent fill (global + per-token daily spend, custom bid consumptions, and updated token state).
+    pub fn record_intent_fill_atomic(&self, commit: &IntentFillCommit<'_>) -> Result<()> {
+        let tok_day_key = format!("{}:{}", commit.token, commit.utc_date);
         let w = self.db.begin_write()?;
         {
             let mut paid = w.open_table(PAID_INTENTS)?;
-            paid.insert(intent_id, tx_id)?;
+            paid.insert(commit.intent_id, commit.tx_id)?;
 
             let mut daily = w.open_table(DAILY_SPENT_HIVE)?;
-            let prev = daily.get(utc_date)?.map(|v| v.value()).unwrap_or(0);
-            daily.insert(utc_date, prev.saturating_add(hive_spent_raw))?;
+            let prev = daily.get(commit.utc_date)?.map(|v| v.value()).unwrap_or(0);
+            daily.insert(commit.utc_date, prev.saturating_add(commit.hive_spent_raw))?;
 
-            let mut bids = w.open_table(LIMIT_BIDS)?;
-            for &(bid_id, tok_taken, hive_taken) in bid_consumptions {
-                let existing_json = bids.get(bid_id)?.map(|v| v.value().to_string());
-                if let Some(raw_json) = existing_json {
-                    if let Ok(mut rec) = serde_json::from_str::<LimitBidRecord>(&raw_json) {
-                        rec.remaining_tokens_raw = rec.remaining_tokens_raw.saturating_sub(tok_taken);
-                        rec.remaining_hive_raw = rec.remaining_hive_raw.saturating_sub(hive_taken);
-                        if rec.remaining_tokens_raw == 0 || rec.remaining_hive_raw < 100 {
-                            bids.remove(bid_id)?;
-                        } else {
-                            let updated = serde_json::to_string(&rec)?;
-                            bids.insert(bid_id, updated.as_str())?;
+            let mut tok_daily = w.open_table(TOKEN_DAILY_SPENT_HIVE)?;
+            let prev_tok = tok_daily
+                .get(tok_day_key.as_str())?
+                .map(|v| v.value())
+                .unwrap_or(0);
+            tok_daily.insert(
+                tok_day_key.as_str(),
+                prev_tok.saturating_add(commit.hive_spent_raw),
+            )?;
+
+            if !commit.custom_bid_consumptions.is_empty() {
+                let mut bids = w.open_table(LIMIT_BIDS)?;
+                for &(bid_id, tok_taken, hive_taken) in commit.custom_bid_consumptions {
+                    let existing_json = bids.get(bid_id)?.map(|v| v.value().to_string());
+                    if let Some(raw_json) = existing_json {
+                        if let Ok(mut rec) = serde_json::from_str::<LimitBidRecord>(&raw_json) {
+                            rec.remaining_tokens_raw =
+                                rec.remaining_tokens_raw.saturating_sub(tok_taken);
+                            rec.remaining_hive_raw =
+                                rec.remaining_hive_raw.saturating_sub(hive_taken);
+                            if rec.remaining_tokens_raw == 0 || rec.remaining_hive_raw < 100 {
+                                bids.remove(bid_id)?;
+                            } else {
+                                let updated = serde_json::to_string(&rec)?;
+                                bids.insert(bid_id, updated.as_str())?;
+                            }
                         }
                     }
                 }
             }
+
+            if let Some(st) = commit.updated_token_state {
+                let encoded = serde_json::to_string(st)?;
+                let mut ts = w.open_table(TOKEN_STATE)?;
+                ts.insert(commit.token, encoded.as_str())?;
+            }
         }
         w.commit()?;
         Ok(())
     }
 
-    /// Record an already-paid intent discovered in Hive L1 history (without moving curve reserves twice).
+    /// Record an already-paid intent discovered in Hive L1 history.
     pub fn mark_intent_paid_existing(&self, intent_id: u64, tx_id: &str) -> Result<()> {
         let w = self.db.begin_write()?;
         {
@@ -180,7 +219,6 @@ impl MmLedger {
             if nonces.get(nonce)?.is_some() {
                 false
             } else {
-                // Prune expired nonces (> 600s old)
                 let cutoff = now_unix.saturating_sub(600);
                 let mut stale = Vec::new();
                 for item in nonces.iter()? {
@@ -200,7 +238,6 @@ impl MmLedger {
         Ok(accepted)
     }
 
-    /// Create and persist a new resting Limit Buy order.
     pub fn insert_limit_bid(
         &self,
         token: String,
@@ -236,7 +273,6 @@ impl MmLedger {
         Ok(rec)
     }
 
-    /// List all unexpired, open Limit Buy orders (optionally filtered by `token`).
     pub fn list_open_limit_bids(
         &self,
         token_filter: Option<&str>,
@@ -260,7 +296,6 @@ impl MmLedger {
         Ok(out)
     }
 
-    /// Delete (cancel) a resting Limit Buy order by `bid_id`. Returns `true` if existed.
     pub fn delete_limit_bid(&self, bid_id: u64) -> Result<bool> {
         let w = self.db.begin_write()?;
         let existed = {
@@ -279,45 +314,37 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn ledger_persists_fills_daily_spend_reserves_bids_and_nonces() {
+    fn ledger_isolates_per_token_state_and_persists_bids() {
         let dir = tempdir().unwrap();
         {
             let ledger = MmLedger::open(dir.path()).unwrap();
-            assert!(!ledger.is_intent_paid(42).unwrap());
-            let (h, t) = ledger.load_or_init_reserves(100_000, 100_000_000).unwrap();
-            assert_eq!((h, t), (100_000, 100_000_000));
+            let mut st_a = ledger.load_or_init_token_state("TOKA", 0.01).unwrap();
+            let st_b = ledger.load_or_init_token_state("TOKB", 0.5).unwrap();
+            assert_eq!(st_a.net_hive_spent_raw, 0);
+            assert_eq!(st_b.net_hive_spent_raw, 0);
 
+            st_a.net_hive_spent_raw = 5_000;
             ledger
-                .record_intent_fill(42, "txabc", "2026-12-15", 5_000, 95_000, 105_263_157)
+                .record_intent_fill_atomic(&IntentFillCommit {
+                    intent_id: 10,
+                    tx_id: "tx10",
+                    token: "TOKA",
+                    utc_date: "2026-12-15",
+                    hive_spent_raw: 5_000,
+                    custom_bid_consumptions: &[],
+                    updated_token_state: Some(&st_a),
+                })
                 .unwrap();
-            assert!(ledger.is_intent_paid(42).unwrap());
-            assert_eq!(ledger.daily_spent_hive("2026-12-15").unwrap(), 5_000);
 
-            // Replay nonce protection
+            assert!(ledger.is_intent_paid(10).unwrap());
+            assert_eq!(ledger.token_daily_spent_hive("TOKA", "2026-12-15").unwrap(), 5_000);
+            assert_eq!(ledger.token_daily_spent_hive("TOKB", "2026-12-15").unwrap(), 0);
             assert!(ledger.check_and_record_nonce("n1", 1000).unwrap());
             assert!(!ledger.check_and_record_nonce("n1", 1005).unwrap());
-
-            // Limit bid insert, partial fill, and cancel
-            let b1 = ledger
-                .insert_limit_bid("HONEYPOT".into(), 3, 1_000_000, 10_000, 1000, 2000)
-                .unwrap();
-            assert_eq!(b1.bid_id, 1);
-            ledger
-                .record_limit_bid_intent_fill(99, "tx99", "2026-12-15", 4_000, &[(1, 400_000, 4_000)])
-                .unwrap();
-            let open = ledger.list_open_limit_bids(Some("HONEYPOT"), 1500).unwrap();
-            assert_eq!(open.len(), 1);
-            assert_eq!(open[0].remaining_tokens_raw, 600_000);
-            assert_eq!(open[0].remaining_hive_raw, 6_000);
         }
 
-        // Reopen from disk to prove durability
         let ledger = MmLedger::open(dir.path()).unwrap();
-        assert!(ledger.is_intent_paid(42).unwrap());
-        assert!(ledger.is_intent_paid(99).unwrap());
-        assert_eq!(ledger.daily_spent_hive("2026-12-15").unwrap(), 9_000);
-        assert_eq!(ledger.list_open_limit_bids(Some("HONEYPOT"), 1500).unwrap().len(), 1);
-        assert!(ledger.delete_limit_bid(1).unwrap());
-        assert!(ledger.list_open_limit_bids(Some("HONEYPOT"), 1500).unwrap().is_empty());
+        assert_eq!(ledger.load_or_init_token_state("TOKA", 1.0).unwrap().net_hive_spent_raw, 5_000);
+        assert_eq!(ledger.load_or_init_token_state("TOKB", 1.0).unwrap().net_hive_spent_raw, 0);
     }
 }

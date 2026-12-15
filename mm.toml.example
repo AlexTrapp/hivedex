@@ -1,0 +1,59 @@
+# HiveDEX Multi-Token Rust Market Maker (`hivedex-mm`) Configuration
+# Hot-reloads automatically whenever saved — add new markets without restarting!
+# Copy to `mm.toml` and set `MM_CONFIG=/mm-config/mm.toml` (or pass `--config ./mm.toml`).
+
+[defaults]
+# Number of Bid & Ask ladder levels per token (1..=20; default 10 spans 1% -> 20% smoothly)
+ladder_levels = 10
+
+# Innermost rung half-spread in basis points (100 = 1.00%)
+min_spread_bps = 100
+
+# Outermost rung distance from fair price in basis points (2000 = 20.00%)
+max_range_bps = 2000
+
+# Dynamic spread ceiling during high volatility / high one-sided trade velocity (1000 = 10.00%)
+max_spread_bps = 1000
+
+# Depth weight curve exponent across rungs (1.0 = flat; 1.5 = deeper liquidity on outer levels)
+size_curve_power = 0.8
+
+# Avellaneda-Stoikov inventory skew ceiling (+/-4.00% reservation shift as inventory tilts)
+inventory_skew_bps = 400
+
+# Price drift threshold before cancelling & reposting on-chain Ask rungs (150 = 1.50%)
+reprice_drift_bps = 150
+
+# Rolling velocity & circuit-breaker measurement window (900s = 15 minutes)
+velocity_window_secs = 900
+circuit_cooldown_secs = 300
+
+# Global per-fill & per-market daily HIVE risk caps
+max_single_buy_hive = "25.000"
+daily_buy_cap_hive = "100.000"
+
+# ----------------------------------------------------------------------------
+# Curated Token Markets (each market has a STRICTLY ISOLATED HIVE budget!)
+# A dump on Token A can NEVER touch the HIVE budgeted for Token B.
+# ----------------------------------------------------------------------------
+
+[[markets]]
+symbol = "HONEYPOT"
+enabled = true
+initial_price_hive = 0.001     # Starting mid price (HIVE per 1 HONEYPOT)
+hive_budget = "25.000"         # Max 25 HIVE risked on HONEYPOT bids
+token_budget = "25000"         # Spread up to 25,000 HONEYPOT across 10 Ask rungs
+circuit_breaker_15m_hive = "12.500"  # Pause buys for 5m if >12.5 HIVE dumped in 15m
+post_ask_ladder = true
+post_bid_ladder = true
+
+# Add as many markets as you want — one hivedex-mm process handles hundreds!
+# [[markets]]
+# symbol = "PIZZA"
+# enabled = true
+# initial_price_hive = 0.050
+# hive_budget = "40.000"
+# token_budget = "800"
+# ladder_levels = 10
+# min_spread_bps = 100
+# max_range_bps = 2500

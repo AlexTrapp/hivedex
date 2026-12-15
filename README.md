@@ -46,10 +46,10 @@ curl http://localhost/v1/status
 
 ## Optional: Run Your Own Rust Market Maker / Limit Buy Bot (`hivedex-mm`)
 
-Run our native Rust `hivedex-mm` binary (~5 MiB RAM, embedded `redb`, exact `U256` math) with **only your own Hive wallet** (zero custody of anyone else's funds) in **three modes**:
+Run our native Rust `hivedex-mm` binary (~8 MiB RAM, embedded `redb`, exact `U256` math) with **only your own Hive wallet** (zero custody of anyone else's funds) in **three modes**:
 - **Limit-Only Mode (`MM_CURVE_ENABLED=false`):** Place and cancel exact resting **Buy Limit** orders straight from [hive-swap.com/swap](https://www.hive-swap.com/swap) using your Hive **Posting key** via Keychain — your bot displays green bids on the Order Book and auto-fills sellers 24/7 with real L1 HIVE!
-- **Market-Maker Mode (`MM_CURVE_ENABLED=true`):** Runs a continuous virtual `x * y = k` curve + optional standing sell orders on the Order Book.
-- **Hybrid Mode (Both):** Runs custom frontend Limit Buys alongside your automated curve (best bid fills first).
+- **Multi-Token 10-Level Market Maker (`mm.toml`, hot-reloaded live):** Copy `mm.toml.example` → `mm.toml` to manage dozens/hundreds of tokens from one binary with **isolated per-token HIVE budgets**, **10-level geometric Bid & Ask ladders** (`1% → 20%` configurable), **Avellaneda-Stoikov inventory skew**, **velocity/volatility dynamic spreads**, **15-minute circuit breakers**, and **smart drift-threshold repricing**.
+- **Hybrid Mode (Both):** Runs custom frontend Limit Buys alongside your 10-level ladders (best bid fills first).
 
 ```env
 MM_ACCOUNT=your-mm-account

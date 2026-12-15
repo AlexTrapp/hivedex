@@ -1255,9 +1255,13 @@ fn run_block_hooks(w: &WriteTransaction, block_num: u64) -> Result<OpMutations, 
         let token = order.token.clone();
         m.orders.insert(oid, order);
 
-        let open_cnt = staged_open_order_count(w, &m, &seller)?;
+        let open_global = staged_open_order_count(w, &m, &seller)?;
         m.account_open_orders
-            .insert(seller.clone(), open_cnt.saturating_sub(1));
+            .insert(seller.clone(), open_global.saturating_sub(1));
+        let mkt_key = balance_key(&seller, &token);
+        let open_mkt = staged_open_order_count(w, &m, &mkt_key)?;
+        m.account_open_orders
+            .insert(mkt_key, open_mkt.saturating_sub(1));
 
         if refund > 0 {
             let bal = staged_balance(w, &m, &seller, &token)?
@@ -1294,9 +1298,13 @@ fn run_block_hooks(w: &WriteTransaction, block_num: u64) -> Result<OpMutations, 
         intent.status = IntentStatus::Expired;
         m.intents.insert(iid, intent);
 
-        let open_cnt = staged_open_intent_count(w, &m, &seller)?;
+        let open_global = staged_open_intent_count(w, &m, &seller)?;
         m.account_open_intents
-            .insert(seller.clone(), open_cnt.saturating_sub(1));
+            .insert(seller.clone(), open_global.saturating_sub(1));
+        let mkt_key = balance_key(&seller, &token);
+        let open_mkt = staged_open_intent_count(w, &m, &mkt_key)?;
+        m.account_open_intents
+            .insert(mkt_key, open_mkt.saturating_sub(1));
 
         if refund > 0 {
             let bal = staged_balance(w, &m, &seller, &token)?
@@ -2058,9 +2066,18 @@ fn execute_protocol_op(
                     "order expiry must be 60..=864000 blocks ahead".into(),
                 ));
             }
-            let open_cnt = staged_open_order_count(w, &m, sender)?;
-            if open_cnt >= MAX_OPEN_ORDERS_PER_ACCOUNT {
-                return Err(EngineError::Rejected("max 50 open orders per account".into()));
+            let mkt_key = balance_key(sender, token.as_str());
+            let open_mkt = staged_open_order_count(w, &m, &mkt_key)?;
+            if open_mkt >= MAX_OPEN_ORDERS_PER_ACCOUNT_TOKEN {
+                return Err(EngineError::Rejected(format!(
+                    "max {MAX_OPEN_ORDERS_PER_ACCOUNT_TOKEN} open orders per account in this market"
+                )));
+            }
+            let open_global = staged_open_order_count(w, &m, sender)?;
+            if open_global >= MAX_OPEN_ORDERS_GLOBAL_PER_ACCOUNT {
+                return Err(EngineError::Rejected(format!(
+                    "max {MAX_OPEN_ORDERS_GLOBAL_PER_ACCOUNT} total open orders per account"
+                )));
             }
             let bal = staged_balance(w, &m, sender, token.as_str())?;
             if bal < *sell_amount {
@@ -2088,7 +2105,8 @@ fn execute_protocol_op(
             );
             m.open_orders_expiry_add.insert((*expiry_block, order_id));
             m.account_open_orders
-                .insert(sender.to_string(), open_cnt + 1);
+                .insert(sender.to_string(), open_global + 1);
+            m.account_open_orders.insert(mkt_key, open_mkt + 1);
             m.next_order_id = Some(order_id + 1);
             m.events.push((
                 "order.created".into(),
@@ -2116,9 +2134,13 @@ fn execute_protocol_op(
             order.status = OrderStatus::Cancelled;
             m.open_orders_expiry_del
                 .insert((order.expiry_block, *order_id));
-            let open_cnt = staged_open_order_count(w, &m, sender)?;
+            let open_global = staged_open_order_count(w, &m, sender)?;
             m.account_open_orders
-                .insert(sender.to_string(), open_cnt.saturating_sub(1));
+                .insert(sender.to_string(), open_global.saturating_sub(1));
+            let mkt_key = balance_key(sender, &order.token);
+            let open_mkt = staged_open_order_count(w, &m, &mkt_key)?;
+            m.account_open_orders
+                .insert(mkt_key, open_mkt.saturating_sub(1));
             if refund > 0 {
                 let bal = staged_balance(w, &m, sender, &order.token)?
                     .checked_add(refund)
@@ -2161,9 +2183,18 @@ fn execute_protocol_op(
                     "intent expiry must be 5..=120 blocks ahead".into(),
                 ));
             }
-            let open_cnt = staged_open_intent_count(w, &m, sender)?;
-            if open_cnt >= MAX_OPEN_INTENTS_PER_ACCOUNT {
-                return Err(EngineError::Rejected("max 10 open sell intents per account".into()));
+            let mkt_key = balance_key(sender, token.as_str());
+            let open_mkt = staged_open_intent_count(w, &m, &mkt_key)?;
+            if open_mkt >= MAX_OPEN_INTENTS_PER_ACCOUNT_TOKEN {
+                return Err(EngineError::Rejected(format!(
+                    "max {MAX_OPEN_INTENTS_PER_ACCOUNT_TOKEN} open sell intents per account in this market"
+                )));
+            }
+            let open_global = staged_open_intent_count(w, &m, sender)?;
+            if open_global >= MAX_OPEN_INTENTS_GLOBAL_PER_ACCOUNT {
+                return Err(EngineError::Rejected(format!(
+                    "max {MAX_OPEN_INTENTS_GLOBAL_PER_ACCOUNT} total open sell intents per account"
+                )));
             }
             let bal = staged_balance(w, &m, sender, token.as_str())?;
             if bal < *sell_amount {
@@ -2198,7 +2229,8 @@ fn execute_protocol_op(
             );
             m.open_intents_expiry_add.insert((*expiry_block, intent_id));
             m.account_open_intents
-                .insert(sender.to_string(), open_cnt + 1);
+                .insert(sender.to_string(), open_global + 1);
+            m.account_open_intents.insert(mkt_key, open_mkt + 1);
             m.next_intent_id = Some(intent_id + 1);
             m.events.push((
                 "intent.created".into(),
@@ -2227,9 +2259,13 @@ fn execute_protocol_op(
             intent.status = IntentStatus::Cancelled;
             m.open_intents_expiry_del
                 .insert((intent.expiry_block, *intent_id));
-            let open_cnt = staged_open_intent_count(w, &m, sender)?;
+            let open_global = staged_open_intent_count(w, &m, sender)?;
             m.account_open_intents
-                .insert(sender.to_string(), open_cnt.saturating_sub(1));
+                .insert(sender.to_string(), open_global.saturating_sub(1));
+            let mkt_key = balance_key(sender, &token);
+            let open_mkt = staged_open_intent_count(w, &m, &mkt_key)?;
+            m.account_open_intents
+                .insert(mkt_key, open_mkt.saturating_sub(1));
             let bal = staged_balance(w, &m, sender, &token)?
                 .checked_add(refund)
                 .ok_or(ProtocolError::Overflow)?;
@@ -2594,9 +2630,13 @@ fn execute_l1_transfer(
                 if order.sell_available == 0 && order.sell_claimed == 0 && order.status == OrderStatus::Open {
                     order.status = OrderStatus::Filled;
                     m.open_orders_expiry_del.insert((order.expiry_block, oid));
-                    let open_cnt = staged_open_order_count(w, &m, &order.seller)?;
+                    let open_global = staged_open_order_count(w, &m, &order.seller)?;
                     m.account_open_orders
-                        .insert(order.seller.clone(), open_cnt.saturating_sub(1));
+                        .insert(order.seller.clone(), open_global.saturating_sub(1));
+                    let mkt_key = balance_key(&order.seller, &order.token);
+                    let open_mkt = staged_open_order_count(w, &m, &mkt_key)?;
+                    m.account_open_orders
+                        .insert(mkt_key, open_mkt.saturating_sub(1));
                 }
                 m.orders.insert(oid, order);
             }
@@ -2647,9 +2687,13 @@ fn execute_l1_transfer(
             m.intents.insert(intent_id, intent);
             m.open_intents_expiry_del.insert((exp_blk, intent_id));
 
-            let open_cnt = staged_open_intent_count(w, &m, &seller)?;
+            let open_global = staged_open_intent_count(w, &m, &seller)?;
             m.account_open_intents
-                .insert(seller.clone(), open_cnt.saturating_sub(1));
+                .insert(seller.clone(), open_global.saturating_sub(1));
+            let mkt_key = balance_key(&seller, &token_sym);
+            let open_mkt = staged_open_intent_count(w, &m, &mkt_key)?;
+            m.account_open_intents
+                .insert(mkt_key, open_mkt.saturating_sub(1));
 
             let ref_fee = if fee_to.is_some() {
                 compute_bps_floor(sell_amt, TRADE_REFERRER_BPS)?
