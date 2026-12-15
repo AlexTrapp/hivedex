@@ -26,6 +26,25 @@ HIVEDEX_GENESIS_BLOCK=112532337 HIVEDEX_HISTORY_DAYS=0 docker compose up -d --bu
 curl http://localhost/v1/status
 ```
 
+## Optional: Automated Vault Peg-Out Worker (`l1_backed` operators)
+
+`hivedexd` itself is **100% keyless and read-only**. If you operate an `l1_backed` peg vault (such as `WHIVE` or `WHBD`) and want automated peg-out fulfillment alongside your indexer, add these variables to `.env` and start the opt-in `vault` profile:
+
+```env
+VAULT_SYMBOL=WHIVE
+VAULT_ACCOUNT=your-vault-account
+VAULT_ACTIVE_KEY=5J...
+VAULT_MAX_SINGLE_PAYOUT=100.000
+VAULT_DAILY_CAP=500.000
+VAULT_DRY_RUN=false
+```
+
+```bash
+docker compose --profile vault up -d --build
+```
+
+Built-in safety rails: polls only your local LIB-synced `hivedexd` (`blocks_behind <= 10`), persists a local `paid_burns.json` idempotency ledger, cross-checks live Hive account history before broadcasting (prevents double-pays), and holds withdrawals above `VAULT_MAX_SINGLE_PAYOUT` or `VAULT_DAILY_CAP` for manual Keychain approval on `/vaults`.
+
 ## Development
 
 ```bash

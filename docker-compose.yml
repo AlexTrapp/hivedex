@@ -53,7 +53,42 @@ services:
         max-size: "50m"
         max-file: "5"
 
+  # Opt-in automated peg-out worker for l1_backed vault operators (disabled by default!).
+  # Start with: docker compose --profile vault up -d --build
+  vault-payout:
+    build: ./vault-payout
+    container_name: hivedex-vault-payout
+    profiles: ["vault"]
+    restart: unless-stopped
+    environment:
+      HIVEDEX_RPC_URL: http://hivedexd:8080
+      HIVE_API_NODES: ${HIVE_API_NODES:-https://api.hive.blog,https://api.deathwing.me,https://api.openhive.network}
+      VAULT_SYMBOL: ${VAULT_SYMBOL:-}
+      VAULT_ACCOUNT: ${VAULT_ACCOUNT:-}
+      VAULT_ACTIVE_KEY: ${VAULT_ACTIVE_KEY:-}
+      VAULT_MAX_SINGLE_PAYOUT: ${VAULT_MAX_SINGLE_PAYOUT:-100.000}
+      VAULT_DAILY_CAP: ${VAULT_DAILY_CAP:-500.000}
+      VAULT_POLL_MS: ${VAULT_POLL_MS:-5000}
+      VAULT_DRY_RUN: ${VAULT_DRY_RUN:-false}
+      VAULT_STATE_DIR: /vault-state
+    volumes:
+      - vault_payout_state:/vault-state
+    depends_on:
+      - hivedexd
+    mem_limit: 256m
+    pids_limit: 64
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "25m"
+        max-file: "3"
+
 volumes:
   hivedex_data:
   caddy_data:
   caddy_config:
+  vault_payout_state:

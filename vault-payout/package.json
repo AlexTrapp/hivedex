@@ -1,0 +1,13 @@
+{
+  "name": "hivedex-vault-payout",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Opt-in automated L1 peg-out worker for HiveDEX l1_backed vault operators (runs alongside keyless hivedexd).",
+  "scripts": {
+    "start": "node index.mjs"
+  },
+  "dependencies": {
+    "@hiveio/dhive": "^1.2.10"
+  }
+}
