@@ -1,6 +1,13 @@
 //! Resilient multi-node Hive L1 JSON-RPC client supporting both `block_api` (HF26/NAI)
 //! and `condenser_api` encodings, with strict block integrity and response-size checks.
+//!
+//! Every block batch must be returned *identically* (after decoding) by at least `quorum`
+//! distinct endpoints before it is handed to the engine, and the LIB used for sync is the
+//! minimum LIB reported by `quorum` distinct endpoints. A single lying or compromised RPC
+//! node therefore cannot inject, alter, or censor operations, nor push the node past the
+//! real irreversible block.
 
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -10,13 +17,20 @@ use hivedex_protocol::{
     L1TransferOp,
 };
 use reqwest::Client;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 /// Hard cap on any single Hive JSON-RPC HTTP response body (32 MiB) to prevent OOM DoS.
 pub const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum blocks requested per `block_api.get_block_range` call.
+pub const MAX_BLOCK_BATCH: u32 = 200;
+
+/// Default number of distinct endpoints that must agree on every block batch and LIB.
+pub const DEFAULT_RPC_QUORUM: usize = 2;
 
 pub const DEFAULT_HIVE_NODES: &[&str] = &[
     "https://api.hive.blog",
@@ -33,8 +47,35 @@ pub const DEFAULT_HIVE_NODES: &[&str] = &[
 pub enum HiveRpcError {
     #[error("all hive rpc nodes failed: {0}")]
     AllNodesFailed(String),
+    /// Every endpoint failed and at least one failure was an oversized or undecodable body.
+    /// Callers should retry with a smaller batch.
+    #[error("hive rpc response oversized or undecodable: {0}")]
+    Payload(String),
     #[error("decode error: {0}")]
     Decode(String),
+    #[error("hive rpc quorum not reached: {0}")]
+    QuorumNotReached(String),
+    #[error("invalid hive rpc configuration: {0}")]
+    Config(String),
+}
+
+impl HiveRpcError {
+    /// True when retrying with a smaller block batch may succeed.
+    pub fn should_shrink_batch(&self) -> bool {
+        matches!(self, Self::Payload(_))
+    }
+
+    /// Short, URL-free description safe to expose on public status endpoints
+    /// (configured RPC URLs may embed credentials or API keys).
+    pub fn public_summary(&self) -> &'static str {
+        match self {
+            Self::AllNodesFailed(_) => "all hive rpc endpoints failed",
+            Self::Payload(_) => "hive rpc response oversized or undecodable",
+            Self::Decode(_) => "hive rpc decode error",
+            Self::QuorumNotReached(_) => "hive rpc endpoints disagree or too few responded (quorum not reached)",
+            Self::Config(_) => "invalid hive rpc configuration",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,19 +85,134 @@ pub struct DynamicGlobalProperties {
     pub time: String,
 }
 
+/// Reject non-https Hive RPC URLs unless `allow_insecure` is set. Plain `http` to a
+/// loopback host (`localhost`, `127.0.0.0/8`, `::1`) is always allowed.
+pub fn validate_node_urls(nodes: &[String], allow_insecure: bool) -> Result<(), HiveRpcError> {
+    for n in nodes {
+        let url = reqwest::Url::parse(n)
+            .map_err(|e| HiveRpcError::Config(format!("unparseable Hive RPC URL: {e}")))?;
+        let host = url.host_str().unwrap_or("");
+        match url.scheme() {
+            "https" => {}
+            "http" if allow_insecure || is_loopback_host(host) => {}
+            "http" => {
+                return Err(HiveRpcError::Config(format!(
+                    "refusing plain-http Hive RPC host `{host}`: use https, a localhost node, \
+                     or pass --allow-insecure-rpc"
+                )))
+            }
+            other => {
+                return Err(HiveRpcError::Config(format!(
+                    "unsupported Hive RPC URL scheme `{other}` for host `{host}`"
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+#[derive(Deserialize)]
+struct RpcEnvelope<T> {
+    result: Option<T>,
+    error: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct BlockRangeResult {
+    blocks: Vec<RawBlock>,
+}
+
+/// Minimal typed view of a `block_api` block. Unused fields (signatures, extensions,
+/// ref_block_*, ...) are skipped during deserialization instead of being kept in memory.
+#[derive(Debug, Deserialize)]
+pub struct RawBlock {
+    block_id: Option<String>,
+    previous: Option<String>,
+    timestamp: Option<String>,
+    witness: Option<String>,
+    transactions: Option<Vec<RawTransaction>>,
+    transaction_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTransaction {
+    #[serde(default)]
+    operations: Vec<Value>,
+    transaction_id: Option<String>,
+}
+
+/// One endpoint's failure: message plus whether it was a size-cap / body-decode failure.
+struct EndpointFailure {
+    msg: String,
+    payload: bool,
+}
+
 pub struct HiveRpcClient {
     http: Client,
     nodes: Vec<String>,
+    quorum: usize,
     cursor: AtomicUsize,
 }
 
 impl HiveRpcClient {
+    /// Client over `nodes` (or the built-in list when empty) with the default quorum,
+    /// clamped to the number of distinct endpoints.
     pub fn new(nodes: Vec<String>) -> Self {
-        let nodes = if nodes.is_empty() {
+        let nodes = Self::normalize_nodes(nodes);
+        let quorum = DEFAULT_RPC_QUORUM.min(nodes.len()).max(1);
+        Self::build(nodes, quorum)
+    }
+
+    /// Client requiring `quorum` distinct endpoints to agree. Errors if `quorum` is 0 or
+    /// exceeds the number of distinct endpoints.
+    pub fn with_quorum(nodes: Vec<String>, quorum: usize) -> Result<Self, HiveRpcError> {
+        let nodes = Self::normalize_nodes(nodes);
+        if quorum == 0 || quorum > nodes.len() {
+            return Err(HiveRpcError::Config(format!(
+                "rpc quorum {quorum} must be between 1 and the number of distinct Hive RPC endpoints ({})",
+                nodes.len()
+            )));
+        }
+        Ok(Self::build(nodes, quorum))
+    }
+
+    pub fn quorum(&self) -> usize {
+        self.quorum
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    fn normalize_nodes(nodes: Vec<String>) -> Vec<String> {
+        let nodes: Vec<String> = if nodes.is_empty() {
             DEFAULT_HIVE_NODES.iter().map(|s| (*s).to_string()).collect()
         } else {
             nodes
         };
+        // Distinct endpoints only: a duplicated URL must not count twice toward quorum.
+        let mut out: Vec<String> = Vec::with_capacity(nodes.len());
+        for n in nodes {
+            let n = n.trim().trim_end_matches('/').to_string();
+            if !n.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(&n)) {
+                out.push(n);
+            }
+        }
+        out
+    }
+
+    fn build(nodes: Vec<String>, quorum: usize) -> Self {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
@@ -66,36 +222,65 @@ impl HiveRpcClient {
         Self {
             http,
             nodes,
+            quorum,
             cursor: AtomicUsize::new(0),
         }
     }
 
-    async fn read_capped_json(&self, mut resp: reqwest::Response) -> Result<Value, String> {
+    /// POST one JSON-RPC call to one endpoint and deserialize `result` directly into `R`
+    /// (no intermediate `Value` tree, no clone), enforcing the 32 MiB body cap.
+    async fn call_endpoint<R: DeserializeOwned>(
+        &self,
+        url: &str,
+        payload: &Value,
+    ) -> Result<R, EndpointFailure> {
+        let fail = |msg: String, payload: bool| EndpointFailure { msg, payload };
+        let mut resp = match self.http.post(url).json(payload).send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => return Err(fail(format!("HTTP {}", r.status()), false)),
+            Err(e) => return Err(fail(format!("transport error {e}"), false)),
+        };
         if let Some(len) = resp.content_length() {
             if len as usize > MAX_RPC_RESPONSE_BYTES {
-                return Err(format!("response content-length {len} exceeds 32 MiB cap"));
+                return Err(fail(format!("response content-length {len} exceeds 32 MiB cap"), true));
             }
         }
         let mut buf = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| format!("body read error: {e}"))? {
-            if buf.len().saturating_add(chunk.len()) > MAX_RPC_RESPONSE_BYTES {
-                return Err("response body exceeded 32 MiB cap".into());
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if buf.len().saturating_add(chunk.len()) > MAX_RPC_RESPONSE_BYTES {
+                        return Err(fail("response body exceeded 32 MiB cap".into(), true));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(e) => return Err(fail(format!("body read error: {e}"), false)),
             }
-            buf.extend_from_slice(&chunk);
         }
-        serde_json::from_slice::<Value>(&buf).map_err(|e| format!("json decode error: {e}"))
+        let env: RpcEnvelope<R> = serde_json::from_slice(&buf)
+            .map_err(|e| fail(format!("json decode error: {e}"), true))?;
+        drop(buf);
+        if let Some(err) = env.error.filter(|e| !e.is_null()) {
+            return Err(fail(format!("rpc error {err}"), false));
+        }
+        env.result
+            .ok_or_else(|| fail("missing result field".into(), false))
     }
 
-    /// Execute a JSON-RPC call and run a caller-provided validator/decoder *inside* the
-    /// failover loop so malformed, empty, or lagging RPC nodes automatically rotate.
-    async fn call_and_decode<T, F>(
+    /// Query distinct endpoints (starting at the sticky cursor) and collect successfully
+    /// decoded results until `done` is satisfied or every endpoint has been tried.
+    async fn collect<R, T, D, S>(
         &self,
         method: &str,
         params: Value,
-        decode: F,
-    ) -> Result<T, HiveRpcError>
+        decode: D,
+        mut done: S,
+    ) -> (Vec<(usize, T)>, Option<EndpointFailure>)
     where
-        F: Fn(Value) -> Result<T, HiveRpcError>,
+        R: DeserializeOwned,
+        D: Fn(R) -> Result<T, HiveRpcError>,
+        S: FnMut(&[(usize, T)]) -> bool,
     {
         let payload = json!({
             "jsonrpc": "2.0",
@@ -105,143 +290,219 @@ impl HiveRpcClient {
         });
         let n = self.nodes.len();
         let start = self.cursor.load(Ordering::Relaxed) % n;
-        let mut last_err = String::new();
+        let mut results: Vec<(usize, T)> = Vec::new();
+        let mut last_fail: Option<EndpointFailure> = None;
+        let mut saw_payload_fail = false;
 
         for offset in 0..n {
             let idx = (start + offset) % n;
             let url = &self.nodes[idx];
-            match self.http.post(url).json(&payload).send().await {
-                Ok(resp) if resp.status().is_success() => match self.read_capped_json(resp).await {
-                    Ok(body) => {
-                        if let Some(err) = body.get("error").filter(|e| !e.is_null()) {
-                            last_err = format!("{url}: rpc error {err}");
-                            warn!(url, method, %err, "hive rpc returned error, rotating");
-                            continue;
-                        }
-                        let Some(result) = body.get("result") else {
-                            last_err = format!("{url}: missing result field");
-                            warn!(url, method, "hive rpc missing result field, rotating");
-                            continue;
-                        };
-                        match decode(result.clone()) {
-                            Ok(val) => {
-                                if offset > 0 {
-                                    self.cursor.store(idx, Ordering::Relaxed);
-                                }
-                                return Ok(val);
-                            }
-                            Err(e) => {
-                                last_err = format!("{url}: {e}");
-                                warn!(url, method, error = %e, "hive rpc returned invalid/malformed payload, rotating");
-                            }
+            match self.call_endpoint::<R>(url, &payload).await {
+                Ok(raw) => match decode(raw) {
+                    Ok(val) => {
+                        results.push((idx, val));
+                        if done(&results) {
+                            break;
                         }
                     }
                     Err(e) => {
-                        last_err = format!("{url}: {e}");
-                        warn!(url, method, error = %e, "hive rpc body/json error, rotating");
+                        warn!(url, method, error = %e, "hive rpc returned invalid/malformed payload, rotating");
+                        last_fail = Some(EndpointFailure {
+                            msg: format!("{url}: {e}"),
+                            payload: false,
+                        });
                     }
                 },
-                Ok(resp) => {
-                    last_err = format!("{url}: HTTP {}", resp.status());
-                    warn!(url, method, status = %resp.status(), "hive rpc HTTP error, rotating");
-                }
-                Err(e) => {
-                    last_err = format!("{url}: transport error {e}");
-                    warn!(url, method, error = %e, "hive rpc transport error, rotating");
+                Err(f) => {
+                    warn!(url, method, error = %f.msg, "hive rpc endpoint failed, rotating");
+                    saw_payload_fail |= f.payload;
+                    last_fail = Some(EndpointFailure {
+                        msg: format!("{url}: {}", f.msg),
+                        payload: f.payload,
+                    });
                 }
             }
         }
-        Err(HiveRpcError::AllNodesFailed(last_err))
+        if let Some(f) = last_fail.as_mut() {
+            f.payload |= saw_payload_fail;
+        }
+        (results, last_fail)
     }
 
+    fn no_result_error(&self, fail: Option<EndpointFailure>) -> HiveRpcError {
+        match fail {
+            Some(f) if f.payload => HiveRpcError::Payload(f.msg),
+            Some(f) => HiveRpcError::AllNodesFailed(f.msg),
+            None => HiveRpcError::AllNodesFailed("no endpoints configured".into()),
+        }
+    }
+
+    /// Dynamic global properties confirmed by `quorum` distinct endpoints. The returned
+    /// `last_irreversible_block_num` (and `head_block_number`) is the MINIMUM reported,
+    /// so one endpoint cannot advance the node past the real LIB.
     pub async fn get_dynamic_global_properties(
         &self,
     ) -> Result<DynamicGlobalProperties, HiveRpcError> {
-        self.call_and_decode(
-            "condenser_api.get_dynamic_global_properties",
-            json!([]),
-            |val| {
-                let dgp: DynamicGlobalProperties = serde_json::from_value(val)
-                    .map_err(|e| HiveRpcError::Decode(e.to_string()))?;
-                if dgp.last_irreversible_block_num == 0
-                    || dgp.last_irreversible_block_num > dgp.head_block_number
-                {
-                    return Err(HiveRpcError::Decode(format!(
-                        "inconsistent DGP: lib={} head={}",
-                        dgp.last_irreversible_block_num, dgp.head_block_number
-                    )));
-                }
-                Ok(dgp)
-            },
-        )
-        .await
+        let quorum = self.quorum;
+        let (results, fail) = self
+            .collect(
+                "condenser_api.get_dynamic_global_properties",
+                json!([]),
+                |dgp: DynamicGlobalProperties| {
+                    if dgp.last_irreversible_block_num == 0
+                        || dgp.last_irreversible_block_num > dgp.head_block_number
+                    {
+                        return Err(HiveRpcError::Decode(format!(
+                            "inconsistent DGP: lib={} head={}",
+                            dgp.last_irreversible_block_num, dgp.head_block_number
+                        )));
+                    }
+                    Ok(dgp)
+                },
+                |r| r.len() >= quorum,
+            )
+            .await;
+        if results.is_empty() {
+            return Err(self.no_result_error(fail));
+        }
+        if results.len() < quorum {
+            return Err(HiveRpcError::QuorumNotReached(format!(
+                "only {} of {quorum} required endpoints returned dynamic global properties",
+                results.len()
+            )));
+        }
+        self.cursor.store(results[0].0, Ordering::Relaxed);
+        let mut out = results[0].1.clone();
+        for (_, d) in &results[1..] {
+            out.last_irreversible_block_num =
+                out.last_irreversible_block_num.min(d.last_irreversible_block_num);
+            out.head_block_number = out.head_block_number.min(d.head_block_number);
+        }
+        Ok(out)
     }
 
     /// Fetch `[starting_block_num .. starting_block_num + count)` via `block_api.get_block_range`.
-    /// Validates block_id prefix, required header fields, and intra-batch `previous` hash links.
+    /// Validates block_id prefix, required header fields, and intra-batch `previous` hash links,
+    /// then requires `quorum` distinct endpoints to return the identical decoded batch
+    /// (same block ids, hash links, transaction ids and decoded operations).
     pub async fn get_block_range(
         &self,
         starting_block_num: u64,
         count: u32,
     ) -> Result<Vec<HiveBlock>, HiveRpcError> {
-        let count = count.clamp(1, 1_000);
-        let blocks = self
-            .call_and_decode(
+        let count = count.clamp(1, MAX_BLOCK_BATCH);
+        let quorum = self.quorum;
+        let (mut results, fail) = self
+            .collect(
                 "block_api.get_block_range",
                 json!({
                     "starting_block_num": starting_block_num,
                     "count": count,
                 }),
-                |val| {
-                    let raw_blocks = val
-                        .get("blocks")
-                        .and_then(|b| b.as_array())
-                        .ok_or_else(|| HiveRpcError::Decode("missing blocks array".into()))?;
-                    if raw_blocks.is_empty() {
-                        return Err(HiveRpcError::Decode(format!(
-                            "empty blocks array for starting_block_num={starting_block_num}"
-                        )));
-                    }
-                    if raw_blocks.len() > count as usize {
-                        return Err(HiveRpcError::Decode(format!(
-                            "returned {} blocks, exceeding requested count {count}",
-                            raw_blocks.len()
-                        )));
-                    }
-
-                    let mut out: Vec<HiveBlock> = Vec::with_capacity(raw_blocks.len());
-                    for (i, b) in raw_blocks.iter().enumerate() {
-                        let block_num = starting_block_num
-                            .checked_add(i as u64)
-                            .ok_or_else(|| HiveRpcError::Decode("block_num overflow".into()))?;
-                        let blk = decode_block(block_num, b)?;
-                        if let Some(prev_blk) = out.last() {
-                            if blk.previous != prev_blk.block_id {
-                                return Err(HiveRpcError::Decode(format!(
-                                    "broken intra-batch hash link at block {block_num}"
-                                )));
-                            }
-                        }
-                        out.push(blk);
-                    }
-                    Ok(out)
-                },
+                |res: BlockRangeResult| decode_block_range(starting_block_num, count, res.blocks),
+                |r| quorum_group(r, quorum).is_some(),
             )
-            .await?;
-
-        debug!(starting_block_num, count = blocks.len(), "fetched hive block range");
+            .await;
+        if results.is_empty() {
+            return Err(self.no_result_error(fail));
+        }
+        let end = starting_block_num + u64::from(count) - 1;
+        let distinct_answers = {
+            let mut reps: Vec<&Vec<HiveBlock>> = Vec::new();
+            for (_, b) in &results {
+                if !reps.contains(&b) {
+                    reps.push(b);
+                }
+            }
+            reps.len()
+        };
+        // A shorter answer that is a prefix of another is a lagging node, not a conflict.
+        let conflict = results.iter().any(|(_, a)| {
+            results
+                .iter()
+                .any(|(_, b)| !a.starts_with(b) && !b.starts_with(a))
+        });
+        if conflict {
+            let detail: Vec<String> = results
+                .iter()
+                .map(|(i, b)| {
+                    let last = b.last().map(|x| x.block_id.as_str()).unwrap_or("-");
+                    format!("{}=>{}blocks/last_id={last}", self.nodes[*i], b.len())
+                })
+                .collect();
+            error!(
+                start = starting_block_num,
+                end,
+                answers = ?detail,
+                "HIVE RPC ENDPOINTS DISAGREE on block contents; refusing to apply any batch without quorum"
+            );
+        }
+        let Some(winner) = quorum_group(&results, quorum) else {
+            return Err(HiveRpcError::QuorumNotReached(format!(
+                "blocks {starting_block_num}..={end}: {} endpoint(s) answered, {distinct_answers} distinct answer(s), need {quorum} identical",
+                results.len()
+            )));
+        };
+        let (idx, blocks) = results.swap_remove(winner);
+        self.cursor.store(idx, Ordering::Relaxed);
+        debug!(
+            starting_block_num,
+            count = blocks.len(),
+            quorum,
+            "fetched quorum-confirmed hive block range"
+        );
         Ok(blocks)
     }
+}
+
+/// Index of a result whose decoded batch is identical to at least `quorum - 1` others.
+fn quorum_group(results: &[(usize, Vec<HiveBlock>)], quorum: usize) -> Option<usize> {
+    (0..results.len()).find(|&i| {
+        results.iter().filter(|(_, b)| *b == results[i].1).count() >= quorum
+    })
+}
+
+fn decode_block_range(
+    starting_block_num: u64,
+    count: u32,
+    raw_blocks: Vec<RawBlock>,
+) -> Result<Vec<HiveBlock>, HiveRpcError> {
+    if raw_blocks.is_empty() {
+        return Err(HiveRpcError::Decode(format!(
+            "empty blocks array for starting_block_num={starting_block_num}"
+        )));
+    }
+    if raw_blocks.len() > count as usize {
+        return Err(HiveRpcError::Decode(format!(
+            "returned {} blocks, exceeding requested count {count}",
+            raw_blocks.len()
+        )));
+    }
+    let mut out: Vec<HiveBlock> = Vec::with_capacity(raw_blocks.len());
+    for (i, b) in raw_blocks.into_iter().enumerate() {
+        let block_num = starting_block_num
+            .checked_add(i as u64)
+            .ok_or_else(|| HiveRpcError::Decode("block_num overflow".into()))?;
+        let blk = decode_block(block_num, b)?;
+        if let Some(prev_blk) = out.last() {
+            if blk.previous != prev_blk.block_id {
+                return Err(HiveRpcError::Decode(format!(
+                    "broken intra-batch hash link at block {block_num}"
+                )));
+            }
+        }
+        out.push(blk);
+    }
+    Ok(out)
 }
 
 fn is_valid_hive_block_hash(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-pub fn decode_block(block_num: u64, v: &Value) -> Result<HiveBlock, HiveRpcError> {
+pub fn decode_block(block_num: u64, v: RawBlock) -> Result<HiveBlock, HiveRpcError> {
     let block_id = v
-        .get("block_id")
-        .and_then(|x| x.as_str())
+        .block_id
         .filter(|s| is_valid_hive_block_hash(s))
         .ok_or_else(|| HiveRpcError::Decode(format!("invalid or missing block_id at {block_num}")))?
         .to_ascii_lowercase();
@@ -256,47 +517,52 @@ pub fn decode_block(block_num: u64, v: &Value) -> Result<HiveBlock, HiveRpcError
     }
 
     let previous = v
-        .get("previous")
-        .and_then(|x| x.as_str())
+        .previous
         .filter(|s| is_valid_hive_block_hash(s))
         .ok_or_else(|| HiveRpcError::Decode(format!("invalid or missing previous at {block_num}")))?
         .to_ascii_lowercase();
 
     let timestamp = v
-        .get("timestamp")
-        .and_then(|x| x.as_str())
+        .timestamp
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| HiveRpcError::Decode(format!("missing timestamp at {block_num}")))?
-        .to_string();
+        .ok_or_else(|| HiveRpcError::Decode(format!("missing timestamp at {block_num}")))?;
 
     let witness = v
-        .get("witness")
-        .and_then(|x| x.as_str())
+        .witness
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| HiveRpcError::Decode(format!("missing witness at {block_num}")))?
-        .to_string();
+        .ok_or_else(|| HiveRpcError::Decode(format!("missing witness at {block_num}")))?;
 
     let raw_txs = v
-        .get("transactions")
-        .and_then(|x| x.as_array())
+        .transactions
         .ok_or_else(|| HiveRpcError::Decode(format!("missing transactions array at {block_num}")))?;
-    let tx_ids = v.get("transaction_ids").and_then(|x| x.as_array());
+    let tx_ids = v.transaction_ids;
+    if let Some(ids) = &tx_ids {
+        // Cheap structural cross-check: one well-formed 20-byte id per transaction.
+        // (Recomputing ids/merkle root needs full Hive binary tx serialization; cross-endpoint
+        // quorum on the decoded batch is what binds ids to contents.)
+        if ids.len() != raw_txs.len() {
+            return Err(HiveRpcError::Decode(format!(
+                "transaction_ids count {} != transactions count {} at {block_num}",
+                ids.len(),
+                raw_txs.len()
+            )));
+        }
+        if !ids.iter().all(|id| is_valid_hive_block_hash(id)) {
+            return Err(HiveRpcError::Decode(format!(
+                "malformed transaction id at {block_num}"
+            )));
+        }
+    }
 
     let mut transactions = Vec::with_capacity(raw_txs.len());
-    for (idx, tx) in raw_txs.iter().enumerate() {
+    for (idx, tx) in raw_txs.into_iter().enumerate() {
         let tx_id = tx_ids
-            .and_then(|ids| ids.get(idx))
-            .and_then(|x| x.as_str())
-            .or_else(|| tx.get("transaction_id").and_then(|x| x.as_str()))
-            .map(|s| s.to_string())
+            .as_ref()
+            .and_then(|ids| ids.get(idx).cloned())
+            .or(tx.transaction_id)
             .unwrap_or_else(|| format!("{block_num}:{idx}"));
 
-        let mut operations = Vec::new();
-        if let Some(ops) = tx.get("operations").and_then(|x| x.as_array()) {
-            for op in ops {
-                operations.push(decode_operation(op));
-            }
-        }
+        let operations = tx.operations.iter().map(decode_operation).collect();
         transactions.push(HiveTransaction { tx_id, operations });
     }
 
@@ -499,6 +765,12 @@ mod tests {
         format!("{bn:08x}{:032x}", 0xabcdefu64)
     }
 
+    fn dec(block_num: u64, v: Value) -> Result<HiveBlock, HiveRpcError> {
+        let raw: RawBlock =
+            serde_json::from_value(v).map_err(|e| HiveRpcError::Decode(e.to_string()))?;
+        decode_block(block_num, raw)
+    }
+
     #[test]
     fn decode_hf26_and_legacy_ops() {
         let block = json!({
@@ -506,7 +778,7 @@ mod tests {
             "previous": mk_id(89_999_999),
             "timestamp": "2026-12-14T18:00:00",
             "witness": "blocktrades",
-            "transaction_ids": ["tx_a", "tx_b"],
+            "transaction_ids": [format!("{:040x}", 0xa), format!("{:040x}", 0xb)],
             "transactions": [
                 {
                     "operations": [
@@ -543,7 +815,7 @@ mod tests {
             ]
         });
 
-        let decoded = decode_block(90_000_000, &block).unwrap();
+        let decoded = dec(90_000_000, block).unwrap();
         assert_eq!(decoded.witness, "blocktrades");
         assert_eq!(decoded.previous, mk_id(89_999_999));
         assert_eq!(decoded.transactions.len(), 2);
@@ -566,7 +838,7 @@ mod tests {
     #[test]
     fn decode_block_rejects_malformed_or_mismatched_headers() {
         // Missing fields
-        assert!(decode_block(90_000_000, &json!({})).is_err());
+        assert!(dec(90_000_000, json!({})).is_err());
         // Wrong block_id prefix (90_000_001 instead of 90_000_000)
         let bad_prefix = json!({
             "block_id": mk_id(90_000_001),
@@ -575,7 +847,7 @@ mod tests {
             "witness": "blocktrades",
             "transactions": []
         });
-        assert!(decode_block(90_000_000, &bad_prefix).is_err());
+        assert!(dec(90_000_000, bad_prefix).is_err());
         // Missing transactions array
         let no_txs = json!({
             "block_id": mk_id(90_000_000),
@@ -583,7 +855,130 @@ mod tests {
             "timestamp": "2026-12-14T18:00:00",
             "witness": "blocktrades"
         });
-        assert!(decode_block(90_000_000, &no_txs).is_err());
+        assert!(dec(90_000_000, no_txs).is_err());
+    }
+
+    #[test]
+    fn decode_block_rejects_transaction_id_mismatch() {
+        let base = |ids: Value| {
+            json!({
+                "block_id": mk_id(90_000_000),
+                "previous": mk_id(89_999_999),
+                "timestamp": "2026-12-14T18:00:00",
+                "witness": "blocktrades",
+                "transaction_ids": ids,
+                "transactions": [{ "operations": [] }]
+            })
+        };
+        assert!(dec(90_000_000, base(json!([format!("{:040x}", 1)]))).is_ok());
+        assert!(dec(90_000_000, base(json!([]))).is_err());
+        assert!(dec(90_000_000, base(json!(["not-a-tx-id"]))).is_err());
+    }
+
+    #[test]
+    fn rpc_url_validation_requires_https_except_loopback() {
+        let v = |u: &str, allow: bool| validate_node_urls(&[u.to_string()], allow);
+        assert!(v("https://api.hive.blog", false).is_ok());
+        assert!(v("http://api.hive.blog", false).is_err());
+        assert!(v("http://api.hive.blog", true).is_ok());
+        assert!(v("http://localhost:8091", false).is_ok());
+        assert!(v("http://127.0.0.1:8091", false).is_ok());
+        assert!(v("http://[::1]:8091", false).is_ok());
+        assert!(v("ftp://api.hive.blog", true).is_err());
+        assert!(v("not a url", false).is_err());
+    }
+
+    #[test]
+    fn quorum_config_and_dedupe() {
+        let dup = vec!["https://a.example".to_string(), "https://a.example/".to_string()];
+        assert!(HiveRpcClient::with_quorum(dup.clone(), 2).is_err());
+        assert!(HiveRpcClient::with_quorum(dup, 1).is_ok());
+        assert!(HiveRpcClient::with_quorum(vec![], 0).is_err());
+        assert_eq!(HiveRpcClient::new(vec![]).quorum(), DEFAULT_RPC_QUORUM);
+    }
+
+    /// Local JSON-RPC endpoint serving a fixed `get_block_range` batch and LIB.
+    async fn mock_node(blocks: Value, lib: u64) -> String {
+        use axum::{routing::post, Json, Router};
+        let blocks = std::sync::Arc::new(blocks);
+        let app = Router::new().route(
+            "/",
+            post(move |Json(req): Json<Value>| {
+                let blocks = std::sync::Arc::clone(&blocks);
+                async move {
+                    let result = match req["method"].as_str() {
+                        Some("block_api.get_block_range") => json!({ "blocks": *blocks }),
+                        _ => json!({
+                            "head_block_number": lib + 20,
+                            "last_irreversible_block_num": lib,
+                            "time": "2026-12-14T18:00:00"
+                        }),
+                    };
+                    Json(json!({ "jsonrpc": "2.0", "id": 1, "result": result }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    fn mock_blocks(custom_json: &str) -> Value {
+        json!([
+            {
+                "block_id": mk_id(90_000_000),
+                "previous": mk_id(89_999_999),
+                "timestamp": "2026-12-14T18:00:00",
+                "witness": "w1",
+                "transaction_ids": [format!("{:040x}", 7)],
+                "transactions": [{ "operations": [{
+                    "type": "custom_json_operation",
+                    "value": { "id": "hivedex", "required_auths": ["alice"],
+                               "required_posting_auths": [], "json": custom_json }
+                }]}]
+            },
+            {
+                "block_id": mk_id(90_000_001),
+                "previous": mk_id(90_000_000),
+                "timestamp": "2026-12-14T18:00:03",
+                "witness": "w2",
+                "transaction_ids": [],
+                "transactions": []
+            }
+        ])
+    }
+
+    #[tokio::test]
+    async fn quorum_rejects_single_lying_endpoint_and_takes_min_lib() {
+        let honest = mock_blocks(r#"{"op":"token.renounce_mint","symbol":"PIZZA"}"#);
+        // Same block ids and hash links, injected op contents: ids alone cannot catch this.
+        let forged = mock_blocks(r#"{"op":"token.transfer","to":"mallory","amount":"999"}"#);
+        let liar = mock_node(forged, 10_000_000).await;
+        let a = mock_node(honest.clone(), 90_000_005).await;
+        let b = mock_node(honest, 90_000_003).await;
+
+        // Liar + one honest endpoint: no quorum, nothing returned to apply.
+        let c = HiveRpcClient::with_quorum(vec![liar.clone(), a.clone()], 2).unwrap();
+        let err = c.get_block_range(90_000_000, 2).await.unwrap_err();
+        assert!(matches!(err, HiveRpcError::QuorumNotReached(_)), "{err}");
+
+        // Liar is outvoted by two agreeing endpoints.
+        let c = HiveRpcClient::with_quorum(vec![liar.clone(), a.clone(), b.clone()], 2).unwrap();
+        let blocks = c.get_block_range(90_000_000, 2).await.unwrap();
+        match &blocks[0].transactions[0].operations[0] {
+            HiveOperation::CustomJson(cj) => assert!(cj.json.contains("renounce_mint")),
+            other => panic!("unexpected op {other:?}"),
+        }
+
+        // LIB is the minimum over the quorum, so a liar cannot push it forward.
+        let c = HiveRpcClient::with_quorum(vec![a, liar], 2).unwrap();
+        let dgp = c.get_dynamic_global_properties().await.unwrap();
+        assert_eq!(dgp.last_irreversible_block_num, 10_000_000);
+
+        // Quorum 1 is single-endpoint trust (explicit opt-out).
+        let c = HiveRpcClient::with_quorum(vec![b], 1).unwrap();
+        assert_eq!(c.get_dynamic_global_properties().await.unwrap().last_irreversible_block_num, 90_000_003);
     }
 
     #[tokio::test]

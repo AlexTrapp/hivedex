@@ -33,7 +33,9 @@ EXPOSE 8080
 ENV HIVEDEX_DATA_DIR=/data
 ENV HIVEDEX_BIND=0.0.0.0:8080
 
-HEALTHCHECK --interval=15s --timeout=5s --retries=3 \
+# /health returns 503 while more than HIVEDEX_HEALTH_MAX_BEHIND blocks behind LIB (including
+# initial catch-up) or after HIVEDEX_HEALTH_MAX_FAILURES consecutive sync failures.
+HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=3 \
   CMD curl -fsS http://127.0.0.1:8080/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/hivedexd"]

@@ -1,19 +1,21 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use hivedex_engine::{CandleInterval, Engine, EngineError, IntentStatus, OrderStatus};
 use hivedex_protocol::{CLAIM_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, TOKEN_CREATE_FEE_ACCOUNT};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
 use tower::limit::ConcurrencyLimitLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::timeout::TimeoutLayer;
@@ -22,6 +24,23 @@ use tracing::{debug, error};
 
 /// Maximum simultaneous public WebSocket subscribers per node (DoS guard).
 const MAX_WS_CLIENTS: usize = 512;
+
+/// Maximum engine queries running on the blocking pool at once. The permit is held by the
+/// blocking closure itself, so a request that hits the 5s timeout keeps its slot until the
+/// scan actually finishes: timed-out work can no longer pile up behind new requests.
+const MAX_BLOCKING_QUERIES: usize = 32;
+
+/// `/v1/markets` aggregates every open order; serve one computation per synced block,
+/// for at most this long.
+const MARKETS_CACHE_TTL: Duration = Duration::from_secs(3);
+
+/// Default `/health` thresholds (overridable via [`SyncHealth::new`]).
+pub const DEFAULT_HEALTH_MAX_BEHIND: u64 = 100;
+pub const DEFAULT_HEALTH_MAX_FAILURES: u64 = 10;
+
+/// Rate-limit buckets are pruned (losslessly: only buckets that have fully refilled) once
+/// the map grows past this many tracked clients.
+const RATE_PRUNE_THRESHOLD: usize = 4_096;
 
 /// Real-time push event broadcast over `/v1/ws` whenever a Hive block is indexed.
 #[derive(Debug, Clone, Serialize)]
@@ -55,6 +74,18 @@ pub struct AppState {
     pub chain_lib: Arc<AtomicU64>,
     pub ws_tx: broadcast::Sender<WsEvent>,
     pub ws_clients: Arc<AtomicUsize>,
+    /// Sync-loop health shared with `hivedexd` (drives `/health` status and `/v1/status.sync`).
+    pub sync: Arc<SyncHealth>,
+    /// Per-IP rate limit & WebSocket cap. `None` = unlimited (internal listener, tests).
+    pub limits: Option<Arc<PublicLimits>>,
+    engine_permits: Arc<Semaphore>,
+    markets_cache: Arc<tokio::sync::Mutex<Option<MarketsCache>>>,
+}
+
+struct MarketsCache {
+    synced_block: u64,
+    at: Instant,
+    body: axum::body::Bytes,
 }
 
 impl AppState {
@@ -68,8 +99,294 @@ impl AppState {
             chain_lib,
             ws_tx,
             ws_clients: Arc::new(AtomicUsize::new(0)),
+            sync: Arc::new(SyncHealth::new(
+                DEFAULT_HEALTH_MAX_BEHIND,
+                DEFAULT_HEALTH_MAX_FAILURES,
+            )),
+            limits: None,
+            engine_permits: Arc::new(Semaphore::new(MAX_BLOCKING_QUERIES)),
+            markets_cache: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
+
+    pub fn with_sync_health(mut self, sync: Arc<SyncHealth>) -> Self {
+        self.sync = sync;
+        self
+    }
+
+    pub fn with_public_limits(mut self, cfg: PublicLimitsConfig) -> Self {
+        self.limits = Some(Arc::new(PublicLimits::new(cfg)));
+        self
+    }
+
+    /// Same shared state (engine, WS hub, global caps, query permits) without per-IP limits,
+    /// for the trusted internal listener.
+    pub fn without_public_limits(&self) -> Self {
+        Self {
+            limits: None,
+            ..self.clone()
+        }
+    }
+}
+
+/// Last sync-loop failure, safe for public output (no RPC URLs or secrets).
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncErrorInfo {
+    /// `lib` (fetching LIB), `fetch` (fetching/confirming blocks), `apply` (engine rejected a
+    /// block) or `storage` (reading local sync state).
+    pub kind: &'static str,
+    pub message: String,
+    /// First block of the attempt that failed (0 when not applicable).
+    pub block: u64,
+    pub unix_time: u64,
+}
+
+/// Health of the background Hive sync loop.
+pub struct SyncHealth {
+    max_behind: u64,
+    max_failures: u64,
+    consecutive_failures: AtomicU64,
+    last_error: Mutex<Option<SyncErrorInfo>>,
+}
+
+impl SyncHealth {
+    /// `/health` returns 503 when `blocks_behind > max_behind` or after `max_failures`
+    /// consecutive failed sync attempts (0 disables either check).
+    pub fn new(max_behind: u64, max_failures: u64) -> Self {
+        Self {
+            max_behind,
+            max_failures,
+            consecutive_failures: AtomicU64::new(0),
+            last_error: Mutex::new(None),
+        }
+    }
+
+    pub fn record_success(&self) {
+        self.consecutive_failures.store(0, Ordering::Relaxed);
+    }
+
+    /// Records a failed sync attempt and returns the consecutive failure count.
+    pub fn record_failure(&self, kind: &'static str, message: impl Into<String>, block: u64) -> u64 {
+        let unix_time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(SyncErrorInfo {
+            kind,
+            message: message.into(),
+            block,
+            unix_time,
+        });
+        self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn consecutive_failures(&self) -> u64 {
+        self.consecutive_failures.load(Ordering::Relaxed)
+    }
+
+    pub fn last_error(&self) -> Option<SyncErrorInfo> {
+        self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// `None` when healthy, otherwise why not.
+    pub fn unhealthy_reason(&self, blocks_behind: u64) -> Option<String> {
+        if self.max_behind > 0 && blocks_behind > self.max_behind {
+            return Some(format!(
+                "blocks_behind {blocks_behind} exceeds {}",
+                self.max_behind
+            ));
+        }
+        let fails = self.consecutive_failures();
+        if self.max_failures > 0 && fails >= self.max_failures {
+            let what = self
+                .last_error()
+                .map(|e| format!(": {} {}", e.kind, e.message))
+                .unwrap_or_default();
+            return Some(format!("{fails} consecutive sync failures{what}"));
+        }
+        None
+    }
+}
+
+/// Per-IP limits applied to the public listener.
+#[derive(Debug, Clone)]
+pub struct PublicLimitsConfig {
+    /// Sustained requests per second per client (0 disables rate limiting).
+    pub rate_limit_rps: u32,
+    /// Token-bucket burst size per client.
+    pub rate_limit_burst: u32,
+    /// Concurrent WebSocket subscriptions per client (0 = only the global cap applies).
+    pub ws_max_per_ip: usize,
+    /// Take the client IP from `X-Forwarded-For` (right-most entry) / `X-Real-IP`.
+    /// Only enable behind a reverse proxy that sets these headers (e.g. Caddy).
+    pub trust_proxy: bool,
+}
+
+impl Default for PublicLimitsConfig {
+    fn default() -> Self {
+        Self {
+            rate_limit_rps: 20,
+            rate_limit_burst: 40,
+            ws_max_per_ip: 8,
+            trust_proxy: false,
+        }
+    }
+}
+
+struct Bucket {
+    tokens: f64,
+    last: Instant,
+}
+
+struct RateBuckets {
+    map: HashMap<IpAddr, Bucket>,
+    last_prune: Instant,
+}
+
+pub struct PublicLimits {
+    cfg: PublicLimitsConfig,
+    buckets: Mutex<RateBuckets>,
+    ws_by_ip: Mutex<HashMap<IpAddr, usize>>,
+}
+
+impl PublicLimits {
+    pub fn new(cfg: PublicLimitsConfig) -> Self {
+        Self {
+            cfg,
+            buckets: Mutex::new(RateBuckets {
+                map: HashMap::new(),
+                last_prune: Instant::now(),
+            }),
+            ws_by_ip: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Token bucket: `true` if `client` may make a request at `now`.
+    pub fn check_rate(&self, client: IpAddr, now: Instant) -> bool {
+        let rps = f64::from(self.cfg.rate_limit_rps);
+        if rps <= 0.0 {
+            return true;
+        }
+        let burst = f64::from(self.cfg.rate_limit_burst.max(1));
+        let mut g = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if g.map.len() > RATE_PRUNE_THRESHOLD
+            && now.saturating_duration_since(g.last_prune) >= Duration::from_secs(1)
+        {
+            // A bucket that has refilled to `burst` is equivalent to an absent one.
+            g.map.retain(|_, b| {
+                b.tokens + now.saturating_duration_since(b.last).as_secs_f64() * rps < burst
+            });
+            g.last_prune = now;
+        }
+        let b = g.map.entry(client).or_insert(Bucket {
+            tokens: burst,
+            last: now,
+        });
+        b.tokens = (b.tokens + now.saturating_duration_since(b.last).as_secs_f64() * rps).min(burst);
+        b.last = now;
+        if b.tokens >= 1.0 {
+            b.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn try_acquire_ws(self: &Arc<Self>, client: IpAddr) -> Result<Option<WsIpGuard>, ()> {
+        if self.cfg.ws_max_per_ip == 0 {
+            return Ok(None);
+        }
+        let mut g = self.ws_by_ip.lock().unwrap_or_else(|e| e.into_inner());
+        let n = g.entry(client).or_insert(0);
+        if *n >= self.cfg.ws_max_per_ip {
+            return Err(());
+        }
+        *n += 1;
+        Ok(Some(WsIpGuard {
+            limits: Arc::clone(self),
+            client,
+        }))
+    }
+}
+
+struct WsIpGuard {
+    limits: Arc<PublicLimits>,
+    client: IpAddr,
+}
+
+impl Drop for WsIpGuard {
+    fn drop(&mut self) {
+        let mut g = self.limits.ws_by_ip.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = g.get_mut(&self.client) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                g.remove(&self.client);
+            }
+        }
+    }
+}
+
+/// Resolved, normalized client identity used as the rate-limit key.
+#[derive(Debug, Clone, Copy)]
+struct ClientIp(IpAddr);
+
+/// Client IP from the socket, or from proxy headers when `trust_proxy` is set. For
+/// `X-Forwarded-For` the right-most entry is used: it is the one appended by our own
+/// proxy, whereas left-most entries are client-controlled.
+fn resolve_client_ip(headers: &HeaderMap, peer: Option<IpAddr>, trust_proxy: bool) -> IpAddr {
+    if trust_proxy {
+        let xff = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .next_back()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit(',').next())
+            .and_then(|v| v.trim().parse::<IpAddr>().ok());
+        let real = || {
+            headers
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<IpAddr>().ok())
+        };
+        if let Some(ip) = xff.or_else(real) {
+            return ip;
+        }
+    }
+    peer.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+}
+
+/// IPv4 as-is; IPv6 grouped by /64 (one subscriber typically controls a whole /64).
+fn rate_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+        v4 => v4,
+    }
+}
+
+async fn public_guard(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
+    let Some(limits) = st.limits.as_ref() else {
+        return next.run(req).await;
+    };
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    let client = rate_key(resolve_client_ip(req.headers(), peer, limits.cfg.trust_proxy));
+    if !limits.check_rate(client, Instant::now()) {
+        let mut resp = api_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            "too many requests; slow down",
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+        return resp;
+    }
+    req.extensions_mut().insert(ClientIp(client));
+    next.run(req).await
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -104,12 +421,36 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/ws", get(ws_upgrade))
         .merge(rest)
+        .layer(middleware::from_fn_with_state(state.clone(), public_guard))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 
-async fn ws_upgrade(ws: WebSocketUpgrade, State(st): State<AppState>) -> Response {
+/// Router for a trusted internal listener (local bots): same routes and shared state,
+/// no per-IP rate limit or per-IP WebSocket cap.
+pub fn build_internal_router(state: AppState) -> Router {
+    build_router(state.without_public_limits())
+}
+
+async fn ws_upgrade(
+    ws: WebSocketUpgrade,
+    State(st): State<AppState>,
+    client: Option<Extension<ClientIp>>,
+) -> Response {
+    let ip_guard = match (st.limits.as_ref(), client) {
+        (Some(limits), Some(Extension(ClientIp(ip)))) => match limits.try_acquire_ws(ip) {
+            Ok(g) => g,
+            Err(()) => {
+                return api_err(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "WS_IP_LIMIT",
+                    "too many websocket subscriptions from this client",
+                )
+            }
+        },
+        _ => None,
+    };
     // Atomically reserve a WebSocket subscriber slot via CAS loop (eliminates load/fetch_add TOCTOU).
     let active_now = loop {
         let cur = st.ws_clients.load(Ordering::Acquire);
@@ -129,8 +470,11 @@ async fn ws_upgrade(ws: WebSocketUpgrade, State(st): State<AppState>) -> Respons
         }
     };
     let guard = WsClientGuard(Arc::clone(&st.ws_clients));
-    ws.max_message_size(4096)
-        .on_upgrade(move |socket| handle_ws(socket, st, guard, active_now))
+    ws.max_message_size(4096).on_upgrade(move |socket| async move {
+        // Per-IP slot lives exactly as long as the socket task.
+        let _ip_guard = ip_guard;
+        handle_ws(socket, st, guard, active_now).await
+    })
 }
 
 struct WsClientGuard(Arc<AtomicUsize>);
@@ -257,39 +601,62 @@ fn internal_err(ctx: &'static str, err: impl std::fmt::Display) -> Response {
     )
 }
 
-async fn run_engine<T, F>(ctx: &'static str, engine: Arc<Engine>, f: F) -> Result<T, Response>
+async fn run_engine<T, F>(ctx: &'static str, st: &AppState, f: F) -> Result<T, Response>
 where
     T: Send + 'static,
     F: FnOnce(&Engine) -> Result<T, EngineError> + Send + 'static,
 {
-    match tokio::task::spawn_blocking(move || f(&engine)).await {
+    let engine = Arc::clone(&st.engine);
+    let Ok(permit) = Arc::clone(&st.engine_permits).acquire_owned().await else {
+        return Err(internal_err(ctx, "engine query semaphore closed"));
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f(&engine)
+    })
+    .await
+    {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => Err(internal_err(ctx, e)),
         Err(e) => Err(internal_err(ctx, e)),
     }
 }
 
+/// 200 when synced and the sync loop is healthy; 503 (same body, `ok: false`, `reason`)
+/// when too far behind LIB or after repeated sync failures, so container/LB health checks
+/// stop routing to a halted node.
 async fn health(State(st): State<AppState>) -> Response {
-    match run_engine("health", Arc::clone(&st.engine), |e| e.status()).await {
+    match run_engine("health", &st, |e| e.status()).await {
         Ok(s) => {
             let lib = st.chain_lib.load(Ordering::Relaxed);
-            Json(json!({
-                "ok": true,
-                "protocol_id": s.protocol_id,
-                "version": s.version,
-                "synced_block": s.synced_block,
-                "chain_lib": lib,
-                "blocks_behind": lib.saturating_sub(s.synced_block),
-                "state_root": s.state_root,
-            }))
-            .into_response()
+            let blocks_behind = lib.saturating_sub(s.synced_block);
+            let reason = st.sync.unhealthy_reason(blocks_behind);
+            let code = if reason.is_none() {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            (
+                code,
+                Json(json!({
+                    "ok": reason.is_none(),
+                    "reason": reason,
+                    "protocol_id": s.protocol_id,
+                    "version": s.version,
+                    "synced_block": s.synced_block,
+                    "chain_lib": lib,
+                    "blocks_behind": blocks_behind,
+                    "state_root": s.state_root,
+                })),
+            )
+                .into_response()
         }
         Err(resp) => resp,
     }
 }
 
 async fn status(State(st): State<AppState>) -> Response {
-    match run_engine("status", Arc::clone(&st.engine), |e| e.status()).await {
+    match run_engine("status", &st, |e| e.status()).await {
         Ok(s) => {
             let lib = st.chain_lib.load(Ordering::Relaxed);
             Json(json!({
@@ -310,6 +677,11 @@ async fn status(State(st): State<AppState>) -> Response {
                 "claim_fee_account": CLAIM_FEE_ACCOUNT,
                 "ws_supported": true,
                 "ws_clients": st.ws_clients.load(Ordering::Relaxed),
+                "sync": {
+                    "healthy": st.sync.unhealthy_reason(lib.saturating_sub(s.synced_block)).is_none(),
+                    "consecutive_failures": st.sync.consecutive_failures(),
+                    "last_error": st.sync.last_error(),
+                },
             }))
             .into_response()
         }
@@ -318,7 +690,7 @@ async fn status(State(st): State<AppState>) -> Response {
 }
 
 async fn get_state_root_at(State(st): State<AppState>, Path(block): Path<u64>) -> Response {
-    match run_engine("state_root", Arc::clone(&st.engine), move |e| {
+    match run_engine("state_root", &st, move |e| {
         e.get_state_root_at(block)
     })
     .await
@@ -349,7 +721,7 @@ struct PageQuery {
 async fn list_tokens(State(st): State<AppState>, Query(q): Query<PageQuery>) -> Response {
     let limit = q.limit.unwrap_or(200).clamp(1, 200);
     let offset = q.offset.unwrap_or(0);
-    match run_engine("list_tokens", Arc::clone(&st.engine), move |e| {
+    match run_engine("list_tokens", &st, move |e| {
         e.list_tokens_paginated(limit, offset)
     })
     .await
@@ -361,7 +733,7 @@ async fn list_tokens(State(st): State<AppState>, Query(q): Query<PageQuery>) -> 
 
 async fn get_token(State(st): State<AppState>, Path(symbol): Path<String>) -> Response {
     let sym = symbol.to_ascii_uppercase();
-    match run_engine("get_token", Arc::clone(&st.engine), move |e| e.get_token(&sym)).await {
+    match run_engine("get_token", &st, move |e| e.get_token(&sym)).await {
         Ok(Some(token)) => Json(json!({ "ok": true, "token": token })).into_response(),
         Ok(None) => api_err(StatusCode::NOT_FOUND, "NOT_FOUND", "token not found"),
         Err(resp) => resp,
@@ -376,7 +748,7 @@ async fn list_hp_launch_delegators(
     let sym = symbol.to_ascii_uppercase();
     let sym_resp = sym.clone();
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
-    match run_engine("list_hp_launch_delegators", Arc::clone(&st.engine), move |e| {
+    match run_engine("list_hp_launch_delegators", &st, move |e| {
         e.list_hp_launch_delegators(&sym, limit)
     })
     .await
@@ -392,7 +764,7 @@ async fn get_hp_launch_account(
 ) -> Response {
     let sym = symbol.to_ascii_uppercase();
     let acct = account.to_ascii_lowercase();
-    match run_engine("get_hp_launch_account", Arc::clone(&st.engine), move |e| {
+    match run_engine("get_hp_launch_account", &st, move |e| {
         e.get_hp_launch_account(&sym, &acct)
     })
     .await
@@ -412,7 +784,7 @@ async fn list_stakers(
     let sym_resp = sym.clone();
     let limit = q.limit.unwrap_or(200).clamp(1, 500);
     let offset = q.offset.unwrap_or(0);
-    match run_engine("list_stakers", Arc::clone(&st.engine), move |e| {
+    match run_engine("list_stakers", &st, move |e| {
         e.list_symbol_stakers(&sym, limit, offset)
     })
     .await
@@ -425,7 +797,7 @@ async fn list_stakers(
 async fn get_balances(State(st): State<AppState>, Path(account): Path<String>) -> Response {
     let acct = account.to_ascii_lowercase();
     let acct_clone = acct.clone();
-    match run_engine("get_balances", Arc::clone(&st.engine), move |e| {
+    match run_engine("get_balances", &st, move |e| {
         let balances = e.list_account_balances(&acct_clone)?;
         let staked = e.list_account_staked(&acct_clone)?;
         let delegated_out = e.list_account_delegated_out(&acct_clone)?;
@@ -469,8 +841,33 @@ async fn get_balances(State(st): State<AppState>, Path(account): Path<String>) -
 }
 
 async fn list_markets(State(st): State<AppState>) -> Response {
-    match run_engine("list_markets", Arc::clone(&st.engine), |e| e.list_markets()).await {
-        Ok(markets) => Json(json!({ "ok": true, "markets": markets })).into_response(),
+    let json_body = |b: axum::body::Bytes| {
+        ([(header::CONTENT_TYPE, "application/json")], b).into_response()
+    };
+    // Held across the computation so concurrent misses wait for one scan (single-flight).
+    let mut cache = st.markets_cache.lock().await;
+    let synced = match run_engine("list_markets", &st, |e| e.synced_block()).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if let Some(c) = cache.as_ref() {
+        if c.synced_block == synced && c.at.elapsed() < MARKETS_CACHE_TTL {
+            return json_body(c.body.clone());
+        }
+    }
+    match run_engine("list_markets", &st, |e| e.list_markets()).await {
+        Ok(markets) => {
+            let body = match serde_json::to_vec(&json!({ "ok": true, "markets": markets })) {
+                Ok(v) => axum::body::Bytes::from(v),
+                Err(e) => return internal_err("list_markets", e),
+            };
+            *cache = Some(MarketsCache {
+                synced_block: synced,
+                at: Instant::now(),
+                body: body.clone(),
+            });
+            json_body(body)
+        }
         Err(resp) => resp,
     }
 }
@@ -499,7 +896,7 @@ async fn list_market_candles(
         );
     };
     let limit = q.limit.unwrap_or(200).clamp(1, 500);
-    match run_engine("list_market_candles", Arc::clone(&st.engine), move |e| {
+    match run_engine("list_market_candles", &st, move |e| {
         e.list_market_candles(&sym, interval, limit)
     })
     .await
@@ -542,7 +939,7 @@ async fn list_orders(State(st): State<AppState>, Query(q): Query<OrdersQuery>) -
         }
     };
     let limit = q.limit.unwrap_or(100).clamp(1, 200);
-    match run_engine("list_orders", Arc::clone(&st.engine), move |e| {
+    match run_engine("list_orders", &st, move |e| {
         let orders = e.list_orders(tok.as_deref(), status, limit)?;
         let active_claims = e.list_active_claims(tok.as_deref(), limit)?;
         Ok((orders, active_claims))
@@ -592,7 +989,7 @@ async fn list_intents(State(st): State<AppState>, Query(q): Query<IntentsQuery>)
         }
     };
     let limit = q.limit.unwrap_or(100).clamp(1, 200);
-    match run_engine("list_intents", Arc::clone(&st.engine), move |e| {
+    match run_engine("list_intents", &st, move |e| {
         e.list_intents(
             tok.as_deref(),
             seller.as_deref(),
@@ -609,7 +1006,7 @@ async fn list_intents(State(st): State<AppState>, Query(q): Query<IntentsQuery>)
 }
 
 async fn list_nodes(State(st): State<AppState>) -> Response {
-    match run_engine("list_nodes", Arc::clone(&st.engine), |e| e.list_nodes()).await {
+    match run_engine("list_nodes", &st, |e| e.list_nodes()).await {
         Ok(nodes) => Json(json!({ "ok": true, "nodes": nodes })).into_response(),
         Err(resp) => resp,
     }
@@ -623,7 +1020,7 @@ struct SolversQuery {
 
 async fn list_solvers(State(st): State<AppState>, Query(q): Query<SolversQuery>) -> Response {
     let tok = q.token.map(|s| s.to_ascii_uppercase());
-    match run_engine("list_solvers", Arc::clone(&st.engine), move |e| {
+    match run_engine("list_solvers", &st, move |e| {
         e.list_solvers(tok.as_deref())
     })
     .await
@@ -653,7 +1050,7 @@ async fn list_events(State(st): State<AppState>, Query(q): Query<EventsQuery>) -
     let tx_id = q.tx_id;
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let block = q.block;
-    match run_engine("list_events", Arc::clone(&st.engine), move |e| {
+    match run_engine("list_events", &st, move |e| {
         e.list_events_filtered(acct.as_deref(), block, kind.as_deref(), tx_id.as_deref(), limit)
     })
     .await
@@ -674,7 +1071,7 @@ struct TxsQuery {
 async fn list_txs(State(st): State<AppState>, Query(q): Query<TxsQuery>) -> Response {
     let limit = q.limit.unwrap_or(30).clamp(1, 100);
     let block = q.block;
-    match run_engine("list_txs", Arc::clone(&st.engine), move |e| {
+    match run_engine("list_txs", &st, move |e| {
         e.list_recent_txs(block, limit)
     })
     .await
@@ -686,7 +1083,7 @@ async fn list_txs(State(st): State<AppState>, Query(q): Query<TxsQuery>) -> Resp
 
 async fn get_tx(State(st): State<AppState>, Path(tx_id): Path<String>) -> Response {
     let tx_resp = tx_id.clone();
-    match run_engine("get_tx", Arc::clone(&st.engine), move |e| {
+    match run_engine("get_tx", &st, move |e| {
         e.get_tx_results(&tx_id)
     })
     .await
@@ -820,5 +1217,183 @@ mod tests {
         let (st, v) = get_json(&app, "/v1/txs?limit=10").await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(v["txs"].as_array().unwrap().len(), 2);
+    }
+
+    fn empty_state(chain_lib: u64) -> (tempfile::TempDir, AppState) {
+        let dir = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(dir.path().join("h.redb"), 100).unwrap());
+        let (ws_tx, _) = broadcast::channel(4);
+        let st = AppState::new(engine, Arc::new(AtomicU64::new(chain_lib)), ws_tx);
+        (dir, st)
+    }
+
+    #[tokio::test]
+    async fn health_reports_503_when_behind_or_sync_failing() {
+        // synced_block of a fresh DB at genesis 100 is 99.
+        let (_d, st) = empty_state(150);
+        let sync = Arc::new(SyncHealth::new(100, 3));
+        let app = build_router(st.clone().with_sync_health(Arc::clone(&sync)));
+        let (code, v) = get_json(&app, "/health").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+
+        // Far behind LIB -> 503.
+        st.chain_lib.store(10_000, Ordering::Relaxed);
+        let (code, v) = get_json(&app, "/health").await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(v["ok"], false);
+        st.chain_lib.store(150, Ordering::Relaxed);
+
+        // Repeated apply failures -> 503, and the error is visible in /v1/status.
+        for _ in 0..3 {
+            sync.record_failure("apply", "broken block hash chain at block 151", 151);
+        }
+        let (code, v) = get_json(&app, "/health").await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(v["reason"].as_str().unwrap().contains("broken block hash chain"));
+        let (code, v) = get_json(&app, "/v1/status").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(v["sync"]["healthy"], false);
+        assert_eq!(v["sync"]["consecutive_failures"], 3);
+        assert_eq!(v["sync"]["last_error"]["kind"], "apply");
+
+        // Recovery clears the failure streak.
+        sync.record_success();
+        let (code, _) = get_json(&app, "/health").await;
+        assert_eq!(code, StatusCode::OK);
+    }
+
+    #[test]
+    fn token_bucket_limits_per_client_and_refills() {
+        let lim = PublicLimits::new(PublicLimitsConfig {
+            rate_limit_rps: 10,
+            rate_limit_burst: 5,
+            ..Default::default()
+        });
+        let a: IpAddr = "203.0.113.7".parse().unwrap();
+        let b: IpAddr = "203.0.113.8".parse().unwrap();
+        let t0 = Instant::now();
+        for _ in 0..5 {
+            assert!(lim.check_rate(a, t0));
+        }
+        assert!(!lim.check_rate(a, t0), "burst exhausted");
+        assert!(lim.check_rate(b, t0), "other clients unaffected");
+        // 10 rps -> one token per 100 ms.
+        assert!(lim.check_rate(a, t0 + Duration::from_millis(110)));
+        assert!(!lim.check_rate(a, t0 + Duration::from_millis(120)));
+        // rps 0 disables limiting.
+        let off = PublicLimits::new(PublicLimitsConfig {
+            rate_limit_rps: 0,
+            ..Default::default()
+        });
+        for _ in 0..1_000 {
+            assert!(off.check_rate(a, t0));
+        }
+    }
+
+    #[test]
+    fn ws_per_ip_cap_releases_on_drop() {
+        let lim = Arc::new(PublicLimits::new(PublicLimitsConfig {
+            ws_max_per_ip: 2,
+            ..Default::default()
+        }));
+        let a: IpAddr = "203.0.113.7".parse().unwrap();
+        let g1 = lim.try_acquire_ws(a).unwrap();
+        let _g2 = lim.try_acquire_ws(a).unwrap();
+        assert!(lim.try_acquire_ws(a).is_err());
+        assert!(lim.try_acquire_ws("203.0.113.8".parse().unwrap()).is_ok());
+        drop(g1);
+        assert!(lim.try_acquire_ws(a).is_ok());
+    }
+
+    #[test]
+    fn client_ip_resolution_and_ipv6_grouping() {
+        let peer: IpAddr = "10.0.0.2".parse().unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", "1.1.1.1, 198.51.100.9".parse().unwrap());
+        h.insert("x-real-ip", "198.51.100.10".parse().unwrap());
+        // Headers ignored unless the proxy is trusted.
+        assert_eq!(resolve_client_ip(&h, Some(peer), false), peer);
+        // Right-most XFF entry (appended by our proxy) wins over spoofable left entries.
+        assert_eq!(
+            resolve_client_ip(&h, Some(peer), true),
+            "198.51.100.9".parse::<IpAddr>().unwrap()
+        );
+        h.remove("x-forwarded-for");
+        assert_eq!(
+            resolve_client_ip(&h, Some(peer), true),
+            "198.51.100.10".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            rate_key("2001:db8:1:2:aaaa::1".parse().unwrap()),
+            rate_key("2001:db8:1:2:bbbb::9".parse().unwrap())
+        );
+        assert_eq!(
+            rate_key("::ffff:203.0.113.7".parse().unwrap()),
+            "203.0.113.7".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn public_router_rate_limits_but_internal_router_does_not() {
+        let (_d, st) = empty_state(99);
+        let st = st.with_public_limits(PublicLimitsConfig {
+            rate_limit_rps: 1,
+            rate_limit_burst: 2,
+            ..Default::default()
+        });
+        let public = build_router(st.clone());
+        let internal = build_internal_router(st);
+        assert_eq!(get_json(&public, "/health").await.0, StatusCode::OK);
+        assert_eq!(get_json(&public, "/health").await.0, StatusCode::OK);
+        let (code, v) = get_json(&public, "/health").await;
+        assert_eq!(code, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(v["error"]["code"], "RATE_LIMITED");
+        for _ in 0..10 {
+            assert_eq!(get_json(&internal, "/health").await.0, StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn markets_cached_per_synced_block() {
+        let (_d, st) = empty_state(100);
+        let app = build_router(st.clone());
+        let (code, v) = get_json(&app, "/v1/markets").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(v["markets"].as_array().unwrap().len(), 0);
+        assert_eq!(st.markets_cache.lock().await.as_ref().unwrap().synced_block, 99);
+
+        // A new block changes synced_block, so the cached (empty) list is not served.
+        st.engine
+            .apply_block(&HiveBlock {
+                block_num: 100,
+                block_id: format!("{:040x}", 100u64),
+                previous: format!("{:040x}", 99u64),
+                timestamp: "2026-12-15T06:00:00".into(),
+                witness: "w1".into(),
+                transactions: vec![HiveTransaction {
+                    tx_id: "tx_tok".into(),
+                    operations: vec![
+                        HiveOperation::Transfer(L1TransferOp {
+                            from: "alice".into(),
+                            to: TOKEN_CREATE_FEE_ACCOUNT.into(),
+                            amount_raw: SYMBOL_RESERVE_HIVE_RAW,
+                            asset: L1Asset::Hive,
+                            memo: "hivedex:reserve:CACHED".into(),
+                        }),
+                        HiveOperation::CustomJson(CustomJsonOp {
+                            id: PROTOCOL_ID.into(),
+                            required_auths: vec!["alice".into()],
+                            required_posting_auths: vec![],
+                            json: r#"{"op":"token.create","symbol":"CACHED","precision":3,"max_supply":"1000","initial_supply":"1000","mintable":false}"#.into(),
+                        }),
+                    ],
+                }],
+            })
+            .unwrap();
+        let (code, v) = get_json(&app, "/v1/markets").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(v["markets"][0]["symbol"], "CACHED");
+        assert_eq!(st.markets_cache.lock().await.as_ref().unwrap().synced_block, 100);
     }
 }

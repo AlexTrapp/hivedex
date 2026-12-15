@@ -619,4 +619,80 @@ mod tests {
         // The 76-bps intent was rejected so only intent #1 was created
         assert_eq!(e.list_intents(None, None, None, None, 10).unwrap().len(), 1);
     }
+
+    #[test]
+    fn open_orders_ranked_by_price_with_limit_and_token_filter() {
+        let d = tempdir().unwrap();
+        let e = Engine::open(d.path().join("rank.redb"), 100).unwrap();
+        let mut ops = Vec::new();
+        for sym in ["TOKA", "TOKB"] {
+            ops.push(l1_hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, &format!("hivedex:reserve:{sym}")));
+            ops.push(cj("alice", serde_json::json!({
+                "op": "token.create", "symbol": sym, "precision": 3,
+                "max_supply": "100000000", "initial_supply": "100000000", "mintable": false
+            })));
+        }
+        // TOKA asks at 3, 1, 2 HIVE/token (created in that order, mixed expiries); one cheap TOKB ask.
+        for (want, expiry) in [("3000", 300), ("1000", 500), ("2000", 400)] {
+            ops.push(cj("alice", serde_json::json!({
+                "op": "order.create", "token": "TOKA",
+                "sell_amount": "1000", "want_hive": want, "expiry_block": expiry
+            })));
+        }
+        ops.push(cj("alice", serde_json::json!({
+            "op": "order.create", "token": "TOKB",
+            "sell_amount": "10000", "want_hive": "1000", "expiry_block": 600
+        })));
+        e.apply_block(&mk_block(100, vec![HiveTransaction { tx_id: "t".into(), operations: ops }]))
+            .unwrap();
+
+        let all = e.list_orders(Some("TOKA"), Some(OrderStatus::Open), 100).unwrap();
+        let wants: Vec<u128> = all.iter().map(|o| o.want_hive).collect();
+        assert_eq!(wants, vec![1000, 2000, 3000]);
+        let top2 = e.list_orders(Some("TOKA"), Some(OrderStatus::Open), 2).unwrap();
+        assert_eq!(top2.iter().map(|o| o.want_hive).collect::<Vec<_>>(), vec![1000, 2000]);
+        let any = e.list_orders(None, Some(OrderStatus::Open), 1).unwrap();
+        assert_eq!(any[0].token, "TOKB");
+    }
+
+    #[test]
+    fn pending_unstakes_listed_per_account_only() {
+        let d = tempdir().unwrap();
+        let e = Engine::open(d.path().join("unstake.redb"), 100).unwrap();
+        let mut ops = vec![
+            l1_hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:STK"),
+            cj("alice", serde_json::json!({
+                "op": "token.create", "symbol": "STK", "precision": 3,
+                "max_supply": "1000000", "initial_supply": "1000000", "mintable": false,
+                "unstake_cooldown_blocks": 1200
+            })),
+            cj("alice", serde_json::json!({ "op": "token.transfer", "symbol": "STK", "to": "bob", "amount": "1000" })),
+        ];
+        for who in ["alice", "bob"] {
+            ops.push(cj(who, serde_json::json!({ "op": "token.stake", "symbol": "STK", "amount": "300" })));
+        }
+        e.apply_block(&mk_block(100, vec![HiveTransaction { tx_id: "a".into(), operations: ops }]))
+            .unwrap();
+        e.apply_block(&mk_block(
+            101,
+            vec![HiveTransaction {
+                tx_id: "b".into(),
+                operations: vec![
+                    cj("alice", serde_json::json!({ "op": "token.unstake", "symbol": "STK", "amount": "100" })),
+                    cj("bob", serde_json::json!({ "op": "token.unstake", "symbol": "STK", "amount": "50" })),
+                    cj("alice", serde_json::json!({ "op": "token.unstake", "symbol": "STK", "amount": "20" })),
+                ],
+            }],
+        ))
+        .unwrap();
+
+        let alice = e.list_account_pending_unstakes("alice", 50).unwrap();
+        assert_eq!(alice.iter().map(|u| u.amount).collect::<Vec<_>>(), vec![100, 20]);
+        assert!(alice.iter().all(|u| u.account == "alice"));
+        assert_eq!(e.list_account_pending_unstakes("alice", 1).unwrap().len(), 1);
+        assert_eq!(e.list_account_pending_unstakes("bob", 50).unwrap()[0].amount, 50);
+        assert!(e.list_account_pending_unstakes("carol", 50).unwrap().is_empty());
+        // `alic` must not match `alice:` via the prefix range.
+        assert!(e.list_account_pending_unstakes("alic", 50).unwrap().is_empty());
+    }
 }

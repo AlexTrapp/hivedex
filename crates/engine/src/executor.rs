@@ -451,10 +451,15 @@ impl Engine {
         let tok_tbl = r.open_table(TOKENS)?;
         let sr_tbl = r.open_table(STAKE_REWARD_ACCOUNTS)?;
         // Also include tokens where the user unstaked 100% yet still has `pending_claimable > 0`.
-        let acct_suffix = format!(":{account}");
-        for entry in sr_tbl.iter()? {
-            let (k, v) = entry?;
-            if let Some(sym) = k.value().strip_suffix(&acct_suffix) {
+        // Keys are `SYMBOL:account`, so probe one point key per token (O(tokens)) instead of
+        // scanning every staker's reward record on the chain.
+        for entry in tok_tbl.iter()? {
+            let (k, _) = entry?;
+            let sym = k.value();
+            if syms.contains(sym) {
+                continue;
+            }
+            if let Some(v) = sr_tbl.get(symbol_account_key(sym, account).as_str())? {
                 if let Ok(rec) = serde_json::from_slice::<StakeRewardAccountRecord>(v.value()) {
                     if rec.pending_claimable > 0 {
                         syms.insert(sym.to_string());
@@ -554,20 +559,45 @@ impl Engine {
         limit: usize,
     ) -> Result<Vec<UnstakeRecord>, EngineError> {
         let r = self.begin_read()?;
+        // The unlock index is global (no per-account key), so first read this account's
+        // consensus-maintained pending counts (`account:symbol -> n`, a prefix range): return
+        // immediately when it has none, and stop the global scan once all of them are found.
+        let counts = r.open_table(ACCOUNT_PENDING_UNSTAKES)?;
+        let prefix = format!("{account}:");
+        let end = format!("{account};");
+        let mut expected: u64 = 0;
+        for entry in counts.range(prefix.as_str()..end.as_str())? {
+            expected = expected.saturating_add(entry?.1.value());
+        }
+        let want = usize::try_from(expected).unwrap_or(usize::MAX).min(limit);
+        let mut out = Vec::new();
+        if want == 0 {
+            return Ok(out);
+        }
+
+        // Peek only `account`/`status` and fully decode matches only.
+        #[derive(Deserialize)]
+        struct UnstakePeek<'a> {
+            #[serde(borrow)]
+            account: std::borrow::Cow<'a, str>,
+            status: UnstakeStatus,
+        }
         let idx = r.open_table(PENDING_UNSTAKES_BY_UNLOCK)?;
         let t = r.open_table(UNSTAKES)?;
-        let mut out = Vec::new();
         for entry in idx.iter()? {
             let (k, _) = entry?;
             let (_, uid) = k.value();
             if let Some(v) = t.get(uid)? {
+                let p: UnstakePeek = serde_json::from_slice(v.value())
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                if p.account != account || p.status != UnstakeStatus::Pending {
+                    continue;
+                }
                 let rec: UnstakeRecord = serde_json::from_slice(v.value())
                     .map_err(|e| EngineError::Storage(e.to_string()))?;
-                if rec.account == account && rec.status == UnstakeStatus::Pending {
-                    out.push(rec);
-                    if out.len() >= limit {
-                        break;
-                    }
+                out.push(rec);
+                if out.len() >= want {
+                    break;
                 }
             }
         }
@@ -627,31 +657,74 @@ impl Engine {
         let mut out = Vec::new();
         if status == Some(OrderStatus::Open) {
             // O(open) indexed lookup sorted by cheapest unit price ascending (prevents Sybil newest-ID pagination eclipse).
+            // The scan is deliberately not capped (a cap by expiry order would re-open that eclipse),
+            // but each order is only peeked for the ranking fields, filtered before any full
+            // decode, and kept in a bounded top-`limit` heap: O(limit) memory, no full sort.
+            #[derive(Deserialize)]
+            struct OrderPeek<'a> {
+                #[serde(borrow)]
+                token: std::borrow::Cow<'a, str>,
+                status: OrderStatus,
+                #[serde(with = "u128_str")]
+                sell_total: u128,
+                #[serde(with = "u128_str")]
+                want_hive: u128,
+            }
+            #[derive(PartialEq, Eq)]
+            struct Ranked {
+                want_hive: u128,
+                sell_total: u128,
+                order_id: u64,
+            }
+            impl Ord for Ranked {
+                fn cmp(&self, b: &Self) -> std::cmp::Ordering {
+                    let lhs = U256::from(self.want_hive).saturating_mul(U256::from(b.sell_total));
+                    let rhs = U256::from(b.want_hive).saturating_mul(U256::from(self.sell_total));
+                    lhs.cmp(&rhs).then_with(|| self.order_id.cmp(&b.order_id))
+                }
+            }
+            impl PartialOrd for Ranked {
+                fn partial_cmp(&self, b: &Self) -> Option<std::cmp::Ordering> {
+                    Some(self.cmp(b))
+                }
+            }
+
             let idx = r.open_table(OPEN_ORDERS_BY_EXPIRY)?;
+            let mut best = std::collections::BinaryHeap::with_capacity(limit.saturating_add(1));
             for entry in idx.iter()? {
                 let (k, _) = entry?;
                 let oid = k.value().1;
                 let Some(v) = t.get(oid)? else {
                     continue;
                 };
-                let o: OrderRecord = serde_json::from_slice(v.value())
+                let p: OrderPeek = serde_json::from_slice(v.value())
                     .map_err(|e| EngineError::Storage(e.to_string()))?;
-                if o.status != OrderStatus::Open {
+                if p.status != OrderStatus::Open {
                     continue;
                 }
                 if let Some(tok) = token {
-                    if o.token != tok {
+                    if p.token != tok {
                         continue;
                     }
                 }
-                out.push(o);
+                best.push(Ranked {
+                    want_hive: p.want_hive,
+                    sell_total: p.sell_total,
+                    order_id: oid,
+                });
+                if best.len() > limit {
+                    best.pop();
+                }
             }
-            out.sort_by(|a, b| {
-                let lhs = U256::from(a.want_hive).saturating_mul(U256::from(b.sell_total));
-                let rhs = U256::from(b.want_hive).saturating_mul(U256::from(a.sell_total));
-                lhs.cmp(&rhs).then_with(|| a.order_id.cmp(&b.order_id))
-            });
-            out.truncate(limit);
+            for ranked in best.into_sorted_vec() {
+                let Some(v) = t.get(ranked.order_id)? else {
+                    continue;
+                };
+                out.push(
+                    serde_json::from_slice(v.value())
+                        .map_err(|e| EngineError::Storage(e.to_string()))?,
+                );
+            }
             return Ok(out);
         }
         for entry in t.iter()?.rev().take(MAX_HISTORY_SCAN) {
@@ -835,6 +908,20 @@ impl Engine {
             symbols.push(tok.symbol);
         }
 
+        // Aggregation needs every open order, so decode only the fields it uses
+        // (no per-order `seller` String); the API layer additionally caches the result per block.
+        #[derive(Deserialize)]
+        struct OrderPeek<'a> {
+            #[serde(borrow)]
+            token: std::borrow::Cow<'a, str>,
+            status: OrderStatus,
+            #[serde(with = "u128_str")]
+            sell_total: u128,
+            #[serde(with = "u128_str")]
+            sell_available: u128,
+            #[serde(with = "u128_str")]
+            want_hive: u128,
+        }
         let open_orders_idx = r.open_table(OPEN_ORDERS_BY_EXPIRY)?;
         for entry in open_orders_idx.iter()? {
             let (k, _) = entry?;
@@ -842,12 +929,12 @@ impl Engine {
             let Some(v) = orders_tbl.get(oid)? else {
                 continue;
             };
-            let o: OrderRecord = serde_json::from_slice(v.value())
+            let o: OrderPeek = serde_json::from_slice(v.value())
                 .map_err(|e| EngineError::Storage(e.to_string()))?;
             if o.status != OrderStatus::Open || o.sell_available == 0 || o.sell_total == 0 {
                 continue;
             }
-            let prec = prec_by_sym.get(&o.token).copied().unwrap_or(3);
+            let prec = prec_by_sym.get(o.token.as_ref()).copied().unwrap_or(3);
             let tok_whole = (o.sell_total as f64) / 10f64.powi(prec as i32);
             let hive_whole = (o.want_hive as f64) / 1_000.0;
             let unit_price = if tok_whole > 0.0 {
@@ -859,7 +946,7 @@ impl Engine {
                 .saturating_mul(U256::from(o.want_hive))
                 / U256::from(o.sell_total);
             let rem_hive = u128::try_from(rem_hive_u256).unwrap_or(u128::MAX);
-            let slot = ask_by_sym.entry(o.token).or_insert((None, 0, 0));
+            let slot = ask_by_sym.entry(o.token.into_owned()).or_insert((None, 0, 0));
             if unit_price > 0.0 {
                 slot.0 = Some(match slot.0 {
                     Some(cur) => cur.min(unit_price),

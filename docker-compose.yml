@@ -11,6 +11,15 @@ services:
       HIVEDEX_BATCH_SIZE: ${HIVEDEX_BATCH_SIZE:-50}
       HIVEDEX_POLL_MS: ${HIVEDEX_POLL_MS:-2000}
       HIVEDEX_HISTORY_DAYS: ${HIVEDEX_HISTORY_DAYS:-7}
+      # Distinct Hive RPC endpoints that must return identical blocks before they are applied.
+      HIVEDEX_RPC_QUORUM: ${HIVEDEX_RPC_QUORUM:-2}
+      # Public port is only reachable through Caddy, which sets X-Forwarded-For.
+      HIVEDEX_TRUST_PROXY: ${HIVEDEX_TRUST_PROXY:-1}
+      HIVEDEX_RATE_LIMIT_RPS: ${HIVEDEX_RATE_LIMIT_RPS:-20}
+      HIVEDEX_RATE_LIMIT_BURST: ${HIVEDEX_RATE_LIMIT_BURST:-40}
+      HIVEDEX_WS_MAX_PER_IP: ${HIVEDEX_WS_MAX_PER_IP:-8}
+      # Unthrottled listener for the bots below; private compose network only (not published).
+      HIVEDEX_INTERNAL_BIND: 0.0.0.0:8081
     volumes:
       - hivedex_data:/data
     ports:
@@ -64,7 +73,7 @@ services:
     profiles: ["mm"]
     restart: unless-stopped
     environment:
-      HIVEDEX_RPC_URL: http://hivedexd:8080
+      HIVEDEX_RPC_URL: http://hivedexd:8081
       HIVE_API_NODES: ${HIVE_API_NODES:-https://api.hive.blog,https://api.deathwing.me,https://api.openhive.network}
       MM_ACCOUNT: ${MM_ACCOUNT:-}
       MM_ACTIVE_KEY: ${MM_ACTIVE_KEY:-}
@@ -132,7 +141,7 @@ services:
     profiles: ["buyback"]
     restart: unless-stopped
     environment:
-      HIVEDEX_RPC_URL: http://hivedexd:8080
+      HIVEDEX_RPC_URL: http://hivedexd:8081
       HIVE_API_NODES: ${HIVE_API_NODES:-https://api.hive.blog,https://api.deathwing.me,https://api.openhive.network}
       MM_ACCOUNT: ${BUYBACK_ACCOUNT:-hive-swap-fees}
       MM_ACTIVE_KEY: ${BUYBACK_ACTIVE_KEY:-}
