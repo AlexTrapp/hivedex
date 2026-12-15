@@ -18,7 +18,7 @@ const PROCESSED_ASK_FILLS: TableDefinition<u64, u128> = TableDefinition::new("pr
 
 const KEY_NEXT_BID_ID: &str = "next_bid_id";
 const KEY_LAST_BUYBACK_UNIX: &str = "last_buyback_unix";
-const KEY_LAST_DIST_BLOCK: &str = "last_dist_block";
+const KEY_LAST_DIST_BLOCK: &str = "last_dist_ok_block";
 
 /// A resting Limit Buy order (either operator Keychain-signed or strategy-generated).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

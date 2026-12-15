@@ -52,14 +52,17 @@ use crate::strategy::{
 
 const MAX_HEALTH_PROBE_BYTES: usize = 4 * 1024;
 const MAX_POINTS_RESP_BYTES: usize = 64 * 1024;
-const MAX_OPS_PER_DIST_TX: usize = 40;
+/// Hive L1 consensus caps every account at 5 `custom_json` operations per block (`HIVE_CUSTOM_OP_BLOCK_LIMIT`).
+const MAX_OPS_PER_DIST_TX: usize = 5;
+/// Pause between multi-tx distribution chunks so each <=5-op tx lands in a fresh Hive block (3s/block).
+const DIST_CHUNK_SLEEP_SECS: u64 = 4;
+/// Retry backoff (seconds) when a distribution fails completely (e.g. transient Hive RPC error).
+const DIST_FAILURE_BACKOFF_SECS: u64 = 60;
 const MIN_HBD_CONVERT_RAW: u128 = 1_000; // 1.000 HBD
 const MAX_HBD_CONVERT_PER_TICK_RAW: u128 = 50_000; // 50.000 HBD max slice per tick
 const OFFICIAL_RPC_HOST: &str = "rpc.hive-swap.com";
 const OFFICIAL_RPC_ACCOUNT: &str = "hive-swap.com";
 const MIN_NODE_REWARD_STAKE_WHOLE: u128 = 100; // 100 SWAP minimum staked to qualify for verified node rewards
-const MIN_BUYBACK_REF_CANDLES: usize = 4; // valid 1h candles required for the buyback reference price
-const MAX_BUYBACK_CANDLE_AGE_BLOCKS: u64 = 3_600; // newest valid 1h candle (1,200-block bucket) must start within ~3h of head
 
 /// Open-source, self-hosted Rust Multi-Token Market Maker & Personal Limit Buy Engine (`hivedex-mm`).
 ///
@@ -118,20 +121,20 @@ struct Args {
     #[arg(long, env = "MM_BUYBACK_TOKEN", default_value = "")]
     buyback_token: String,
 
-    /// Periodic TWAP buyback interval in seconds (default 300 = 5 minutes)
-    #[arg(long, env = "MM_BUYBACK_INTERVAL_SECS", default_value_t = 300)]
+    /// Periodic TWAP buyback interval in seconds (default 900 = 15 minutes)
+    #[arg(long, env = "MM_BUYBACK_INTERVAL_SECS", default_value_t = 900)]
     buyback_interval_secs: u64,
 
     /// Share of liquid HIVE balance deployed per TWAP buyback tick in bps (default 100 = 1.00%)
     #[arg(long, env = "MM_BUYBACK_PCT_BPS", default_value_t = 100)]
     buyback_pct_bps: u16,
 
-    /// Minimum HIVE per TWAP buyback claim (decimal HIVE, default `"1.000"`)
-    #[arg(long, env = "MM_BUYBACK_MIN_HIVE", default_value = "1.000")]
+    /// Minimum HIVE per TWAP buyback claim (decimal HIVE, default `"0.100"`)
+    #[arg(long, env = "MM_BUYBACK_MIN_HIVE", default_value = "0.100")]
     buyback_min_hive: String,
 
-    /// Anti-manipulation ceiling: skip buyback if cheapest Ask exceeds recent 1h TWAP by more than this bps (default 500 = +5%)
-    #[arg(long, env = "MM_BUYBACK_MAX_PREMIUM_BPS", default_value_t = 500)]
+    /// Optional anti-spike ceiling above the latest 1h candle close in bps (default 2500 = +25%; 0 disables)
+    #[arg(long, env = "MM_BUYBACK_MAX_PREMIUM_BPS", default_value_t = 2500)]
     buyback_max_premium_bps: u16,
 
     /// Optional absolute ceiling in HIVE per whole token the buyback will ever pay (e.g. "0.050"; empty or "0" = none)
@@ -161,6 +164,14 @@ struct Args {
     /// Optional JSON endpoint returning `{ ok: true, data: { rows: [{ username, totalPoints }] } }` for 5% usage rewards
     #[arg(long, env = "MM_BUYBACK_POINTS_URL", default_value = "")]
     buyback_points_url: String,
+
+    /// Minimum interval between burn/staker/node/usage distributions in seconds (default 14400 = 4 hours, RC-friendly)
+    #[arg(long, env = "MM_BUYBACK_DIST_INTERVAL_SECS", default_value_t = 14_400)]
+    buyback_dist_interval_secs: u64,
+
+    /// Minimum accumulated token balance (whole tokens) before triggering a multi-tx distribution (default "1.0")
+    #[arg(long, env = "MM_BUYBACK_MIN_DIST_TOKENS", default_value = "1.0")]
+    buyback_min_dist_tokens: String,
 
     /// Number of bid & ask ladder rungs per market (default 10, max 20)
     #[arg(long, env = "MM_LADDER_LEVELS", default_value_t = 10)]
@@ -258,6 +269,8 @@ struct BuybackConfig {
     node_bps: u16,
     usage_bps: u16,
     points_url: String,
+    dist_interval_blocks: u64,
+    min_dist_tokens_str: String,
 }
 
 struct SharedState {
@@ -284,6 +297,7 @@ struct SharedState {
     hive_per_mvests_cache: RwLock<Option<(f64, u64)>>,
     last_fund_scan_unix: RwLock<u64>,
     last_token_sync_unix: RwLock<u64>,
+    last_dist_attempt_unix: RwLock<u64>,
     last_announce_tokens: RwLock<Vec<String>>,
     ledger: Arc<MmLedger>,
     rpc_client: Client,
@@ -1617,9 +1631,9 @@ async fn reconcile_ask_ladder(
         return Ok(());
     }
 
-    // Batch cancels first (frees locked token balance), then post missing rungs (max 10 ops per tx)
+    // Batch cancels first (frees locked token balance), then post missing rungs (max 5 custom_json ops/block on Hive L1)
     let mut ops: Vec<HiveOperation> = Vec::new();
-    for oid in stale_order_ids.iter().take(10) {
+    for oid in stale_order_ids.iter().take(MAX_OPS_PER_DIST_TX) {
         let payload = json!({ "op": "order.cancel", "order_id": oid });
         ops.push(HiveOperation::CustomJson {
             required_auths: vec![st.account.clone()],
@@ -1641,9 +1655,9 @@ async fn reconcile_ask_ladder(
         return Ok(());
     }
 
-    // Post missing ask rungs (up to 10 in one atomic Hive L1 tx!)
+    // Post missing ask rungs (up to 5 per tx to stay within Hive L1's 5 custom_json ops/block limit)
     let mut create_ops: Vec<HiveOperation> = Vec::new();
-    for rung in missing_rungs.iter().take(10) {
+    for rung in missing_rungs.iter().take(MAX_OPS_PER_DIST_TX) {
         let payload = json!({
             "op": "order.create",
             "token": cfg.symbol,
@@ -1761,14 +1775,20 @@ async fn run_buyback_tick(
         return Ok(());
     }
 
-    // ── Step A: Distribute / burn any already-acquired buyback tokens (waits for LIB after each broadcast) ──
+    // ── Step A: Distribute / burn accumulated buyback & fee tokens on RC-friendly cadence ──
     let acquired_raw: u128 = bal_map
         .get(&bb.token)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let last_dist_blk = st.ledger.last_distribution_block()?;
+    let last_dist_attempt = *st.last_dist_attempt_unix.read().await;
+    let dist_due = last_dist_blk == 0
+        || status.synced_block >= last_dist_blk.saturating_add(bb.dist_interval_blocks);
 
-    if acquired_raw > 0 && status.synced_block >= last_dist_blk.saturating_add(20) {
+    if acquired_raw > 0
+        && dist_due
+        && now >= last_dist_attempt.saturating_add(DIST_FAILURE_BACKOFF_SECS)
+    {
         let tok_resp_opt: Option<TokenResp> = match st
             .rpc_client
             .get(format!("{}/v1/tokens/{}", st.hivedex_rpc_url, bb.token))
@@ -1779,6 +1799,12 @@ async fn run_buyback_tick(
             _ => None,
         };
         if let Some(tok_resp) = tok_resp_opt {
+            let min_dist_raw =
+                parse_decimal_to_raw(&bb.min_dist_tokens_str, tok_resp.token.precision)
+                    .unwrap_or(0);
+            if acquired_raw < min_dist_raw {
+                // Keep accumulating until at least `min_dist_raw` to avoid wasting RC on dust rounds.
+            } else {
             let min_node_stake_raw = MIN_NODE_REWARD_STAKE_WHOLE
                 .saturating_mul(10u128.pow(tok_resp.token.precision as u32));
             let has_stakers = tok_resp.token.unstake_cooldown_blocks > 0
@@ -2041,25 +2067,58 @@ async fn run_buyback_tick(
                         "[DRY-RUN] would distribute/burn TWAP buyback tokens"
                     );
                 } else if let Some(key) = st.active_key.as_ref() {
-                    let _ = st.ledger.set_last_distribution_block(head_block);
-                    // Chunk into <= 40 ops/tx so we never exceed Hive's 64 KiB max transaction size.
-                    for chunk in ops.chunks(MAX_OPS_PER_DIST_TX) {
-                        match st.hive.broadcast_ops(chunk, key).await {
-                            Ok(tx_id) => info!(
-                                token = %bb.token,
-                                ops_count = chunk.len(),
-                                tx_id = %tx_id,
-                                "distributed & burned TWAP buyback batch"
-                            ),
-                            Err(e) => warn!(
-                                token = %bb.token,
-                                error = %e,
-                                "TWAP buyback distribution batch error"
-                            ),
+                    *st.last_dist_attempt_unix.write().await = now;
+                    // Hive L1 caps every account at 5 `custom_json` ops per block (`HIVE_CUSTOM_OP_BLOCK_LIMIT`).
+                    // Send <= 5 ops per tx and pause 4s (>1 Hive block) between chunks.
+                    let chunks: Vec<&[HiveOperation]> = ops.chunks(MAX_OPS_PER_DIST_TX).collect();
+                    let total_chunks = chunks.len();
+                    let mut succeeded_chunks = 0usize;
+                    for (idx, chunk) in chunks.into_iter().enumerate() {
+                        if idx > 0 {
+                            tokio::time::sleep(Duration::from_secs(DIST_CHUNK_SLEEP_SECS)).await;
                         }
+                        let mut res = st.hive.broadcast_ops(chunk, key).await;
+                        // Retry once after an extra block sleep if a missed witness block left us in the same block.
+                        if let Err(ref e) = res {
+                            let msg = e.to_string();
+                            if msg.contains("HIVE_CUSTOM_OP_BLOCK_LIMIT")
+                                || msg.contains("already submitted")
+                            {
+                                tokio::time::sleep(Duration::from_secs(DIST_CHUNK_SLEEP_SECS))
+                                    .await;
+                                res = st.hive.broadcast_ops(chunk, key).await;
+                            }
+                        }
+                        match res {
+                            Ok(tx_id) => {
+                                succeeded_chunks += 1;
+                                info!(
+                                    token = %bb.token,
+                                    chunk = idx + 1,
+                                    total_chunks,
+                                    ops_count = chunk.len(),
+                                    tx_id = %tx_id,
+                                    "distributed & burned TWAP buyback batch"
+                                );
+                            }
+                            Err(e) => {
+                                warn!(
+                                    token = %bb.token,
+                                    chunk = idx + 1,
+                                    total_chunks,
+                                    error = %e,
+                                    "TWAP buyback distribution batch error"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    if succeeded_chunks > 0 {
+                        let _ = st.ledger.set_last_distribution_block(head_block);
                     }
                 }
                 return Ok(());
+            }
             }
         }
     }
@@ -2168,79 +2227,47 @@ async fn run_buyback_tick(
         return Ok(());
     };
 
-    // Anti-spike guard: FAIL CLOSED if candles unavailable/empty; use median of valid >= 1.000 HIVE candles!
-    let candles: Vec<CandleRecord> = match st
-        .rpc_client
-        .get(format!(
-            "{}/v1/markets/{}/candles?interval=1h&limit=6",
-            st.hivedex_rpc_url, bb.token
-        ))
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => r
-            .json::<CandlesResp>()
+    // Time-based TWAP buyback with lightweight anti-spike guard (no volume or candle-count gate):
+    // enforce optional absolute ceiling, and if any recent candle exists + max_premium_bps > 0, cap vs latest close.
+    let mut max_allowed = bb.max_price_hive;
+    if bb.max_premium_bps > 0 {
+        if let Ok(resp) = st
+            .rpc_client
+            .get(format!(
+                "{}/v1/markets/{}/candles?interval=1h&limit=1",
+                st.hivedex_rpc_url, bb.token
+            ))
+            .send()
             .await
-            .map(|c| c.candles)
-            .unwrap_or_default(),
-        _ => {
-            warn!(token = %bb.token, "skipping TWAP buyback: failed to fetch 1h candles (fail-closed)");
+        {
+            if resp.status().is_success() {
+                if let Ok(parsed) = resp.json::<CandlesResp>().await {
+                    if let Some(latest) = parsed
+                        .candles
+                        .into_iter()
+                        .rfind(|c| c.close.is_finite() && c.close > 0.0)
+                    {
+                        let candle_cap =
+                            latest.close * (1.0 + (bb.max_premium_bps as f64) / 10_000.0);
+                        max_allowed = Some(match max_allowed {
+                            Some(abs_cap) => abs_cap.min(candle_cap),
+                            None => candle_cap,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if let Some(cap) = max_allowed {
+        if best_price_hive > cap {
+            warn!(
+                token = %bb.token,
+                best_price_hive,
+                max_allowed = cap,
+                "skipping TWAP buyback: cheapest Ask exceeds anti-spike / absolute ceiling"
+            );
             return Ok(());
         }
-    };
-    // NOTE: candles aggregate every settled trade, including this bot's own buyback fills and wash trades
-    // between colluding accounts; the candle API carries no counterparty, so they cannot be excluded here.
-    // The >= 4 fresh candles rule, min(median, VWAP), the absolute ceiling and the daily cap bound the damage.
-    let valid: Vec<&CandleRecord> = candles
-        .iter()
-        .filter(|c| {
-            c.close.is_finite() && c.close > 0.0 && c.volume_hive >= 1_000 && c.volume_token > 0
-        })
-        .collect();
-    let newest_bucket = valid.iter().map(|c| c.bucket_block).max().unwrap_or(0);
-    if valid.len() < MIN_BUYBACK_REF_CANDLES
-        || newest_bucket.saturating_add(MAX_BUYBACK_CANDLE_AGE_BLOCKS) < head_block
-    {
-        warn!(
-            token = %bb.token,
-            valid_candles = valid.len(),
-            newest_bucket,
-            head_block,
-            "skipping TWAP buyback: need >= 4 valid (>= 1.000 HIVE) 1h candles, newest within ~3h (fail-closed)"
-        );
-        return Ok(());
-    }
-    let mut valid_closes: Vec<f64> = valid.iter().map(|c| c.close).collect();
-    valid_closes.sort_by(|a, b| a.total_cmp(b));
-    let mid = valid_closes.len() / 2;
-    let twap_median = if valid_closes.len() % 2 == 1 {
-        valid_closes[mid]
-    } else {
-        (valid_closes[mid - 1] + valid_closes[mid]) * 0.5
-    };
-    // Volume-weighted price over the same candles (sum HIVE / sum tokens): thin wash prints barely move it.
-    let sum_hive: u128 = valid.iter().map(|c| c.volume_hive).sum();
-    let sum_tok: u128 = valid.iter().map(|c| c.volume_token).sum();
-    let vwap = ((sum_hive as f64) / 1_000.0) / ((sum_tok as f64) / tok_scale);
-    if !vwap.is_finite() || vwap <= 0.0 {
-        warn!(token = %bb.token, "skipping TWAP buyback: invalid candle VWAP (fail-closed)");
-        return Ok(());
-    }
-    let reference = twap_median.min(vwap);
-    let mut max_allowed = reference * (1.0 + (bb.max_premium_bps as f64) / 10_000.0);
-    if let Some(cap) = bb.max_price_hive {
-        max_allowed = max_allowed.min(cap);
-    }
-    if best_price_hive > max_allowed {
-        warn!(
-            token = %bb.token,
-            best_price_hive,
-            twap_median,
-            vwap,
-            max_allowed,
-            "skipping TWAP buyback: cheapest Ask exceeds TWAP anti-spike / absolute ceiling"
-        );
-        return Ok(());
     }
 
     let min_req = best_ord.min_fill_hive.max(active_min_order_hive);
@@ -2890,7 +2917,7 @@ async fn main() -> Result<()> {
             .to_string();
         let min_hive_raw = parse_decimal_to_raw(&args.buyback_min_hive, 3)
             .map_err(|e| anyhow::anyhow!("invalid MM_BUYBACK_MIN_HIVE: {e}"))?
-            .max(DEFAULT_MIN_FILL_HIVE);
+            .max(MIN_ORDER_HIVE_V2_RAW);
         let max_price_hive = match args.buyback_max_price_hive.trim() {
             "" => None,
             raw => {
@@ -2905,12 +2932,16 @@ async fn main() -> Result<()> {
         };
         let daily_cap_hive_raw = parse_decimal_to_raw(&args.buyback_daily_cap_hive, 3)
             .map_err(|e| anyhow::anyhow!("invalid MM_BUYBACK_DAILY_CAP_HIVE: {e}"))?;
+        let min_dist_tokens_str = args.buyback_min_dist_tokens.trim().to_string();
+        parse_decimal_to_raw(&min_dist_tokens_str, 8)
+            .map_err(|e| anyhow::anyhow!("invalid MM_BUYBACK_MIN_DIST_TOKENS: {e}"))?;
+        let dist_interval_blocks = (args.buyback_dist_interval_secs.max(60) / 3).max(20);
         Some(BuybackConfig {
             token: sym,
             interval_secs: args.buyback_interval_secs.max(30),
             pct_bps: args.buyback_pct_bps.clamp(10, 5_000),
             min_hive_raw,
-            max_premium_bps: args.buyback_max_premium_bps.clamp(50, 5_000),
+            max_premium_bps: args.buyback_max_premium_bps.min(50_000),
             max_price_hive,
             daily_cap_hive_raw,
             burn_bps: args.buyback_burn_bps,
@@ -2918,6 +2949,8 @@ async fn main() -> Result<()> {
             node_bps: args.buyback_node_bps,
             usage_bps: args.buyback_usage_bps,
             points_url: args.buyback_points_url.trim().to_string(),
+            dist_interval_blocks,
+            min_dist_tokens_str,
         })
     } else {
         None
@@ -2980,6 +3013,7 @@ async fn main() -> Result<()> {
         hive_per_mvests_cache: RwLock::new(None),
         last_fund_scan_unix: RwLock::new(0),
         last_token_sync_unix: RwLock::new(0),
+        last_dist_attempt_unix: RwLock::new(0),
         last_announce_tokens: RwLock::new(Vec::new()),
         ledger,
         rpc_client,

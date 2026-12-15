@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use hivedex_engine::state::HpLaunchState;
-use hivedex_protocol::constants::{DEFAULT_MIN_FILL_HIVE, MIN_INTENT_HIVE_RAW};
+use hivedex_protocol::constants::{MIN_INTENT_HIVE_RAW, MIN_ORDER_HIVE_V2_RAW};
 use hivedex_protocol::math::compute_hp_launch_emission_delta;
 use ruint::aliases::U256;
 use serde::Serialize;
@@ -429,7 +429,7 @@ pub fn compute_twap_slice_hive_raw(
 ) -> Option<u128> {
     let fee_buffer = 50u128; // 0.050 HIVE reserve for claim-lock fees
     let spendable = liquid_hive_raw.saturating_sub(fee_buffer);
-    let min_req = min_hive_raw.max(DEFAULT_MIN_FILL_HIVE);
+    let min_req = min_hive_raw.max(MIN_ORDER_HIVE_V2_RAW);
     if spendable < min_req {
         return None;
     }
@@ -791,6 +791,8 @@ mod tests {
         assert_eq!(compute_twap_slice_hive_raw(10_000, 100, 1_000), Some(1_000));
         // 0.900 HIVE liquid => below 1.000 HIVE + buffer => None
         assert_eq!(compute_twap_slice_hive_raw(900, 100, 1_000), None);
+        // 0.500 HIVE liquid with 0.100 HIVE min => 0.100 HIVE slice
+        assert_eq!(compute_twap_slice_hive_raw(500, 100, 100), Some(100));
 
         // 100,000 raw SWAP split 75% burn / 10% stakers / 10% active nodes (1:3) / 5% usage rewards (4:1)
         let nodes = vec![("node1".to_string(), 10_000u128), ("node2".to_string(), 30_000u128)];
