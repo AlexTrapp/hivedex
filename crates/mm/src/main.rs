@@ -335,6 +335,24 @@ struct NodeHealthProbe {
 }
 
 #[derive(Deserialize)]
+struct ChallengeCheckpointsResp {
+    #[serde(default)]
+    checkpoints: Vec<u64>,
+}
+
+#[derive(Deserialize)]
+struct ChallengeResp {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    operator: String,
+    #[serde(default)]
+    block: u64,
+    #[serde(default)]
+    response: String,
+}
+
+#[derive(Deserialize)]
 struct CandlesResp {
     #[serde(default)]
     candles: Vec<CandleRecord>,
@@ -1020,6 +1038,101 @@ async fn resolve_safe_https_host(url_str: &str) -> Option<(String, IpAddr)> {
     first_ip.map(|ip| (host, ip))
 }
 
+/// Accept a candidate's `/v1/challenge` answer only if it is for the on-chain announcer `operator`,
+/// the challenged checkpoint `block`, and equals `expected` (computed by our own node for the same
+/// fresh nonce). A response relayed from another operator's node or for another nonce differs.
+fn check_challenge_response(
+    got: &ChallengeResp,
+    operator: &str,
+    block: u64,
+    expected: &str,
+) -> Result<(), String> {
+    if !got.ok || got.operator != operator || got.block != block {
+        return Err(format!(
+            "response is for operator {:?} block {} (want {operator:?} block {block})",
+            got.operator, got.block
+        ));
+    }
+    if expected.len() != 64 || got.response != expected {
+        return Err("challenge response does not match".into());
+    }
+    Ok(())
+}
+
+async fn fetch_challenge(
+    client: &Client,
+    base_url: &str,
+    operator: &str,
+    nonce: &str,
+    block: u64,
+) -> Result<ChallengeResp, String> {
+    let url = format!("{base_url}/v1/challenge?operator={operator}&nonce={nonce}&block={block}");
+    match client
+        .get(&url)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            read_bounded_json::<ChallengeResp>(resp, MAX_HEALTH_PROBE_BYTES)
+                .await
+                .ok_or_else(|| "unreadable challenge response".to_string())
+        }
+        Ok(resp) => Err(format!(
+            "challenge returned HTTP {}",
+            resp.status().as_u16()
+        )),
+        Err(e) => Err(format!("challenge request failed: {e}")),
+    }
+}
+
+/// Proof-of-indexing: challenge the candidate node at `base_url` for `operator` (the on-chain
+/// announcer) at the newest checkpoint both nodes hold, with a fresh random nonce, and compare
+/// against our own node (`hivedex_rpc_url`, which must be the internal listener).
+async fn verify_node_challenge(
+    st: &SharedState,
+    base_url: &str,
+    operator: &str,
+    own_checkpoints: &[u64],
+) -> Result<u64, String> {
+    let theirs: Vec<u64> = match st
+        .probe_client
+        .get(format!("{base_url}/v1/challenge/checkpoints"))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            read_bounded_json::<ChallengeCheckpointsResp>(resp, MAX_HEALTH_PROBE_BYTES)
+                .await
+                .map(|r| r.checkpoints)
+                .ok_or_else(|| "unreadable challenge checkpoints".to_string())?
+        }
+        Ok(resp) => {
+            return Err(format!(
+                "challenge checkpoints returned HTTP {}",
+                resp.status().as_u16()
+            ))
+        }
+        Err(e) => return Err(format!("challenge checkpoints request failed: {e}")),
+    };
+    let block = own_checkpoints
+        .iter()
+        .copied()
+        .filter(|b| theirs.contains(b))
+        .max()
+        .ok_or_else(|| "no checkpoint in common with our node".to_string())?;
+    let mut nonce = [0u8; 32];
+    getrandom::getrandom(&mut nonce).map_err(|e| format!("rng failed: {e}"))?;
+    let nonce = hex::encode(nonce);
+    let got = fetch_challenge(&st.probe_client, base_url, operator, &nonce, block).await?;
+    let expected = fetch_challenge(&st.rpc_client, &st.hivedex_rpc_url, operator, &nonce, block)
+        .await
+        .map_err(|e| format!("own node could not compute the expected value ({e}); HIVEDEX_RPC_URL must be the internal listener"))?;
+    check_challenge_response(&got, operator, block, &expected.response)?;
+    Ok(block)
+}
+
 /// Stream an HTTP response up to `max_bytes` before deserializing JSON (prevents 64 MB container OOM).
 async fn read_bounded_json<T: DeserializeOwned>(
     mut resp: reqwest::Response,
@@ -1318,6 +1431,26 @@ async fn run_buyback_tick(
                     _ => vec![],
                 };
 
+                // Checkpoints our own node holds challenge digests for (proof-of-indexing below).
+                let own_checkpoints: Vec<u64> = match st
+                    .rpc_client
+                    .get(format!("{}/v1/challenge/checkpoints", st.hivedex_rpc_url))
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => r
+                        .json::<ChallengeCheckpointsResp>()
+                        .await
+                        .map(|c| c.checkpoints)
+                        .unwrap_or_default(),
+                    _ => vec![],
+                };
+                if own_checkpoints.is_empty() {
+                    warn!(
+                        "own node holds no challenge checkpoints yet; no node rewards this round"
+                    );
+                }
+
                 let mut seen_accts = BTreeSet::new();
                 let mut seen_hosts = BTreeSet::new();
                 let mut seen_ips = BTreeSet::new();
@@ -1371,8 +1504,19 @@ async fn run_buyback_tick(
                         }
                         _ => false,
                     };
-                    if live_ok {
-                        active_node_weights.push((node.account, weight));
+                    if !live_ok || own_checkpoints.is_empty() {
+                        continue;
+                    }
+                    // `node.account` is the on-chain announcer; `base_url` its announced URL.
+                    match verify_node_challenge(st, base_url, &node.account, &own_checkpoints).await
+                    {
+                        Ok(block) => {
+                            info!(account = %node.account, block, "node passed proof-of-indexing challenge");
+                            active_node_weights.push((node.account, weight));
+                        }
+                        Err(reason) => {
+                            warn!(account = %node.account, url = %base_url, %reason, "node failed proof-of-indexing challenge; no reward this round");
+                        }
                     }
                 }
             }
@@ -2479,4 +2623,106 @@ async fn main() -> Result<()> {
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hivedex_engine::challenge_response_hash;
+
+    fn resp(operator: &str, block: u64, response: String) -> ChallengeResp {
+        ChallengeResp {
+            ok: true,
+            operator: operator.into(),
+            block,
+            response,
+        }
+    }
+
+    #[test]
+    fn challenge_check_accepts_correct_and_rejects_relayed_or_foreign() {
+        let digest = [7u8; 32];
+        let nonce = [9u8; 32];
+        let block = 112_552_000;
+        let candidate = "node-alice";
+        let expected = challenge_response_hash(candidate, &nonce, block, &digest)
+            .to_hex()
+            .to_string();
+
+        // Honest node configured for the candidate account.
+        assert!(check_challenge_response(
+            &resp(candidate, block, expected.clone()),
+            candidate,
+            block,
+            &expected
+        )
+        .is_ok());
+
+        // Relayed: an honest node only answers for its own operator, so a fake node relaying to it
+        // gets (and returns) a response bound to that other account.
+        let relayed = challenge_response_hash("honest-bob", &nonce, block, &digest)
+            .to_hex()
+            .to_string();
+        assert!(check_challenge_response(
+            &resp(candidate, block, relayed.clone()),
+            candidate,
+            block,
+            &expected
+        )
+        .is_err());
+        assert!(check_challenge_response(
+            &resp("honest-bob", block, relayed),
+            candidate,
+            block,
+            &expected
+        )
+        .is_err());
+
+        // Foreign operator field, replayed nonce, other checkpoint, other state, not ok.
+        assert!(check_challenge_response(
+            &resp("node-carol", block, expected.clone()),
+            candidate,
+            block,
+            &expected
+        )
+        .is_err());
+        let replay = challenge_response_hash(candidate, &[1u8; 32], block, &digest)
+            .to_hex()
+            .to_string();
+        assert!(check_challenge_response(
+            &resp(candidate, block, replay),
+            candidate,
+            block,
+            &expected
+        )
+        .is_err());
+        assert!(check_challenge_response(
+            &resp(candidate, block - 1_000, expected.clone()),
+            candidate,
+            block,
+            &expected
+        )
+        .is_err());
+        let wrong_state = challenge_response_hash(candidate, &nonce, block, &[8u8; 32])
+            .to_hex()
+            .to_string();
+        assert!(check_challenge_response(
+            &resp(candidate, block, wrong_state),
+            candidate,
+            block,
+            &expected
+        )
+        .is_err());
+        let mut not_ok = resp(candidate, block, expected.clone());
+        not_ok.ok = false;
+        assert!(check_challenge_response(&not_ok, candidate, block, &expected).is_err());
+        // An empty expected value (own node failed) never matches an empty response.
+        assert!(check_challenge_response(
+            &resp(candidate, block, String::new()),
+            candidate,
+            block,
+            ""
+        )
+        .is_err());
+    }
 }

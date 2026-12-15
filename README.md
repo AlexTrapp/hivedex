@@ -34,6 +34,16 @@ HIVEDEX_GENESIS_BLOCK=112549930 docker compose up -d --build
 
 `112549930` (mainnet genesis) is also the default for `docker compose` and `hivedexd`; `HIVEDEX_GENESIS_BLOCK=0` is for local development only (it starts at the current LIB and will not match mainnet state).
 
+### Node operators: node rewards
+
+Set `HIVEDEX_OPERATOR_ACCOUNT` (or `--operator-account`) to the Hive account that broadcasts `node.announce` for your node, or the node will not earn node rewards:
+
+```bash
+HIVEDEX_OPERATOR_ACCOUNT=youraccount docker compose up -d
+```
+
+The reward bot sends each announced node a proof-of-indexing challenge: `GET /v1/challenge?operator=<account>&nonce=<64 hex>&block=<checkpoint>`. The answer is a hash of the operator, a fresh random nonce, the checkpoint block and a private digest that a node only has if it computed that checkpoint from the full state itself; the digest is never served. Your public port answers only for your own `HIVEDEX_OPERATOR_ACCOUNT` (403 otherwise), so a proxy cannot borrow another node's answers. `GET /v1/challenge/checkpoints` lists the checkpoints (every 1,000 blocks, last 3 kept) your node can answer for; after restarting from an older database it has none until the next checkpoint. A bot that checks nodes must point `HIVEDEX_RPC_URL` at its own node's internal listener (`HIVEDEX_INTERNAL_BIND`), which answers for any operator.
+
 > Full node requirements, archive mode, market maker setup, protocol schemas, and SDK guides live at **[hive-swap.com/docs](https://www.hive-swap.com/docs)**.
 
 ## Contributing, Security & License

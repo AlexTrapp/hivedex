@@ -12,6 +12,7 @@ use hivedex_api::{
 use hivedex_engine::{Engine, EngineConfig, EngineError};
 use hivedex_hive_rpc::{validate_node_urls, HiveRpcClient, HiveRpcError, MAX_BLOCK_BATCH};
 use hivedex_protocol::constants::MAINNET_GENESIS_BLOCK;
+use hivedex_protocol::AccountName;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tracing::{error, info, warn};
@@ -89,6 +90,11 @@ struct Cli {
     /// `0.0.0.0:8081` on a private Docker network. Never expose it publicly.
     #[arg(long, env = "HIVEDEX_INTERNAL_BIND")]
     internal_bind: Option<String>,
+
+    /// Hive account that announced this node (`node.announce`). The public `/v1/challenge`
+    /// answers only for this account; node rewards require it. Empty = unset.
+    #[arg(long, env = "HIVEDEX_OPERATOR_ACCOUNT")]
+    operator_account: Option<String>,
 }
 
 async fn wait_for_shutdown_signal() {
@@ -117,6 +123,18 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let operator_account = match cli.operator_account.as_deref().map(str::trim) {
+        None | Some("") => {
+            warn!("HIVEDEX_OPERATOR_ACCOUNT not set: /v1/challenge refuses every operator, so this node cannot earn node rewards");
+            None
+        }
+        Some(a) => match AccountName::parse(a) {
+            Ok(acct) => Some(acct.to_string()),
+            Err(_) => {
+                anyhow::bail!("HIVEDEX_OPERATOR_ACCOUNT={a:?} is not a valid Hive account name")
+            }
+        },
+    };
     validate_node_urls(&cli.hive_rpc, cli.allow_insecure_rpc)?;
     let rpc = Arc::new(HiveRpcClient::with_quorum(cli.hive_rpc.clone(), cli.rpc_quorum)?);
     if rpc.quorum() < 2 {
@@ -356,7 +374,8 @@ async fn main() -> Result<()> {
     });
 
     let state = AppState::new(Arc::clone(&engine), Arc::clone(&chain_lib), ws_tx)
-        .with_sync_health(Arc::clone(&sync_health));
+        .with_sync_health(Arc::clone(&sync_health))
+        .with_operator_account(operator_account);
 
     let internal_handle = match &cli.internal_bind {
         Some(addr) => {

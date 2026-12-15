@@ -20,6 +20,9 @@ services:
       HIVEDEX_WS_MAX_PER_IP: ${HIVEDEX_WS_MAX_PER_IP:-8}
       # Unthrottled listener for the bots below; private compose network only (not published).
       HIVEDEX_INTERNAL_BIND: 0.0.0.0:8081
+      # Hive account that broadcasts `node.announce` for this node; required for node rewards
+      # (the public /v1/challenge answers only for this account).
+      HIVEDEX_OPERATOR_ACCOUNT: ${HIVEDEX_OPERATOR_ACCOUNT:-}
     volumes:
       - hivedex_data:/data
     ports:

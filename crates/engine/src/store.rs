@@ -84,6 +84,10 @@ pub const MARKET_STATS: TableDefinition<&str, &[u8]> = TableDefinition::new("mar
 pub const NODES: TableDefinition<&str, &[u8]> = TableDefinition::new("nodes");
 /// Public Market Maker / Solver quote endpoint directory keyed by Hive `account -> SolverRecord JSON`.
 pub const SOLVERS: TableDefinition<&str, &[u8]> = TableDefinition::new("solvers");
+/// Private node-challenge digest per checkpoint block (`block -> 32 bytes`), last 3 checkpoints only.
+/// Never served raw, never part of `state_root` / `checkpoint_root`.
+pub const CHALLENGE_DIGESTS: TableDefinition<u64, &[u8]> =
+    TableDefinition::new("challenge_digests");
 
 pub fn balance_key(account: &str, symbol: &str) -> String {
     format!("{account}:{symbol}")

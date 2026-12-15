@@ -12,7 +12,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
 use hivedex_engine::{CandleInterval, Engine, EngineError, IntentStatus, OrderStatus};
-use hivedex_protocol::{CLAIM_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, TOKEN_CREATE_FEE_ACCOUNT};
+use hivedex_protocol::{
+    AccountName, CHECKPOINT_INTERVAL, CLAIM_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW,
+    TOKEN_CREATE_FEE_ACCOUNT,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{broadcast, Semaphore};
@@ -78,6 +81,11 @@ pub struct AppState {
     pub sync: Arc<SyncHealth>,
     /// Per-IP rate limit & WebSocket cap. `None` = unlimited (internal listener, tests).
     pub limits: Option<Arc<PublicLimits>>,
+    /// Hive account that announced this node; the only operator `/v1/challenge` answers for
+    /// on the public listener.
+    operator_account: Option<Arc<str>>,
+    /// Set only by [`build_internal_router`]: `/v1/challenge` answers for any operator.
+    internal: bool,
     engine_permits: Arc<Semaphore>,
     markets_cache: Arc<tokio::sync::Mutex<Option<MarketsCache>>>,
 }
@@ -104,6 +112,8 @@ impl AppState {
                 DEFAULT_HEALTH_MAX_FAILURES,
             )),
             limits: None,
+            operator_account: None,
+            internal: false,
             engine_permits: Arc::new(Semaphore::new(MAX_BLOCKING_QUERIES)),
             markets_cache: Arc::new(tokio::sync::Mutex::new(None)),
         }
@@ -111,6 +121,12 @@ impl AppState {
 
     pub fn with_sync_health(mut self, sync: Arc<SyncHealth>) -> Self {
         self.sync = sync;
+        self
+    }
+
+    /// Operator account (must already be a valid Hive account name) for `/v1/challenge`.
+    pub fn with_operator_account(mut self, account: Option<String>) -> Self {
+        self.operator_account = account.map(Arc::from);
         self
     }
 
@@ -395,6 +411,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/v1/status", get(status))
         .route("/v1/state-root/{block}", get(get_state_root_at))
+        .route("/v1/challenge", get(challenge))
+        .route("/v1/challenge/checkpoints", get(challenge_checkpoints))
         .route("/v1/tokens", get(list_tokens))
         .route("/v1/tokens/{symbol}", get(get_token))
         .route("/v1/hp-launches/{symbol}/delegators", get(list_hp_launch_delegators))
@@ -430,7 +448,10 @@ pub fn build_router(state: AppState) -> Router {
 /// Router for a trusted internal listener (local bots): same routes and shared state,
 /// no per-IP rate limit or per-IP WebSocket cap.
 pub fn build_internal_router(state: AppState) -> Router {
-    build_router(state.without_public_limits())
+    build_router(AppState {
+        internal: true,
+        ..state.without_public_limits()
+    })
 }
 
 async fn ws_upgrade(
@@ -706,6 +727,98 @@ async fn get_state_root_at(State(st): State<AppState>, Path(block): Path<u64>) -
             "NOT_FOUND",
             format!("state_root for block {block} not available"),
         ),
+        Err(resp) => resp,
+    }
+}
+
+#[derive(Deserialize)]
+struct ChallengeQuery {
+    #[serde(default)]
+    operator: String,
+    #[serde(default)]
+    nonce: String,
+    #[serde(default)]
+    block: Option<u64>,
+}
+
+/// Node proof-of-indexing challenge. The response is bound to `operator` and derived from a
+/// private full-state digest that only a node which computed the checkpoint holds. The public
+/// listener answers only for this node's own `HIVEDEX_OPERATOR_ACCOUNT`, so a fake node cannot
+/// relay a challenge to an honest one; the internal listener answers for any operator so a
+/// reward bot can compute the expected value from its own node.
+async fn challenge(State(st): State<AppState>, Query(q): Query<ChallengeQuery>) -> Response {
+    if AccountName::parse(&q.operator).is_err() {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "INVALID_OPERATOR",
+            "operator must be a Hive account name",
+        );
+    }
+    let mut nonce = [0u8; 32];
+    if q.nonce.len() != 64 || hex::decode_to_slice(&q.nonce, &mut nonce).is_err() {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "INVALID_NONCE",
+            "nonce must be exactly 64 hex characters",
+        );
+    }
+    let Some(block) = q
+        .block
+        .filter(|b| *b > 0 && b.is_multiple_of(CHECKPOINT_INTERVAL))
+    else {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "INVALID_BLOCK",
+            format!("block must be a checkpoint block (multiple of {CHECKPOINT_INTERVAL})"),
+        );
+    };
+    if !st.internal {
+        match st.operator_account.as_deref() {
+            Some(own) if own == q.operator => {}
+            Some(_) => {
+                return api_err(
+                    StatusCode::FORBIDDEN,
+                    "FOREIGN_OPERATOR",
+                    "this node answers challenges only for its own operator account",
+                )
+            }
+            None => {
+                return api_err(
+                    StatusCode::FORBIDDEN,
+                    "NO_OPERATOR",
+                    "this node has no operator account configured (HIVEDEX_OPERATOR_ACCOUNT)",
+                )
+            }
+        }
+    }
+    let operator = q.operator.clone();
+    match run_engine("challenge", &st, move |e| {
+        e.challenge_response(&operator, &nonce, block)
+    })
+    .await
+    {
+        Ok(Some(resp)) => Json(json!({
+            "ok": true,
+            "operator": q.operator,
+            "block": block,
+            "response": resp.to_hex().to_string(),
+        }))
+        .into_response(),
+        Ok(None) => api_err(
+            StatusCode::NOT_FOUND,
+            "CHECKPOINT_NOT_AVAILABLE",
+            format!(
+                "no challenge digest for checkpoint {block}; see /v1/challenge/checkpoints \
+                 (a node keeps the last 3 and has none until it computes its next checkpoint)"
+            ),
+        ),
+        Err(resp) => resp,
+    }
+}
+
+async fn challenge_checkpoints(State(st): State<AppState>) -> Response {
+    match run_engine("challenge_checkpoints", &st, |e| e.challenge_checkpoints()).await {
+        Ok(blocks) => Json(json!({ "ok": true, "checkpoints": blocks })).into_response(),
         Err(resp) => resp,
     }
 }
@@ -1395,5 +1508,100 @@ mod tests {
         assert_eq!(code, StatusCode::OK);
         assert_eq!(v["markets"][0]["symbol"], "CACHED");
         assert_eq!(st.markets_cache.lock().await.as_ref().unwrap().synced_block, 100);
+    }
+
+    #[tokio::test]
+    async fn challenge_public_answers_only_own_operator_internal_answers_any() {
+        let dir = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(dir.path().join("c.redb"), 1).unwrap());
+        for b in 1..=1_000u64 {
+            engine
+                .apply_block(&HiveBlock {
+                    block_num: b,
+                    block_id: format!("{b:040x}"),
+                    previous: format!("{:040x}", b - 1),
+                    timestamp: "2026-12-15T06:00:00".into(),
+                    witness: "w1".into(),
+                    transactions: vec![],
+                })
+                .unwrap();
+        }
+        let (ws_tx, _) = broadcast::channel(4);
+        let st = AppState::new(engine, Arc::new(AtomicU64::new(1_000)), ws_tx)
+            .with_operator_account(Some("alice".into()));
+        let public = build_router(st.clone().with_public_limits(PublicLimitsConfig::default()));
+        let internal = build_internal_router(st.clone());
+        let nonce = "ab".repeat(32);
+        let q = |op: &str| format!("/v1/challenge?operator={op}&nonce={nonce}&block=1000");
+
+        let (code, v) = get_json(&public, "/v1/challenge/checkpoints").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(v["checkpoints"], json!([1000]));
+
+        let (code, own_pub) = get_json(&public, &q("alice")).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(own_pub["operator"], "alice");
+        assert_eq!(own_pub["block"], 1000);
+        assert_eq!(own_pub["response"].as_str().unwrap().len(), 64);
+        let (code, v) = get_json(&public, &q("bob")).await;
+        assert_eq!(code, StatusCode::FORBIDDEN);
+        assert_eq!(v["error"]["code"], "FOREIGN_OPERATOR");
+
+        let (code, own_int) = get_json(&internal, &q("alice")).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(
+            own_int, own_pub,
+            "both listeners give the same answer for the own operator"
+        );
+        let (code, bob) = get_json(&internal, &q("bob")).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_ne!(bob["response"], own_pub["response"]);
+
+        // No operator configured: public refuses everyone.
+        let unset = build_router(st.clone().with_operator_account(None));
+        let (code, v) = get_json(&unset, &q("alice")).await;
+        assert_eq!(code, StatusCode::FORBIDDEN);
+        assert_eq!(v["error"]["code"], "NO_OPERATOR");
+
+        // Input validation and unknown checkpoints.
+        for (uri, code) in [
+            (
+                format!(
+                    "/v1/challenge?operator=alice&nonce={}&block=1000",
+                    "ab".repeat(31)
+                ),
+                "INVALID_NONCE",
+            ),
+            (
+                format!(
+                    "/v1/challenge?operator=alice&nonce={}&block=1000",
+                    "zz".repeat(32)
+                ),
+                "INVALID_NONCE",
+            ),
+            (
+                format!("/v1/challenge?operator=A&nonce={nonce}&block=1000"),
+                "INVALID_OPERATOR",
+            ),
+            (
+                format!("/v1/challenge?operator=alice&nonce={nonce}&block=1001"),
+                "INVALID_BLOCK",
+            ),
+            (
+                format!("/v1/challenge?operator=alice&nonce={nonce}"),
+                "INVALID_BLOCK",
+            ),
+        ] {
+            let (st_code, v) = get_json(&internal, &uri).await;
+            assert_eq!(st_code, StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(v["error"]["code"], code, "{uri}");
+        }
+        let (code, v) = get_json(
+            &public,
+            &format!("/v1/challenge?operator=alice&nonce={nonce}&block=2000"),
+        )
+        .await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        assert_eq!(v["error"]["code"], "CHECKPOINT_NOT_AVAILABLE");
     }
 }

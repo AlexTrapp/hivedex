@@ -21,6 +21,12 @@ const HP_DELEGATEE_SELF_ENFORCE_BLOCK: u64 = 112_550_500;
 const MAX_ERROR_LEN: usize = 128;
 const DIR_UPDATE_COOLDOWN_BLOCKS: u64 = 20;
 const MAX_DIRECTORY_ENTRIES: usize = 500;
+/// Domain of the private node-challenge digest: same traversal as `checkpoint_root`, different
+/// prefix, so it cannot be derived from any public root.
+const CHALLENGE_DIGEST_DOMAIN: &[u8] = b"hivedex:challenge-digest:v1";
+const CHALLENGE_RESPONSE_DOMAIN: &[u8] = b"hivedex:challenge:v1";
+/// Checkpoints whose challenge digest is kept.
+pub const CHALLENGE_DIGESTS_KEPT: usize = 3;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -313,6 +319,40 @@ impl Engine {
             checkpoint_root,
             op_count,
         })
+    }
+
+    /// Checkpoint blocks this node holds a private challenge digest for, ascending.
+    pub fn challenge_checkpoints(&self) -> Result<Vec<u64>, EngineError> {
+        let r = self.begin_read()?;
+        let t = r.open_table(CHALLENGE_DIGESTS)?;
+        t.iter()?
+            .map(|e| e.map(|(k, _)| k.value()).map_err(EngineError::from))
+            .collect()
+    }
+
+    /// Node challenge response for `operator` and `nonce` at `checkpoint_block`, or `None` when
+    /// this node holds no digest for that block. The digest itself is never returned.
+    pub fn challenge_response(
+        &self,
+        operator: &str,
+        nonce: &[u8; 32],
+        checkpoint_block: u64,
+    ) -> Result<Option<blake3::Hash>, EngineError> {
+        let r = self.begin_read()?;
+        let t = r.open_table(CHALLENGE_DIGESTS)?;
+        let Some(v) = t.get(checkpoint_block)? else {
+            return Ok(None);
+        };
+        let digest: [u8; 32] = v
+            .value()
+            .try_into()
+            .map_err(|_| EngineError::Storage("corrupt challenge digest".into()))?;
+        Ok(Some(challenge_response_hash(
+            operator,
+            nonce,
+            checkpoint_block,
+            &digest,
+        )))
     }
 
     pub fn get_state_root_at(&self, block_num: u64) -> Result<Option<String>, EngineError> {
@@ -1626,9 +1666,21 @@ impl Engine {
         }
 
         let checkpoint_root = if block.block_num.is_multiple_of(CHECKPOINT_INTERVAL) {
-            let cp = compute_checkpoint_root(&w, block.block_num)?;
+            let (cp, challenge_digest) = compute_checkpoint_hashes(&w, block.block_num)?;
             let mut meta = w.open_table(META)?;
             meta.insert("checkpoint_root", cp.as_bytes().as_slice())?;
+            // Non-consensus: private node-challenge digest, last CHALLENGE_DIGESTS_KEPT checkpoints.
+            let mut digests = w.open_table(CHALLENGE_DIGESTS)?;
+            digests.insert(block.block_num, challenge_digest.as_bytes().as_slice())?;
+            let excess = (digests.len()? as usize).saturating_sub(CHALLENGE_DIGESTS_KEPT);
+            let stale: Vec<u64> = digests
+                .iter()?
+                .take(excess)
+                .map(|e| e.map(|(k, _)| k.value()))
+                .collect::<Result<_, _>>()?;
+            for b in stale {
+                digests.remove(b)?;
+            }
             Some(cp.to_hex().to_string())
         } else {
             None
@@ -1684,6 +1736,7 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
         let _ = w.open_table(MARKET_STATS)?;
         let _ = w.open_table(NODES)?;
         let _ = w.open_table(SOLVERS)?;
+        let _ = w.open_table(CHALLENGE_DIGESTS)?;
 
         let existing_genesis = meta
             .get("genesis_block")?
@@ -4147,14 +4200,51 @@ fn apply_mutations(
     Ok(event_ids)
 }
 
-fn hash_framed(h: &mut blake3::Hasher, data: &[u8]) {
+trait HashSink {
+    fn update(&mut self, data: &[u8]);
+}
+
+impl HashSink for blake3::Hasher {
+    fn update(&mut self, data: &[u8]) {
+        blake3::Hasher::update(self, data);
+    }
+}
+
+/// Feeds the same bytes to the public `checkpoint_root` hasher and the private challenge-digest
+/// hasher, so one state traversal yields both. They differ only in their domain prefix.
+struct CheckpointHashers {
+    root: blake3::Hasher,
+    challenge: blake3::Hasher,
+}
+
+impl HashSink for CheckpointHashers {
+    fn update(&mut self, data: &[u8]) {
+        self.root.update(data);
+        self.challenge.update(data);
+    }
+}
+
+fn hash_framed(h: &mut impl HashSink, data: &[u8]) {
     h.update(&(data.len() as u64).to_be_bytes());
     h.update(data);
 }
 
+#[cfg(test)]
 fn compute_checkpoint_root(w: &WriteTransaction, block_num: u64) -> Result<blake3::Hash, EngineError> {
-    let mut h = blake3::Hasher::new();
-    hash_framed(&mut h, b"hivedex:checkpoint:v1");
+    Ok(compute_checkpoint_hashes(w, block_num)?.0)
+}
+
+/// `(checkpoint_root, private challenge digest)` over the same full-state traversal.
+fn compute_checkpoint_hashes(
+    w: &WriteTransaction,
+    block_num: u64,
+) -> Result<(blake3::Hash, blake3::Hash), EngineError> {
+    let mut h = CheckpointHashers {
+        root: blake3::Hasher::new(),
+        challenge: blake3::Hasher::new(),
+    };
+    hash_framed(&mut h.root, b"hivedex:checkpoint:v1");
+    hash_framed(&mut h.challenge, CHALLENGE_DIGEST_DOMAIN);
 
     macro_rules! hash_str_bytes {
         ($label:expr, $tbl:expr) => {{
@@ -4263,7 +4353,25 @@ fn compute_checkpoint_root(w: &WriteTransaction, block_num: u64) -> Result<blake
         hash_u64_pair_set!(b"pending_unstakes_by_unlock", PENDING_UNSTAKES_BY_UNLOCK);
     }
 
-    Ok(h.finalize())
+    Ok((h.root.finalize(), h.challenge.finalize()))
+}
+
+/// Node challenge response: `blake3(domain || operator || nonce || checkpoint_block || digest)`,
+/// every field length-framed. Binding the operator account means a node can only answer for the
+/// account it is configured for, and the private digest means it must hold the full state.
+pub fn challenge_response_hash(
+    operator: &str,
+    nonce: &[u8; 32],
+    checkpoint_block: u64,
+    digest: &[u8; 32],
+) -> blake3::Hash {
+    let mut h = blake3::Hasher::new();
+    hash_framed(&mut h, CHALLENGE_RESPONSE_DOMAIN);
+    hash_framed(&mut h, operator.as_bytes());
+    hash_framed(&mut h, nonce);
+    hash_framed(&mut h, &checkpoint_block.to_be_bytes());
+    hash_framed(&mut h, digest);
+    h.finalize()
 }
 
 // ---------------------------------------------------------------------------
@@ -4855,3 +4963,99 @@ fn execute_l1_delegate_vests(
 #[cfg(test)]
 #[path = "security_v2_tests.rs"]
 mod security_v2_tests;
+
+#[cfg(test)]
+mod challenge_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn empty_block(block_num: u64) -> HiveBlock {
+        HiveBlock {
+            block_num,
+            block_id: format!("{block_num:040x}"),
+            previous: format!("{:040x}", block_num - 1),
+            timestamp: "2026-12-15T06:00:00".into(),
+            witness: "w1".into(),
+            transactions: vec![],
+        }
+    }
+
+    #[test]
+    fn challenge_digest_is_private_per_checkpoint_and_bound_to_operator_nonce_block() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open(dir.path().join("c.redb"), 1).unwrap();
+        assert!(e.challenge_checkpoints().unwrap().is_empty());
+        let nonce = [5u8; 32];
+        assert!(e
+            .challenge_response("alice", &nonce, 1_000)
+            .unwrap()
+            .is_none());
+
+        let mut checkpoint_roots = BTreeMap::new();
+        for b in 1..=4_000 {
+            let s = e.apply_block(&empty_block(b)).unwrap();
+            if let Some(cp) = s.checkpoint_root {
+                checkpoint_roots.insert(b, cp);
+            }
+        }
+        // Only the last CHALLENGE_DIGESTS_KEPT checkpoints are kept.
+        assert_eq!(
+            e.challenge_checkpoints().unwrap(),
+            vec![2_000, 3_000, 4_000]
+        );
+        assert!(e
+            .challenge_response("alice", &nonce, 1_000)
+            .unwrap()
+            .is_none());
+        assert!(e
+            .challenge_response("alice", &nonce, 3_500)
+            .unwrap()
+            .is_none());
+
+        let r = |op: &str, n: &[u8; 32], b: u64| e.challenge_response(op, n, b).unwrap().unwrap();
+        let base = r("alice", &nonce, 4_000);
+        assert_eq!(base, r("alice", &nonce, 4_000), "deterministic");
+        assert_ne!(base, r("bob", &nonce, 4_000), "differs per operator");
+        assert_ne!(base, r("alice", &[6u8; 32], 4_000), "differs per nonce");
+        assert_ne!(base, r("alice", &nonce, 3_000), "differs per checkpoint");
+
+        // The digest shares checkpoint_root's traversal but not its value, and the response is
+        // not computable from the public checkpoint_root.
+        let r_tx = e.begin_read().unwrap();
+        let t = r_tx.open_table(CHALLENGE_DIGESTS).unwrap();
+        let digest: [u8; 32] = t.get(4_000).unwrap().unwrap().value().try_into().unwrap();
+        assert_ne!(hex::encode(digest), checkpoint_roots[&4_000]);
+        assert_eq!(
+            base,
+            challenge_response_hash("alice", &nonce, 4_000, &digest)
+        );
+        let mut public_root = [0u8; 32];
+        hex::decode_to_slice(&checkpoint_roots[&4_000], &mut public_root).unwrap();
+        assert_ne!(
+            base,
+            challenge_response_hash("alice", &nonce, 4_000, &public_root)
+        );
+    }
+
+    #[test]
+    fn challenge_digests_do_not_change_state_or_checkpoint_roots() {
+        // Same chain with and without the digest table populated: dropping every stored digest
+        // mid-run must not change any later state_root or checkpoint_root.
+        let run = |wipe: bool| {
+            let dir = tempdir().unwrap();
+            let e = Engine::open(dir.path().join("c.redb"), 1).unwrap();
+            let mut out = Vec::new();
+            for b in 1..=3_000 {
+                if wipe && b % 700 == 0 {
+                    let w = e.begin_write().unwrap();
+                    w.delete_table(CHALLENGE_DIGESTS).unwrap();
+                    w.commit().unwrap();
+                }
+                let s = e.apply_block(&empty_block(b)).unwrap();
+                out.push((s.state_root, s.checkpoint_root));
+            }
+            out
+        };
+        assert_eq!(run(false), run(true));
+    }
+}
