@@ -230,7 +230,7 @@
     "transfer",
     {
       "from": "bob",
-      "to": "null",
+      "to": "hive-swap-fees",
       "amount": "0.025 HBD",
       "memo": "hivedex:claim:1:25000:hive-swap-fees"
     }

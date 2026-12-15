@@ -128,7 +128,7 @@ test('all Keychain op builders emit canonical hardened HiveDEX v1 payloads', () 
     burnAsset: 'HBD',
     feeTo: 'hive-swap-fees',
   });
-  assert.equal(claim[1].to, 'null');
+  assert.equal(claim[1].to, 'hive-swap-fees');
   assert.equal(claim[1].amount, '0.025 HBD');
   assert.equal(claim[1].memo, 'hivedex:claim:42:25000:hive-swap-fees');
 

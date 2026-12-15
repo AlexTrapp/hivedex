@@ -511,8 +511,8 @@ export function buildOrderCancel(params: {
 }
 
 /**
- * Step 1 of zero-custody L1 order fill: burn max(0.010, 0.10% of l1Amount) HIVE/HBD to @null
- * to reserve the order for up to 60 blocks (clamped to order.expiry_block).
+ * Step 1 of zero-custody L1 order fill: send max(0.010, 0.10% of l1Amount) HIVE/HBD anti-griefing
+ * lock fee to `@hive-swap-fees` to reserve the order for up to 60 blocks (clamped to order.expiry_block).
  */
 export function buildOrderClaim(params: {
   buyer: string;
@@ -533,7 +533,7 @@ export function buildOrderClaim(params: {
   const memo = feeTo
     ? `hivedex:claim:${params.orderId}:${l1Amt.toString()}:${feeTo}`
     : `hivedex:claim:${params.orderId}:${l1Amt.toString()}`;
-  return makeTransfer(params.buyer, 'null', burnRaw, params.burnAsset ?? 'HIVE', memo);
+  return makeTransfer(params.buyer, HIVEDEX_TOKEN_CREATE_FEE_ACCOUNT, burnRaw, params.burnAsset ?? 'HIVE', memo);
 }
 
 /** Step 2 of zero-custody L1 order fill: send exact L1 HIVE/HBD directly to seller. */

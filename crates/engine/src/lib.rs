@@ -205,7 +205,7 @@ mod tests {
                         ),
                         l1_tr(
                             "bob",
-                            "null",
+                            TOKEN_CREATE_FEE_ACCOUNT,
                             compute_required_claim_burn(25_000).unwrap(),
                             L1Asset::Hbd,
                             "hivedex:claim:1:25000:hive-swap-fees",
@@ -804,26 +804,29 @@ mod tests {
             e.apply_block(&mk_block(bn, "w1", vec![])).unwrap();
         }
 
-        // 1. Underpaid claim burn (1 raw instead of 25 raw for 25_000 L1) -> rejected
-        // 2. Dust-stranding partial claim (48_000 leaves 2_000 < min_fill_l1=5_000) -> rejected
-        // 3. Valid claim (25_000 with burn=25) -> accepted, AND expires_block clamped to order.expiry_block (360, not 320+60=380)!
+        // 1. Underpaid claim fee (1 raw instead of 25 raw for 25_000 L1) -> rejected
+        // 2. Wrong recipient (@null instead of @hive-swap-fees) -> rejected
+        // 3. Dust-stranding partial claim (48_000 leaves 2_000 < min_fill_l1=5_000) -> rejected
+        // 4. Valid claim (25_000 with fee=25 to @hive-swap-fees) -> accepted, AND expires_block clamped to order.expiry_block (360, not 320+60=380)!
         e.apply_block(&mk_block(
             320,
             "w1",
             vec![HiveTransaction {
                 tx_id: "claims".into(),
                 operations: vec![
-                    l1_tr("bob", "null", 1, L1Asset::Hive, "hivedex:claim:1:25000"),
-                    l1_tr("bob", "null", 50, L1Asset::Hive, "hivedex:claim:1:48000"),
+                    l1_tr("bob", TOKEN_CREATE_FEE_ACCOUNT, 1, L1Asset::Hive, "hivedex:claim:1:25000"),
                     l1_tr("bob", "null", 25, L1Asset::Hive, "hivedex:claim:1:25000"),
+                    l1_tr("bob", TOKEN_CREATE_FEE_ACCOUNT, 50, L1Asset::Hive, "hivedex:claim:1:48000"),
+                    l1_tr("bob", TOKEN_CREATE_FEE_ACCOUNT, 25, L1Asset::Hive, "hivedex:claim:1:25000"),
                 ],
             }],
         ))
         .unwrap();
         let r = e.get_tx_results("claims").unwrap().unwrap();
-        assert!(!r[0].ok, "underpaid claim burn must fail");
-        assert!(!r[1].ok, "dust-stranding claim must fail");
-        assert!(r[2].ok, "valid claim must succeed");
+        assert!(!r[0].ok, "underpaid claim fee must fail");
+        assert!(!r[1].ok, "claim sent to @null must fail");
+        assert!(!r[2].ok, "dust-stranding claim must fail");
+        assert!(r[3].ok, "valid claim to @hive-swap-fees must succeed");
 
         let claims = e.list_active_claims(None, None, 50).unwrap();
         assert_eq!(claims.len(), 1);

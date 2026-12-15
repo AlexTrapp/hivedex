@@ -2713,10 +2713,10 @@ fn execute_l1_transfer(
             l1_amount,
             fee_to,
         }) => {
-            let required_burn = compute_required_claim_burn(l1_amount)?;
-            if tr.to != NULL_ACCOUNT || tr.amount_raw < required_burn {
+            let required_fee = compute_required_claim_burn(l1_amount)?;
+            if tr.to != TOKEN_CREATE_FEE_ACCOUNT || tr.amount_raw < required_fee {
                 return Err(EngineError::Rejected(
-                    "claim burn below required anti-griefing minimum".into(),
+                    "claim lock fee must be >= required anti-griefing minimum to @hive-swap-fees".into(),
                 ));
             }
             let mut order = read_order_w(w, order_id)?

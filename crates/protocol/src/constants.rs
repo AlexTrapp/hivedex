@@ -6,7 +6,7 @@ pub const PROTOCOL_VERSION: &str = "1.0.0";
 /// Hive's native burn account.
 pub const NULL_ACCOUNT: &str = "null";
 
-/// Anti-spam token symbol creation fee destination (`1.000 HIVE` via `hivedex:reserve:<SYMBOL>`).
+/// Anti-spam protocol fee destination (`1.000 HIVE` token reservation & `max(0.010, 0.10%)` order claim lock).
 pub const TOKEN_CREATE_FEE_ACCOUNT: &str = "hive-swap-fees";
 
 /// Native Hive/Steem L1 symbols permanently reserved so L2 tokens cannot impersonate them.
@@ -81,7 +81,7 @@ pub const MAX_OPEN_ORDERS_PER_ACCOUNT: u64 = 50;
 /// Deterministic cap on order/claim/unstake expirations processed per block (prevents same-block OOM spikes).
 pub const MAX_EXPIRIES_PER_BLOCK: usize = 500;
 
-/// Minimum anti-griefing L1 burn to claim an order: max(0.010 HIVE/HBD, 0.10% of l1_amount).
+/// Minimum anti-griefing L1 claim-lock fee to `TOKEN_CREATE_FEE_ACCOUNT`: max(0.010 HIVE/HBD, 0.10% of l1_amount).
 pub const MIN_CLAIM_BURN_RAW: u128 = 10;
 pub const CLAIM_BURN_BPS: u16 = 10;
 
