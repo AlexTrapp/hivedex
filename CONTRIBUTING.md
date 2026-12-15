@@ -56,6 +56,28 @@ New activation constants live in `crates/protocol/src/constants.rs` and must com
 
 ---
 
+## Releases & Deployment
+
+Releases follow [SemVer](https://semver.org) (`0.x`: a minor bump for consensus upgrades or other breaking changes, a patch bump otherwise).
+
+1. Bump `version` under `[workspace.package]` in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and merge to `main`.
+2. Tag that commit and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
+3. The **Release** workflow checks that the tag matches `Cargo.toml` and is on `main`, runs clippy and the tests, and publishes a GitHub Release.
+
+Pushing to `main` deploys nothing. Servers opt in to automatic deployment of the latest **non-prerelease** release with `deploy/hivedex-update.sh`, which runs every 10 minutes from a systemd user timer. It builds the release next to the running stack, restarts it, waits until every container is healthy and rolls back on failure. A failed release is not retried until `~/hivedex-deploy/failed-<tag>` is deleted. To install (from `~/hivedex`, with `.env`, `Caddyfile` and `mm-config/` in place):
+
+```bash
+mkdir -p ~/hivedex-deploy && echo 'HIVEDEX_COMPOSE_PROFILES=mm,buyback' > ~/hivedex-deploy/env  # profiles this server runs
+sudo loginctl enable-linger "$USER"
+mkdir -p ~/.config/systemd/user && cp deploy/hivedex-update.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now hivedex-update.timer
+cat ~/hivedex-deploy/status; journalctl --user -u hivedex-update
+```
+
+Consensus releases must be published well before their activation block so every operator upgrades in time.
+
+---
+
 ## Forking & Project Continuity
 
 HiveDEX V2 is intentionally designed so **no single person, server, or account is required for the protocol to survive**:
