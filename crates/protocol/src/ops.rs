@@ -179,8 +179,9 @@ pub enum ProtocolOp {
         #[serde(default)]
         fee_to: Option<AccountName>,
         /// Optional partner fee in basis points (`0..=75`, i.e. up to `0.75%`, for `1.00%` max total with the `0.25%` base fee).
+        /// `Some(0)` explicitly sets 0% partner fee; `None` with `fee_to` keeps backwards-compat default (`25` bps).
         #[serde(default)]
-        fee_bps: u16,
+        fee_bps: Option<u16>,
     },
     /// Cancel an unfilled `intent.sell` early and return escrowed tokens immediately.
     #[serde(rename = "intent.cancel")]

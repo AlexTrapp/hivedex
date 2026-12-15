@@ -16,6 +16,7 @@ const USED_NONCES: TableDefinition<&str, u64> = TableDefinition::new("used_nonce
 
 const KEY_NEXT_BID_ID: &str = "next_bid_id";
 const KEY_LAST_BUYBACK_UNIX: &str = "last_buyback_unix";
+const KEY_LAST_DIST_BLOCK: &str = "last_dist_block";
 
 /// A resting Limit Buy order (either operator Keychain-signed or strategy-generated).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +53,9 @@ pub struct TokenMarketState {
     /// Rolling recent fills (pruned to last 1 hour).
     #[serde(default)]
     pub recent_flows: Vec<FlowSample>,
+    /// Rolling 7-day `(ts_unix, total_delegated_vests)` snapshots to block 1-block flash HP delegation spikes.
+    #[serde(default)]
+    pub hp_vests_samples: Vec<(u64, u128)>,
 }
 
 /// Crash-safe embedded `redb` anti-double-pay ledger, Limit Buy book & isolated per-token MM state.
@@ -98,6 +102,64 @@ impl MmLedger {
         Ok(t.get(intent_id)?.is_some())
     }
 
+    /// Pre-commit an intent as pending BEFORE broadcasting native L1 HIVE (prevents double-pay on timeout/crash).
+    pub fn mark_intent_pending(&self, intent_id: u64, now_unix: u64) -> Result<()> {
+        let w = self.db.begin_write()?;
+        {
+            let mut t = w.open_table(PAID_INTENTS)?;
+            let val = format!("pending:{now_unix}");
+            t.insert(intent_id, val.as_str())?;
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Pre-commit a buyback claim as pending BEFORE broadcasting native L1 HIVE.
+    pub fn mark_buyback_claim_pending(&self, claim_id: u64, now_unix: u64) -> Result<()> {
+        let w = self.db.begin_write()?;
+        {
+            let mut t = w.open_table(PAID_BUYBACK_CLAIMS)?;
+            let val = format!("pending:{now_unix}");
+            t.insert(claim_id, val.as_str())?;
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    pub fn last_distribution_block(&self) -> Result<u64> {
+        let r = self.db.begin_read()?;
+        let t = r.open_table(META_U64)?;
+        Ok(t.get(KEY_LAST_DIST_BLOCK)?.map(|v| v.value()).unwrap_or(0))
+    }
+
+    pub fn set_last_distribution_block(&self, block_num: u64) -> Result<()> {
+        let w = self.db.begin_write()?;
+        {
+            let mut t = w.open_table(META_U64)?;
+            t.insert(KEY_LAST_DIST_BLOCK, block_num)?;
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    pub fn last_ask_reconcile_block(&self, token: &str) -> Result<u64> {
+        let r = self.db.begin_read()?;
+        let t = r.open_table(META_U64)?;
+        let key = format!("last_ask_reconcile:{token}");
+        Ok(t.get(key.as_str())?.map(|v| v.value()).unwrap_or(0))
+    }
+
+    pub fn set_last_ask_reconcile_block(&self, token: &str, block_num: u64) -> Result<()> {
+        let w = self.db.begin_write()?;
+        {
+            let mut t = w.open_table(META_U64)?;
+            let key = format!("last_ask_reconcile:{token}");
+            t.insert(key.as_str(), block_num)?;
+        }
+        w.commit()?;
+        Ok(())
+    }
+
     pub fn daily_spent_hive(&self, utc_date: &str) -> Result<u128> {
         let r = self.db.begin_read()?;
         let t = r.open_table(DAILY_SPENT_HIVE)?;
@@ -134,6 +196,7 @@ impl MmLedger {
             net_hive_spent_raw: 0,
             circuit_breaker_until_unix: 0,
             recent_flows: Vec::new(),
+            hp_vests_samples: Vec::new(),
         };
         self.save_token_state(token, &fresh)?;
         Ok(fresh)

@@ -544,7 +544,8 @@ impl HiveBroadcaster {
             .await
     }
 
-    /// Fetch authorized `STM...` public keys (`posting.key_auths` and `active.key_auths`) for `account`.
+    /// Fetch authorized `STM...` public keys from `active.key_auths` ONLY whose individual weight
+    /// meets or exceeds `active.weight_threshold` (never accepts `posting` keys or below-threshold multisig keys).
     pub async fn get_account_authorized_pubkeys(&self, account: &str) -> Result<Vec<String>> {
         let accounts: Vec<Value> = self
             .call("condenser_api.get_accounts", json!([[account]]))
@@ -553,13 +554,20 @@ impl HiveBroadcaster {
             bail!("Hive account @{account} not found");
         };
         let mut keys = Vec::new();
-        for role in ["posting", "active"] {
-            if let Some(arr) = acct
-                .get(role)
-                .and_then(|r| r.get("key_auths"))
-                .and_then(|k| k.as_array())
-            {
-                for pair in arr {
+        let Some(active) = acct.get("active") else {
+            return Ok(keys);
+        };
+        let threshold = active
+            .get("weight_threshold")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1);
+        if threshold == 0 {
+            return Ok(keys);
+        }
+        if let Some(arr) = active.get("key_auths").and_then(|k| k.as_array()) {
+            for pair in arr {
+                let weight = pair.get(1).and_then(|v| v.as_u64()).unwrap_or(0);
+                if weight >= threshold {
                     if let Some(k) = pair.get(0).and_then(|v| v.as_str()) {
                         keys.push(k.to_string());
                     }
@@ -604,6 +612,33 @@ impl HiveBroadcaster {
         let price: f64 = ask_str.parse().context("invalid lowest_ask")?;
         if !price.is_finite() || price <= 0.0 {
             bail!("non-positive lowest_ask: {ask_str}");
+        }
+        Ok(price)
+    }
+
+    /// Fetch Hive witness median price feed (`HBD per 1 HIVE`) for internal market sanity checks.
+    pub async fn get_l1_median_feed_hbd_per_hive(&self) -> Result<f64> {
+        let feed: Value = self
+            .call("condenser_api.get_current_median_history_price", json!([]))
+            .await?;
+        let base_str = feed
+            .get("base")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("median feed missing base"))?;
+        let quote_str = feed
+            .get("quote")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("median feed missing quote"))?;
+        let (base_raw, _) = hivedex_protocol::parse_hive_l1_amount(base_str)
+            .map_err(|e| anyhow!("invalid feed base {base_str}: {e}"))?;
+        let (quote_raw, _) = hivedex_protocol::parse_hive_l1_amount(quote_str)
+            .map_err(|e| anyhow!("invalid feed quote {quote_str}: {e}"))?;
+        if base_raw == 0 || quote_raw == 0 {
+            bail!("zero witness median feed");
+        }
+        let price = (base_raw as f64) / (quote_raw as f64);
+        if !price.is_finite() || price <= 0.0 {
+            bail!("non-finite witness median feed");
         }
         Ok(price)
     }

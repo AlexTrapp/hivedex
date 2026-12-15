@@ -5,7 +5,7 @@ use std::sync::RwLock;
 
 use hivedex_protocol::*;
 use redb::{Database, ReadableTable, ReadableTableMetadata, WriteTransaction};
-use ruint::aliases::U256;
+use ruint::aliases::{U256, U512};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -13,6 +13,11 @@ use crate::state::*;
 use crate::store::*;
 
 const MAX_EVENT_SCAN: usize = 2_000;
+const MAX_HISTORY_SCAN: usize = 2_000;
+const MAX_L1_EXPLORER_EVENTS_PER_BLOCK: usize = 64;
+const MAX_PRUNE_PER_BLOCK: usize = 2_000;
+const MIN_CANDLE_PRICE_HIVE_RAW: u128 = 1_000; // 1.000 HIVE minimum trade size to move candle OHLC / TWAP
+const HP_DELEGATEE_SELF_ENFORCE_BLOCK: u64 = 112_550_500;
 const MAX_ERROR_LEN: usize = 128;
 const DIR_UPDATE_COOLDOWN_BLOCKS: u64 = 20;
 const MAX_DIRECTORY_ENTRIES: usize = 500;
@@ -389,7 +394,7 @@ impl Engine {
         };
         let acc = parse_u256_str(&hp.acc_tokens_per_vest)?;
         let debt = parse_u256_str(&rec.reward_debt)?;
-        let entitled = (U256::from(rec.delegated_vests) * acc) / U256::from(REWARD_ACC_SCALE);
+        let entitled = mul_div_floor_u512(rec.delegated_vests, acc, REWARD_ACC_SCALE)?;
         let newly_earned = u128::try_from(entitled.saturating_sub(debt)).unwrap_or(0);
         let claimable_now = rec.pending_claimable.saturating_add(newly_earned);
 
@@ -440,6 +445,18 @@ impl Engine {
         let r = self.begin_read()?;
         let tok_tbl = r.open_table(TOKENS)?;
         let sr_tbl = r.open_table(STAKE_REWARD_ACCOUNTS)?;
+        // Also include tokens where the user unstaked 100% yet still has `pending_claimable > 0`.
+        let acct_suffix = format!(":{account}");
+        for entry in sr_tbl.iter()? {
+            let (k, v) = entry?;
+            if let Some(sym) = k.value().strip_suffix(&acct_suffix) {
+                if let Ok(rec) = serde_json::from_slice::<StakeRewardAccountRecord>(v.value()) {
+                    if rec.pending_claimable > 0 {
+                        syms.insert(sym.to_string());
+                    }
+                }
+            }
+        }
         let mut out = BTreeMap::new();
         for sym in syms {
             let Some(tv) = tok_tbl.get(sym.as_str())? else {
@@ -466,7 +483,7 @@ impl Engine {
                 None => U256::ZERO,
             };
             let pend = rec.map(|r_rec| r_rec.pending_claimable).unwrap_or(0);
-            let entitled = (U256::from(owned) * acc) / U256::from(REWARD_ACC_SCALE);
+            let entitled = mul_div_floor_u512(owned, acc, REWARD_ACC_SCALE)?;
             let claimable = pend.saturating_add(u128::try_from(entitled.saturating_sub(debt)).unwrap_or(0));
             if claimable > 0 {
                 out.insert(sym, claimable);
@@ -603,7 +620,36 @@ impl Engine {
         let r = self.begin_read()?;
         let t = r.open_table(ORDERS)?;
         let mut out = Vec::new();
-        for entry in t.iter()?.rev() {
+        if status == Some(OrderStatus::Open) {
+            // O(open) indexed lookup sorted by cheapest unit price ascending (prevents Sybil newest-ID pagination eclipse).
+            let idx = r.open_table(OPEN_ORDERS_BY_EXPIRY)?;
+            for entry in idx.iter()? {
+                let (k, _) = entry?;
+                let oid = k.value().1;
+                let Some(v) = t.get(oid)? else {
+                    continue;
+                };
+                let o: OrderRecord = serde_json::from_slice(v.value())
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                if o.status != OrderStatus::Open {
+                    continue;
+                }
+                if let Some(tok) = token {
+                    if o.token != tok {
+                        continue;
+                    }
+                }
+                out.push(o);
+            }
+            out.sort_by(|a, b| {
+                let lhs = U256::from(a.want_hive).saturating_mul(U256::from(b.sell_total));
+                let rhs = U256::from(b.want_hive).saturating_mul(U256::from(a.sell_total));
+                lhs.cmp(&rhs).then_with(|| a.order_id.cmp(&b.order_id))
+            });
+            out.truncate(limit);
+            return Ok(out);
+        }
+        for entry in t.iter()?.rev().take(MAX_HISTORY_SCAN) {
             let (_, v) = entry?;
             let o: OrderRecord =
                 serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
@@ -632,9 +678,14 @@ impl Engine {
     ) -> Result<Vec<ClaimRecord>, EngineError> {
         let r = self.begin_read()?;
         let t = r.open_table(CLAIMS)?;
+        let idx = r.open_table(ACTIVE_CLAIMS_BY_EXPIRY)?;
         let mut out = Vec::new();
-        for entry in t.iter()?.rev() {
-            let (_, v) = entry?;
+        for entry in idx.iter()? {
+            let (k, _) = entry?;
+            let cid = k.value().1;
+            let Some(v) = t.get(cid)? else {
+                continue;
+            };
             let c: ClaimRecord =
                 serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
             if c.status != ClaimStatus::Active {
@@ -665,7 +716,42 @@ impl Engine {
         let t = r.open_table(INTENTS)?;
         let mut out = Vec::new();
         let cap = limit.clamp(1, 200);
-        for entry in t.iter()?.rev() {
+        if status == Some(IntentStatus::Open) {
+            let idx = r.open_table(OPEN_INTENTS_BY_EXPIRY)?;
+            for entry in idx.iter()? {
+                let (k, _) = entry?;
+                let iid = k.value().1;
+                let Some(v) = t.get(iid)? else {
+                    continue;
+                };
+                let rec: IntentRecord = serde_json::from_slice(v.value())
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                if rec.status != IntentStatus::Open {
+                    continue;
+                }
+                if let Some(tok) = token {
+                    if rec.token != tok {
+                        continue;
+                    }
+                }
+                if let Some(s) = seller {
+                    if rec.seller != s {
+                        continue;
+                    }
+                }
+                if let Some(sv) = solver {
+                    if rec.solver != sv {
+                        continue;
+                    }
+                }
+                out.push(rec);
+                if out.len() >= cap {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        for entry in t.iter()?.rev().take(MAX_HISTORY_SCAN) {
             let (_, v) = entry?;
             let rec: IntentRecord =
                 serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
@@ -744,8 +830,13 @@ impl Engine {
             symbols.push(tok.symbol);
         }
 
-        for entry in orders_tbl.iter()? {
-            let (_, v) = entry?;
+        let open_orders_idx = r.open_table(OPEN_ORDERS_BY_EXPIRY)?;
+        for entry in open_orders_idx.iter()? {
+            let (k, _) = entry?;
+            let oid = k.value().1;
+            let Some(v) = orders_tbl.get(oid)? else {
+                continue;
+            };
             let o: OrderRecord = serde_json::from_slice(v.value())
                 .map_err(|e| EngineError::Storage(e.to_string()))?;
             if o.status != OrderStatus::Open || o.sell_available == 0 || o.sell_total == 0 {
@@ -759,10 +850,10 @@ impl Engine {
             } else {
                 0.0
             };
-            let rem_hive = o
-                .sell_available
-                .saturating_mul(o.want_hive)
-                / o.sell_total;
+            let rem_hive_u256 = U256::from(o.sell_available)
+                .saturating_mul(U256::from(o.want_hive))
+                / U256::from(o.sell_total);
+            let rem_hive = u128::try_from(rem_hive_u256).unwrap_or(u128::MAX);
             let slot = ask_by_sym.entry(o.token).or_insert((None, 0, 0));
             if unit_price > 0.0 {
                 slot.0 = Some(match slot.0 {
@@ -1065,6 +1156,7 @@ impl Engine {
         }
 
         // 2. Execute transactions & operations in canonical Hive block order.
+        let mut l1_explorer_events_in_block: usize = 0;
         for tx in &block.transactions {
             let mut tx_results = Vec::new();
 
@@ -1077,7 +1169,7 @@ impl Engine {
                     if tr.to == CLAIM_FEE_ACCOUNT && tr.memo.starts_with("hiveswap:l1_fee") {
                         let is_mr = tr.memo.contains("multiroute");
                         tx_l1_fee = Some((tr.amount_raw, tr.asset, is_mr));
-                    } else if tr.memo.starts_with("hivedex:claim:") {
+                    } else if tr.to == CLAIM_FEE_ACCOUNT && tr.memo.starts_with("hivedex:claim:") {
                         tx_has_hivedex_claim = true;
                     }
                 }
@@ -1262,7 +1354,10 @@ impl Engine {
                         const HIVESWAP_ORDERID_MASK: u32 = 0xFFFF_0000;
                         const HIVESWAP_ORDERID_PREFIX: u32 = 0x4853_0000;
                         let is_hiveswap_tagged = (lo.orderid & HIVESWAP_ORDERID_MASK) == HIVESWAP_ORDERID_PREFIX;
-                        if tx_l1_fee.is_some() || tx_has_hivedex_claim || is_hiveswap_tagged {
+                        if (tx_l1_fee.is_some() || tx_has_hivedex_claim || is_hiveswap_tagged)
+                            && l1_explorer_events_in_block < MAX_L1_EXPLORER_EVENTS_PER_BLOCK
+                        {
+                            l1_explorer_events_in_block += 1;
                             let kind = if lo.fill_or_kill {
                                 "l1.swap".to_string()
                             } else {
@@ -1276,7 +1371,7 @@ impl Engine {
                                 L1Asset::Hive => "HIVE",
                                 L1Asset::Hbd => "HBD",
                             };
-                            let (fee_amount, fee_asset, multiroute) = match tx_l1_fee {
+                            let (fee_amount, fee_asset, multiroute) = match tx_l1_fee.take() {
                                 Some((amt, asset, mr)) => (
                                     amt.to_string(),
                                     match asset {
@@ -1323,7 +1418,10 @@ impl Engine {
                     HiveOperation::LimitOrderCancel(lc) => {
                         const HIVESWAP_ORDERID_MASK: u32 = 0xFFFF_0000;
                         const HIVESWAP_ORDERID_PREFIX: u32 = 0x4853_0000;
-                        if (lc.orderid & HIVESWAP_ORDERID_MASK) == HIVESWAP_ORDERID_PREFIX {
+                        if (lc.orderid & HIVESWAP_ORDERID_MASK) == HIVESWAP_ORDERID_PREFIX
+                            && l1_explorer_events_in_block < MAX_L1_EXPLORER_EVENTS_PER_BLOCK
+                        {
+                            l1_explorer_events_in_block += 1;
                             let kind = "l1.limit_cancel".to_string();
                             let details = serde_json::json!({
                                 "owner": lc.owner,
@@ -1719,7 +1817,7 @@ fn prune_old_history(
     let stale_events: Vec<(u64, u64)> = {
         let idx = w.open_table(EVENTS_BY_BLOCK)?;
         idx.range(..=(cutoff, u64::MAX))?
-            .take(MAX_EXPIRIES_PER_BLOCK)
+            .take(MAX_PRUNE_PER_BLOCK)
             .map(|e| e.map(|(k, _)| k.value()))
             .collect::<Result<_, _>>()?
     };
@@ -1735,7 +1833,7 @@ fn prune_old_history(
     let stale_txs: Vec<(u64, String)> = {
         let idx = w.open_table(TX_RESULTS_BY_BLOCK)?;
         idx.range(..=(cutoff, "\u{10ffff}"))?
-            .take(MAX_EXPIRIES_PER_BLOCK)
+            .take(MAX_PRUNE_PER_BLOCK)
             .map(|e| e.map(|(k, _)| (k.value().0, k.value().1.to_string())))
             .collect::<Result<_, _>>()?
     };
@@ -1796,6 +1894,8 @@ fn record_market_trade(
     if !price_hive.is_finite() || price_hive <= 0.0 {
         return Ok(());
     }
+    // Require >= 1.000 HIVE trade value to move candle OHLC/close & TWAP (prevents 1-raw-unit dust oracle spikes).
+    let updates_price = trade.hive_amount >= MIN_CANDLE_PRICE_HIVE_RAW;
 
     let mut c_tbl = w.open_table(CANDLES)?;
     let mut c_idx = w.open_table(CANDLES_BY_BUCKET)?;
@@ -1812,29 +1912,36 @@ fn record_market_trade(
         };
         let updated = match existing {
             Some(mut c) => {
-                if price_hive > c.high {
-                    c.high = price_hive;
+                if updates_price {
+                    if price_hive > c.high {
+                        c.high = price_hive;
+                    }
+                    if price_hive < c.low {
+                        c.low = price_hive;
+                    }
+                    c.close = price_hive;
                 }
-                if price_hive < c.low {
-                    c.low = price_hive;
-                }
-                c.close = price_hive;
                 c.volume_token = c.volume_token.saturating_add(trade.token_amount);
                 c.volume_hive = c.volume_hive.saturating_add(trade.hive_amount);
                 c.trades = c.trades.saturating_add(1);
                 c
             }
-            None => CandleRecord {
-                bucket_block: bucket,
-                timestamp: timestamp.to_string(),
-                open: price_hive,
-                high: price_hive,
-                low: price_hive,
-                close: price_hive,
-                volume_token: trade.token_amount,
-                volume_hive: trade.hive_amount,
-                trades: 1,
-            },
+            None => {
+                if !updates_price {
+                    continue;
+                }
+                CandleRecord {
+                    bucket_block: bucket,
+                    timestamp: timestamp.to_string(),
+                    open: price_hive,
+                    high: price_hive,
+                    low: price_hive,
+                    close: price_hive,
+                    volume_token: trade.token_amount,
+                    volume_hive: trade.hive_amount,
+                    trades: 1,
+                }
+            }
         };
         let bytes = serde_json::to_vec(&updated).map_err(|e| EngineError::Storage(e.to_string()))?;
         c_tbl.insert((trade.symbol.as_str(), iv_str, bucket), bytes.as_slice())?;
@@ -1850,7 +1957,9 @@ fn record_market_trade(
             ..Default::default()
         },
     };
-    st.last_price_hive = price_hive;
+    if updates_price || st.last_price_hive <= 0.0 {
+        st.last_price_hive = price_hive;
+    }
     st.last_trade_block = block_num;
     st.total_volume_token = st.total_volume_token.saturating_add(trade.token_amount);
     st.total_volume_hive = st.total_volume_hive.saturating_add(trade.hive_amount);
@@ -1920,6 +2029,11 @@ fn execute_protocol_op(
                 }
                 if cfg.delegatee.as_str() == NULL_ACCOUNT {
                     return Err(EngineError::Rejected("hp_launch delegatee cannot be @null".into()));
+                }
+                if block_num >= HP_DELEGATEE_SELF_ENFORCE_BLOCK && cfg.delegatee.as_str() != sender {
+                    return Err(EngineError::Rejected(
+                        "hp_launch delegatee must match the token creator account".into(),
+                    ));
                 }
                 if !(MIN_HP_LAUNCH_DURATION_BLOCKS..=MAX_HP_LAUNCH_DURATION_BLOCKS)
                     .contains(&cfg.duration_blocks)
@@ -2049,16 +2163,19 @@ fn execute_protocol_op(
             });
             let acc = parse_u256_str(&hp.acc_tokens_per_vest)?;
             let debt = parse_u256_str(&del_rec.reward_debt)?;
-            let entitled = (U256::from(del_rec.delegated_vests) * acc) / U256::from(REWARD_ACC_SCALE);
+            let entitled = mul_div_floor_u512(del_rec.delegated_vests, acc, REWARD_ACC_SCALE)?;
             let newly_earned = u128::try_from(entitled.saturating_sub(debt))
                 .map_err(|_| ProtocolError::Overflow)?;
             let total_payout = del_rec
                 .pending_claimable
                 .checked_add(newly_earned)
                 .ok_or(ProtocolError::Overflow)?;
-            // Cap strictly at remaining unminted launch supply as an extra safety invariant
-            let rem_launch = hp.launch_supply.saturating_sub(hp.claimed_total);
-            let payout = total_payout.min(rem_launch);
+            // Cap strictly at remaining emitted (and launch) supply as an extra safety invariant
+            let rem_emitted = hp
+                .total_emitted
+                .min(hp.launch_supply)
+                .saturating_sub(hp.claimed_total);
+            let payout = total_payout.min(rem_emitted);
             if payout == 0 {
                 return Err(EngineError::Rejected("no claimable HP-launch rewards yet".into()));
             }
@@ -2136,6 +2253,11 @@ fn execute_protocol_op(
             let prev_acc = parse_u256_str(&tok.stake_rewards.acc_reward_per_share)?;
             let delta = (U256::from(*amount) * U256::from(REWARD_ACC_SCALE))
                 / U256::from(tok.stake_rewards.total_owned_stake);
+            if delta.is_zero() {
+                return Err(EngineError::Rejected(
+                    "distribution amount too small for current total_owned_stake".into(),
+                ));
+            }
             let next_acc = prev_acc.checked_add(delta).ok_or(ProtocolError::Overflow)?;
             tok.stake_rewards.acc_reward_per_share = next_acc.to_string();
             tok.stake_rewards.total_distributed = tok
@@ -2172,7 +2294,7 @@ fn execute_protocol_op(
             });
             let acc = parse_u256_str(&tok.stake_rewards.acc_reward_per_share)?;
             let debt = parse_u256_str(&sr_rec.reward_debt)?;
-            let entitled = (U256::from(owned) * acc) / U256::from(REWARD_ACC_SCALE);
+            let entitled = mul_div_floor_u512(owned, acc, REWARD_ACC_SCALE)?;
             let newly_earned = u128::try_from(entitled.saturating_sub(debt))
                 .map_err(|_| ProtocolError::Overflow)?;
             let rem_pool = tok
@@ -2489,6 +2611,9 @@ fn execute_protocol_op(
             if rec.status != UnstakeStatus::Pending || rec.kind != UnstakeKind::Unstake {
                 return Err(EngineError::Rejected("unstake is not cancellable".into()));
             }
+            if block_num >= rec.unlock_block {
+                return Err(EngineError::Rejected("unstake has already matured".into()));
+            }
             rec.status = UnstakeStatus::Cancelled;
             let amt = rec.amount;
             let sym = rec.symbol.clone();
@@ -2764,7 +2889,8 @@ fn execute_protocol_op(
                     "intent requires sell_amount > 0 and min_hive >= 0.100 HIVE".into(),
                 ));
             }
-            if *fee_bps > MAX_PARTNER_FEE_BPS {
+            let raw_fee_bps = fee_bps.unwrap_or(0);
+            if raw_fee_bps > MAX_PARTNER_FEE_BPS {
                 return Err(EngineError::Rejected(format!(
                     "partner fee_bps exceeds maximum {MAX_PARTNER_FEE_BPS} bps (0.75%)"
                 )));
@@ -2810,10 +2936,11 @@ fn execute_protocol_op(
                     None
                 }
             });
-            let eff_fee_bps = if valid_fee_to.is_some() {
-                if *fee_bps > 0 { *fee_bps } else { PROTOCOL_TRADE_FEE_BPS }
-            } else {
-                0
+            let (valid_fee_to, eff_fee_bps) = match (valid_fee_to, *fee_bps) {
+                (Some(_), Some(0)) => (None, 0),
+                (Some(acct), Some(bps)) => (Some(acct), bps),
+                (Some(acct), None) => (Some(acct), PROTOCOL_TRADE_FEE_BPS),
+                (None, _) => (None, 0),
             };
 
             let intent_id = read_meta_u64_w(w, "next_intent_id")?;
@@ -2861,6 +2988,11 @@ fn execute_protocol_op(
             }
             if intent.status != IntentStatus::Open {
                 return Err(EngineError::Rejected("intent is not open".into()));
+            }
+            if block_num < intent.expiry_block {
+                return Err(EngineError::Rejected(
+                    "open sell intent cannot be cancelled before expiry_block".into(),
+                ));
             }
             let refund = intent.sell_amount;
             let token = intent.token.clone();
@@ -2977,10 +3109,17 @@ fn execute_directory_op(
                     ))
                 }
             };
+            if rec.last_heartbeat_block.is_some()
+                && block_num < rec.updated_block.saturating_add(DIR_UPDATE_COOLDOWN_BLOCKS)
+            {
+                return Err(EngineError::Rejected(
+                    "node.heartbeat cooldown: wait 20 blocks between heartbeats".into(),
+                ));
+            }
             if let Some(prev_hb) = rec.last_heartbeat_block {
-                if block_num < prev_hb.saturating_add(DIR_UPDATE_COOLDOWN_BLOCKS) {
+                if *hb_block <= prev_hb {
                     return Err(EngineError::Rejected(
-                        "node.heartbeat cooldown: wait 20 blocks between heartbeats".into(),
+                        "heartbeat block must advance past previous heartbeat".into(),
                     ));
                 }
             }
@@ -3198,11 +3337,13 @@ fn execute_l1_transfer(
             if tr.amount_raw < min_req {
                 return Err(EngineError::Rejected("insufficient HIVE claim-lock fee".into()));
             }
-            let max_rem_hive = order
-                .sell_available
-                .checked_mul(order.want_hive)
-                .map(|p| p / order.sell_total)
-                .unwrap_or(0);
+            let max_rem_hive_u256 = floor_div(
+                U256::from(order.sell_available)
+                    .checked_mul(U256::from(order.want_hive))
+                    .ok_or(ProtocolError::Overflow)?,
+                U256::from(order.sell_total),
+            )?;
+            let max_rem_hive = u128::try_from(max_rem_hive_u256).unwrap_or(u128::MAX);
             if hive_amount == 0 || hive_amount > max_rem_hive {
                 return Err(EngineError::Rejected("hive_amount exceeds remaining order".into()));
             }
@@ -3210,7 +3351,13 @@ fn execute_l1_transfer(
                 return Err(EngineError::Rejected("hive_amount below order min_fill_hive".into()));
             }
 
-            let tok_amt = compute_order_token_amount(hive_amount, order.sell_total, order.want_hive)?;
+            // On a full-sweep claim (`hive_amount == max_rem_hive`), allocate all remaining `sell_available`
+            // so rounding dust never leaves an unclaimable zombie order open.
+            let tok_amt = if hive_amount == max_rem_hive {
+                order.sell_available
+            } else {
+                compute_order_token_amount(hive_amount, order.sell_total, order.want_hive)?
+            };
             if tok_amt == 0 || tok_amt > order.sell_available {
                 return Err(EngineError::Rejected("invalid claim token amount".into()));
             }
@@ -3280,7 +3427,7 @@ fn execute_l1_transfer(
         L1MemoAction::FillClaim { claim_id } => {
             let mut claim = read_claim_w(w, claim_id)?
                 .ok_or_else(|| EngineError::Rejected("claim not found".into()))?;
-            if claim.status != ClaimStatus::Active || block_num > claim.expires_block {
+            if claim.status != ClaimStatus::Active || block_num >= claim.expires_block {
                 return Err(EngineError::Rejected("claim is not active".into()));
             }
             if tr.from != claim.buyer
@@ -3304,9 +3451,12 @@ fn execute_l1_transfer(
 
             // Base 0.25% protocol fee ALWAYS routes to `CLAIM_FEE_ACCOUNT` (`@hive-swap-fees`),
             // plus optional partner fee up to 0.75% (`75 bps`, 1.00% max total).
-            let protocol_fee = compute_bps_floor(tok_amt, PROTOCOL_TRADE_FEE_BPS)?;
+            // Use ceiling division capped strictly below `tok_amt` so `< 400` raw trades cannot evade fees.
+            let raw_protocol_fee = compute_bps_ceil(tok_amt, PROTOCOL_TRADE_FEE_BPS)?;
+            let protocol_fee = raw_protocol_fee.min(tok_amt.saturating_sub(1));
+            let rem_after_proto = tok_amt.saturating_sub(protocol_fee);
             let partner_fee = if fee_to.is_some() && partner_bps > 0 {
-                compute_bps_floor(tok_amt, partner_bps)?
+                compute_bps_ceil(tok_amt, partner_bps)?.min(rem_after_proto.saturating_sub(1))
             } else {
                 0
             };
@@ -3377,7 +3527,7 @@ fn execute_l1_transfer(
         L1MemoAction::FillIntent { intent_id } => {
             let mut intent = read_intent_w(w, intent_id)?
                 .ok_or_else(|| EngineError::Rejected("intent not found".into()))?;
-            if intent.status != IntentStatus::Open || block_num > intent.expiry_block {
+            if intent.status != IntentStatus::Open || block_num >= intent.expiry_block {
                 return Err(EngineError::Rejected("intent is not open".into()));
             }
             if tr.from != intent.solver
@@ -3408,9 +3558,11 @@ fn execute_l1_transfer(
             m.account_open_intents
                 .insert(mkt_key, open_mkt.saturating_sub(1));
 
-            let protocol_fee = compute_bps_floor(sell_amt, PROTOCOL_TRADE_FEE_BPS)?;
+            let raw_protocol_fee = compute_bps_ceil(sell_amt, PROTOCOL_TRADE_FEE_BPS)?;
+            let protocol_fee = raw_protocol_fee.min(sell_amt.saturating_sub(1));
+            let rem_after_proto = sell_amt.saturating_sub(protocol_fee);
             let partner_fee = if fee_to.is_some() && partner_bps > 0 {
-                compute_bps_floor(sell_amt, partner_bps)?
+                compute_bps_ceil(sell_amt, partner_bps)?.min(rem_after_proto.saturating_sub(1))
             } else {
                 0
             };
@@ -4060,6 +4212,44 @@ fn parse_u256_str(s: &str) -> Result<U256, EngineError> {
     U256::from_str_radix(s, 10).map_err(|_| EngineError::Storage(format!("corrupt U256: {s}")))
 }
 
+fn u512_to_u256(v: U512) -> Result<U256, ProtocolError> {
+    let limbs = v.as_limbs();
+    if limbs[4] != 0 || limbs[5] != 0 || limbs[6] != 0 || limbs[7] != 0 {
+        return Err(ProtocolError::Overflow);
+    }
+    Ok(U256::from_limbs([limbs[0], limbs[1], limbs[2], limbs[3]]))
+}
+
+/// Overflow-safe `floor((shares * acc) / scale)` computed in `U512`.
+fn mul_div_floor_u512(shares: u128, acc: U256, scale: u128) -> Result<U256, ProtocolError> {
+    if scale == 0 {
+        return Err(ProtocolError::DivisionByZero);
+    }
+    if shares == 0 || acc.is_zero() {
+        return Ok(U256::ZERO);
+    }
+    let prod = U512::from(shares) * U512::from(acc);
+    let q = prod / U512::from(scale);
+    u512_to_u256(q)
+}
+
+/// Overflow-safe `ceil((shares * acc) / scale)` computed in `U512`.
+/// Used for `reward_debt` on share updates so joining/increasing stake never gains a fractional overhang.
+fn mul_div_ceil_u512(shares: u128, acc: U256, scale: u128) -> Result<U256, ProtocolError> {
+    if scale == 0 {
+        return Err(ProtocolError::DivisionByZero);
+    }
+    if shares == 0 || acc.is_zero() {
+        return Ok(U256::ZERO);
+    }
+    let prod = U512::from(shares) * U512::from(acc);
+    let den = U512::from(scale);
+    let q = prod / den;
+    let r = prod % den;
+    let out = if r.is_zero() { q } else { q + U512::from(1u8) };
+    u512_to_u256(out)
+}
+
 /// Advance an HP Delegation Fair Launch accumulator up to `block_num` in O(1) pure `U256` math.
 /// Idle blocks while `total_delegated_vests == 0` do not consume `active_blocks_elapsed`, so 100%
 /// of `launch_supply` flows strictly to real delegators with zero wasted supply.
@@ -4207,14 +4397,15 @@ fn adjust_owned_stake_for_rewards(
     };
     let acc = parse_u256_str(&tok.stake_rewards.acc_reward_per_share)?;
     let debt = parse_u256_str(&rec.reward_debt)?;
-    let entitled = (U256::from(old_owned) * acc) / U256::from(REWARD_ACC_SCALE);
+    let entitled = mul_div_floor_u512(old_owned, acc, REWARD_ACC_SCALE)?;
     let newly_earned =
         u128::try_from(entitled.saturating_sub(debt)).map_err(|_| ProtocolError::Overflow)?;
     rec.pending_claimable = rec
         .pending_claimable
         .checked_add(newly_earned)
         .ok_or(ProtocolError::Overflow)?;
-    let new_debt = (U256::from(new_owned) * acc) / U256::from(REWARD_ACC_SCALE);
+    // Round new reward_debt UP so joining/increasing stake never acquires an unearned fractional overhang.
+    let new_debt = mul_div_ceil_u512(new_owned, acc, REWARD_ACC_SCALE)?;
     rec.reward_debt = new_debt.to_string();
 
     tok.stake_rewards.total_owned_stake = tok
@@ -4276,7 +4467,7 @@ fn execute_l1_delegate_vests(
 
         let acc = parse_u256_str(&hp.acc_tokens_per_vest)?;
         let old_debt = parse_u256_str(&rec.reward_debt)?;
-        let entitled = (U256::from(old_vests) * acc) / U256::from(REWARD_ACC_SCALE);
+        let entitled = mul_div_floor_u512(old_vests, acc, REWARD_ACC_SCALE)?;
         let earned =
             u128::try_from(entitled.saturating_sub(old_debt)).map_err(|_| ProtocolError::Overflow)?;
         rec.pending_claimable = rec
@@ -4290,7 +4481,8 @@ fn execute_l1_delegate_vests(
             .checked_add(new_vests)
             .ok_or(ProtocolError::Overflow)?;
         rec.delegated_vests = new_vests;
-        let new_debt = (U256::from(new_vests) * acc) / U256::from(REWARD_ACC_SCALE);
+        // Round new reward_debt UP so delegation updates never gain an unearned fractional overhang.
+        let new_debt = mul_div_ceil_u512(new_vests, acc, REWARD_ACC_SCALE)?;
         rec.reward_debt = new_debt.to_string();
 
         tok.hp_launch = Some(hp);

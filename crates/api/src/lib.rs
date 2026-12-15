@@ -110,28 +110,44 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn ws_upgrade(ws: WebSocketUpgrade, State(st): State<AppState>) -> Response {
-    let current = st.ws_clients.load(Ordering::Relaxed);
-    if current >= MAX_WS_CLIENTS {
-        return api_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "WS_CAPACITY",
-            "websocket subscriber limit reached",
-        );
-    }
+    // Atomically reserve a WebSocket subscriber slot via CAS loop (eliminates load/fetch_add TOCTOU).
+    let active_now = loop {
+        let cur = st.ws_clients.load(Ordering::Acquire);
+        if cur >= MAX_WS_CLIENTS {
+            return api_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "WS_CAPACITY",
+                "websocket subscriber limit reached",
+            );
+        }
+        if st
+            .ws_clients
+            .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            break cur + 1;
+        }
+    };
+    let guard = WsClientGuard(Arc::clone(&st.ws_clients));
     ws.max_message_size(4096)
-        .on_upgrade(move |socket| handle_ws(socket, st))
+        .on_upgrade(move |socket| handle_ws(socket, st, guard, active_now))
 }
 
 struct WsClientGuard(Arc<AtomicUsize>);
 impl Drop for WsClientGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-async fn handle_ws(mut socket: WebSocket, st: AppState) {
-    let active_now = st.ws_clients.fetch_add(1, Ordering::Relaxed) + 1;
-    let _guard = WsClientGuard(Arc::clone(&st.ws_clients));
+async fn ws_send_bounded(socket: &mut WebSocket, msg: Message) -> bool {
+    tokio::time::timeout(Duration::from_secs(5), socket.send(msg))
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false)
+}
+
+async fn handle_ws(mut socket: WebSocket, st: AppState, _guard: WsClientGuard, active_now: usize) {
     debug!(ws_clients = active_now, "websocket client connected");
 
     // Send immediate hello snapshot so the client has synced state on connect
@@ -154,7 +170,7 @@ async fn handle_ws(mut socket: WebSocket, st: AppState) {
             ws_clients: active_now,
         };
         if let Ok(txt) = serde_json::to_string(&hello) {
-            if socket.send(Message::Text(txt.into())).await.is_err() {
+            if !ws_send_bounded(&mut socket, Message::Text(txt.into())).await {
                 return;
             }
         }
@@ -163,8 +179,8 @@ async fn handle_ws(mut socket: WebSocket, st: AppState) {
     let mut rx = st.ws_tx.subscribe();
     let mut ping_iv = tokio::time::interval(Duration::from_secs(25));
     ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Consume the immediate first tick
     ping_iv.tick().await;
+    let mut missed_pongs: u8 = 0;
 
     loop {
         tokio::select! {
@@ -172,32 +188,40 @@ async fn handle_ws(mut socket: WebSocket, st: AppState) {
                 match ev {
                     Ok(event) => {
                         if let Ok(txt) = serde_json::to_string(&event) {
-                            if socket.send(Message::Text(txt.into())).await.is_err() {
+                            if !ws_send_bounded(&mut socket, Message::Text(txt.into())).await {
                                 break;
                             }
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // Slow client missed older frames; continue seamlessly with latest events
                         continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
             _ = ping_iv.tick() => {
-                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                if missed_pongs >= 2 {
+                    break;
+                }
+                missed_pongs += 1;
+                if !ws_send_bounded(&mut socket, Message::Ping(Vec::new().into())).await {
                     break;
                 }
             }
             incoming = socket.recv() => {
                 match incoming {
+                    Some(Ok(Message::Pong(_))) => {
+                        missed_pongs = 0;
+                    }
                     Some(Ok(Message::Ping(payload))) => {
-                        if socket.send(Message::Pong(payload)).await.is_err() {
+                        missed_pongs = 0;
+                        if !ws_send_bounded(&mut socket, Message::Pong(payload)).await {
                             break;
                         }
                     }
                     Some(Ok(Message::Text(txt))) if txt.trim().eq_ignore_ascii_case("ping") => {
-                        if socket.send(Message::Text("{\"type\":\"pong\"}".into())).await.is_err() {
+                        missed_pongs = 0;
+                        if !ws_send_bounded(&mut socket, Message::Text("{\"type\":\"pong\"}".into())).await {
                             break;
                         }
                     }

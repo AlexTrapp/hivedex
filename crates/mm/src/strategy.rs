@@ -142,7 +142,10 @@ pub fn build_market_ladder(
     candle_closes: &[f64],
     now_unix: u64,
 ) -> LadderPlan {
-    let fair = st.fair_price_hive.max(1e-9);
+    let mut fair = st.fair_price_hive.max(cfg.min_price_hive).max(1e-9);
+    if cfg.max_price_hive > 0.0 {
+        fair = fair.min(cfg.max_price_hive);
+    }
     let remaining_hive_budget_raw = cfg.hive_budget_raw.saturating_sub(st.net_hive_spent_raw);
     let remaining_hive = (remaining_hive_budget_raw as f64) / 1_000.0;
 
@@ -199,7 +202,12 @@ pub fn build_market_ladder(
             if off_bps >= 9_500 {
                 continue;
             }
-            let bid_price = reservation_price_hive * (1.0 - (off_bps as f64) / 10_000.0);
+            let max_safe_bid = fair * (1.0 - (effective_min_spread_bps as f64) / 10_000.0);
+            let mut bid_price =
+                (reservation_price_hive * (1.0 - (off_bps as f64) / 10_000.0)).min(max_safe_bid);
+            if cfg.max_price_hive > 0.0 {
+                bid_price = bid_price.min(cfg.max_price_hive);
+            }
             if bid_price <= 0.0 || !bid_price.is_finite() {
                 continue;
             }
@@ -296,9 +304,32 @@ pub fn build_market_ladder(
 /// As emissions progress along the curve (e.g. 4-year decay/halving), circulating supply grows and
 /// daily emissions taper — automatically adapting bids every block while ensuring `hive_budget`
 /// is never over-exposed.
+#[cfg(test)]
 pub fn compute_hp_adaptive_fair_price(
     cfg: &ResolvedMarketConfig,
     hp: &HpLaunchState,
+    token_supply_raw: u128,
+    token_precision: u8,
+    remaining_hive_budget_raw: u128,
+    hive_per_mvests: f64,
+) -> f64 {
+    compute_hp_adaptive_fair_price_with_vests(
+        cfg,
+        hp,
+        hp.total_delegated_vests,
+        token_supply_raw,
+        token_precision,
+        remaining_hive_budget_raw,
+        hive_per_mvests,
+    )
+}
+
+/// Same as `compute_hp_adaptive_fair_price`, using an externally smoothed/rolling-min `effective_vests`
+/// so 1-block flash HP delegations cannot spike the fair price floor.
+pub fn compute_hp_adaptive_fair_price_with_vests(
+    cfg: &ResolvedMarketConfig,
+    hp: &HpLaunchState,
+    effective_vests: u128,
     token_supply_raw: u128,
     token_precision: u8,
     remaining_hive_budget_raw: u128,
@@ -337,9 +368,9 @@ pub fn compute_hp_adaptive_fair_price(
     };
     let daily_emission_whole = (daily_emission_raw as f64) / tok_scale;
 
-    // 1. Live HP-delegation curation floor
+    // 1. Smoothed HP-delegation curation floor
     let delegated_hp = if hive_per_mvests.is_finite() && hive_per_mvests > 0.0 {
-        ((hp.total_delegated_vests as f64) / 1e12) * hive_per_mvests
+        ((effective_vests as f64) / 1e12) * hive_per_mvests
     } else {
         0.0
     };
@@ -661,6 +692,7 @@ mod tests {
             net_hive_spent_raw: 0,
             circuit_breaker_until_unix: 0,
             recent_flows: vec![],
+            hp_vests_samples: vec![],
         };
         // Balanced: 10,000 TOK (= 100 HIVE) + 100 HIVE budget => inventory_ratio = 0.50, 0 skew
         let plan_calm = build_market_ladder(&cfg, &balanced, 3, 10_000_000, &[0.01, 0.01], 1000);
@@ -680,6 +712,7 @@ mod tests {
                 is_sell_into_bot: true,
                 hive_raw: 25_000,
             }],
+            hp_vests_samples: vec![],
         };
         let plan_stressed =
             build_market_ladder(&cfg, &stressed, 3, 10_000_000, &[0.01, 0.009, 0.0085, 0.0095], 1000);
@@ -713,6 +746,7 @@ mod tests {
             net_hive_spent_raw: 0,
             circuit_breaker_until_unix: 0,
             recent_flows: vec![],
+            hp_vests_samples: vec![],
         };
         let plan = build_market_ladder(&cfg, &st, 3, 10_000_000, &[0.01], 1000);
         // Sweep 1,500 TOK across the top rungs

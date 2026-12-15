@@ -4,7 +4,7 @@ mod ledger;
 mod strategy;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,12 +21,14 @@ use hivedex_engine::state::{
     TokenRecord,
 };
 use hivedex_protocol::constants::{
-    CLAIM_FEE_ACCOUNT, DEFAULT_MIN_FILL_HIVE, MIN_INTENT_HIVE_RAW, PROTOCOL_ID,
+    CLAIM_FEE_ACCOUNT, DEFAULT_MIN_FILL_HIVE, MAX_PARTNER_FEE_BPS, MIN_INTENT_HIVE_RAW,
+    PROTOCOL_ID, PROTOCOL_TRADE_FEE_BPS,
 };
-use hivedex_protocol::math::required_claim_burn;
+use hivedex_protocol::math::{compute_bps_ceil, required_claim_burn};
 use hivedex_protocol::types::{AccountName, Symbol};
 use reqwest::Client;
 use ruint::aliases::U256;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::RwLock;
@@ -42,10 +44,19 @@ use crate::hive_tx::{
 };
 use crate::ledger::{FlowSample, IntentFillCommit, LimitBidRecord, MmLedger, TokenMarketState};
 use crate::strategy::{
-    build_market_ladder, compute_hp_adaptive_fair_price, compute_twap_buyback_split,
+    build_market_ladder, compute_hp_adaptive_fair_price_with_vests, compute_twap_buyback_split,
     compute_twap_slice_hive_raw, limit_bid_unit_price_hive, parse_decimal_to_raw,
     quote_combined_bids, rolling_sell_flow_hive, BidBookMatch, LadderPlan, STRATEGY_BID_ID_BASE,
 };
+
+const MAX_HEALTH_PROBE_BYTES: usize = 4 * 1024;
+const MAX_POINTS_RESP_BYTES: usize = 64 * 1024;
+const MAX_OPS_PER_DIST_TX: usize = 40;
+const MIN_HBD_CONVERT_RAW: u128 = 1_000; // 1.000 HBD
+const MAX_HBD_CONVERT_PER_TICK_RAW: u128 = 50_000; // 50.000 HBD max slice per tick
+const OFFICIAL_RPC_HOST: &str = "rpc.hive-swap.com";
+const OFFICIAL_RPC_ACCOUNT: &str = "hive-swap.com";
+const MIN_NODE_REWARD_STAKE_WHOLE: u128 = 100; // 100 SWAP minimum staked to qualify for verified node rewards
 
 /// Open-source, self-hosted Rust Multi-Token Market Maker & Personal Limit Buy Engine (`hivedex-mm`).
 ///
@@ -56,7 +67,7 @@ use crate::strategy::{
 /// - **Smart Drift-Threshold Repricing** (only updates on-chain ask rungs when price drifts)
 /// - **Isolated Per-Token HIVE Budgets** via `mm.toml` (hot-reloaded automatically!)
 /// - **Keychain Posting-Key Signed Frontend Limit Buys** (`GET/POST /bids`, `POST /bids/cancel`)
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(name = "hivedex-mm", version, about)]
 struct Args {
     /// HiveDEX indexer RPC base URL
@@ -76,8 +87,12 @@ struct Args {
     account: String,
 
     /// Operator's Hive Active private key (WIF). Not required if `--dry-run` is set.
-    #[arg(long, env = "MM_ACTIVE_KEY", default_value = "")]
+    #[arg(long, env = "MM_ACTIVE_KEY", default_value = "", hide_env_values = true)]
     active_key: String,
+
+    /// Enable operator Active-key signed custom Limit Buys via `POST /bids` (default false; keep disabled on buyback bots)
+    #[arg(long, env = "MM_LIMIT_BIDS_ENABLED", default_value_t = false)]
+    limit_bids_enabled: bool,
 
     /// Optional path to multi-token TOML config file (hot-reloaded automatically when modified)
     #[arg(long, env = "MM_CONFIG")]
@@ -227,6 +242,7 @@ struct SharedState {
     allowed_tokens: RwLock<BTreeSet<String>>,
     allow_all_tokens: bool,
     curve_enabled: bool,
+    limit_bids_enabled: bool,
     buyback: Option<BuybackConfig>,
     dry_run: bool,
     global_max_single_buy_hive_raw: u128,
@@ -239,6 +255,8 @@ struct SharedState {
     hive_per_mvests_cache: RwLock<Option<(f64, u64)>>,
     ledger: Arc<MmLedger>,
     rpc_client: Client,
+    /// Hardened no-redirect HTTP client for external node `/health` & points fetches.
+    probe_client: Client,
     hivedex_rpc_url: String,
     hive: HiveBroadcaster,
     active_key: Option<HivePrivateKey>,
@@ -686,6 +704,13 @@ async fn create_bid_handler(
     State(st): State<Arc<SharedState>>,
     Json(req): Json<CreateBidRequest>,
 ) -> Response {
+    if !st.limit_bids_enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "custom limit bids disabled on this bot instance" })),
+        )
+            .into_response();
+    }
     let Ok(sym) = Symbol::parse(&req.token.trim().to_ascii_uppercase()) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -919,6 +944,84 @@ async fn hot_reload_toml_if_changed(st: &Arc<SharedState>) {
     }
 }
 
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !(a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+            !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast() && !is_ula && !is_link_local
+        }
+    }
+}
+
+/// Extract normalized host from an `https://` URL and verify all resolved DNS A/AAAA records are public IPs.
+async fn resolve_safe_https_host(url_str: &str) -> Option<(String, IpAddr)> {
+    let trimmed = url_str.trim().trim_end_matches('/');
+    let rest = trimmed.strip_prefix("https://")?;
+    let authority = rest.split('/').next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+        let port = p.parse::<u16>().ok()?;
+        (h.to_ascii_lowercase(), port)
+    } else {
+        (authority.to_ascii_lowercase(), 443u16)
+    };
+    if host.is_empty() || host.contains('[') || host.contains(']') {
+        return None;
+    }
+    let addrs = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let mut first_ip: Option<IpAddr> = None;
+    for sa in addrs {
+        if !is_public_ip(sa.ip()) {
+            return None;
+        }
+        if first_ip.is_none() {
+            first_ip = Some(sa.ip());
+        }
+    }
+    first_ip.map(|ip| (host, ip))
+}
+
+/// Stream an HTTP response up to `max_bytes` before deserializing JSON (prevents 64 MB container OOM).
+async fn read_bounded_json<T: DeserializeOwned>(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Option<T> {
+    if let Some(len) = resp.content_length() {
+        if (len as usize) > max_bytes {
+            return None;
+        }
+    }
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).ok()
+}
+
 /// Reconcile live on-chain sell orders against target 10-level Ask Ladder using smart drift-threshold repricing.
 async fn reconcile_ask_ladder(
     st: &Arc<SharedState>,
@@ -926,6 +1029,7 @@ async fn reconcile_ask_ladder(
     plan: &LadderPlan,
     token_precision: u8,
     synced_block: u64,
+    head_block: u64,
     my_open_orders: &[OrderRecord],
 ) -> Result<()> {
     if !cfg.post_ask_ladder || st.dry_run || plan.ask_rungs.is_empty() {
@@ -934,6 +1038,11 @@ async fn reconcile_ask_ladder(
     let Some(key) = st.active_key.as_ref() else {
         return Ok(());
     };
+    // Wait for prior ask reconciliation tx to reach LIB before re-evaluating (prevents 15-20x duplicate order spam).
+    let last_rec_blk = st.ledger.last_ask_reconcile_block(&cfg.symbol)?;
+    if synced_block < last_rec_blk.saturating_add(20) {
+        return Ok(());
+    }
 
     let tok_scale = 10f64.powi(token_precision as i32);
     let drift_frac = (cfg.reprice_drift_bps as f64) / 10_000.0;
@@ -998,6 +1107,7 @@ async fn reconcile_ask_ladder(
     }
     if !ops.is_empty() {
         let tx_id = st.hive.broadcast_ops(&ops, key).await?;
+        let _ = st.ledger.set_last_ask_reconcile_block(&cfg.symbol, head_block);
         info!(
             token = %cfg.symbol,
             cancelled = ops.len(),
@@ -1016,7 +1126,7 @@ async fn reconcile_ask_ladder(
             "token": cfg.symbol,
             "sell_amount": rung.sell_tokens_raw.to_string(),
             "want_hive": rung.want_hive_raw.to_string(),
-            "expiry_block": synced_block + 28_800,
+            "expiry_block": head_block + 28_800,
         });
         create_ops.push(HiveOperation::CustomJson {
             required_auths: vec![st.account.clone()],
@@ -1027,6 +1137,7 @@ async fn reconcile_ask_ladder(
     }
     if !create_ops.is_empty() {
         let tx_id = st.hive.broadcast_ops(&create_ops, key).await?;
+        let _ = st.ledger.set_last_ask_reconcile_block(&cfg.symbol, head_block);
         info!(
             token = %cfg.symbol,
             posted_rungs = create_ops.len(),
@@ -1051,247 +1162,11 @@ async fn run_buyback_tick(
     st: &Arc<SharedState>,
     bb: &BuybackConfig,
     status: &StatusResp,
+    head_block: u64,
     bal_map: &BTreeMap<String, String>,
     now: u64,
 ) -> Result<()> {
-    // ── Step A: Distribute / burn any already-acquired buyback tokens ──
-    let acquired_raw: u128 = bal_map
-        .get(&bb.token)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-
-    if acquired_raw > 0 {
-        let tok_resp: TokenResp = match st
-            .rpc_client
-            .get(format!("{}/v1/tokens/{}", st.hivedex_rpc_url, bb.token))
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => r.json().await?,
-            _ => return Ok(()),
-        };
-        let has_stakers = tok_resp.token.unstake_cooldown_blocks > 0
-            && tok_resp.token.stake_rewards.total_owned_stake > 0;
-
-        let mut active_node_weights: Vec<(String, u128)> = Vec::new();
-        if bb.node_bps > 0 && has_stakers {
-            let staker_weights: BTreeMap<String, u128> = match st
-                .rpc_client
-                .get(format!(
-                    "{}/v1/stakers/{}?limit=500",
-                    st.hivedex_rpc_url, bb.token
-                ))
-                .send()
-                .await
-            {
-                Ok(r) if r.status().is_success() => r
-                    .json::<StakersResp>()
-                    .await
-                    .map(|sr| {
-                        sr.stakers
-                            .into_iter()
-                            .filter(|s| s.effective_stake > 0)
-                            .map(|s| (s.account, s.effective_stake))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                _ => BTreeMap::new(),
-            };
-
-            let nodes: Vec<NodeRecord> = match st
-                .rpc_client
-                .get(format!("{}/v1/nodes", st.hivedex_rpc_url))
-                .send()
-                .await
-            {
-                Ok(r) if r.status().is_success() => r
-                    .json::<NodesResp>()
-                    .await
-                    .map(|nr| nr.nodes)
-                    .unwrap_or_default(),
-                _ => vec![],
-            };
-
-            let mut seen_accts = BTreeSet::new();
-            for node in nodes {
-                let Some(&weight) = staker_weights.get(&node.account) else {
-                    continue;
-                };
-                if weight == 0 || !seen_accts.insert(node.account.clone()) {
-                    continue;
-                }
-                // Require an on-chain verified `node.heartbeat` within the last 24h (~28,800 blocks)
-                let recent_hb = node
-                    .last_heartbeat_block
-                    .is_some_and(|hb| status.synced_block.saturating_sub(hb) <= 28_800);
-                if !recent_hb {
-                    continue;
-                }
-                let base_url = node.url.trim().trim_end_matches('/');
-                if !(base_url.starts_with("https://") || base_url.starts_with("http://")) {
-                    continue;
-                }
-                let health_url = format!("{base_url}/health");
-                let live_ok = match st
-                    .rpc_client
-                    .get(&health_url)
-                    .timeout(Duration::from_secs(4))
-                    .send()
-                    .await
-                {
-                    Ok(resp) if resp.status().is_success() => resp
-                        .json::<NodeHealthProbe>()
-                        .await
-                        .map(|p| {
-                            p.ok && p.blocks_behind <= 20
-                                && !status.state_root.is_empty()
-                                && p.state_root == status.state_root
-                        })
-                        .unwrap_or(false),
-                    _ => false,
-                };
-                if live_ok {
-                    active_node_weights.push((node.account, weight));
-                }
-            }
-        }
-
-        let mut usage_weights: Vec<(String, u128)> = Vec::new();
-        if bb.usage_bps > 0 && !bb.points_url.is_empty() {
-            if let Ok(resp) = st
-                .rpc_client
-                .get(&bb.points_url)
-                .timeout(Duration::from_secs(4))
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(env) = resp.json::<PointsLeaderboardEnvelope>().await {
-                        if env.ok {
-                            let rows = env
-                                .data
-                                .map(|d| d.rows)
-                                .or(env.rows)
-                                .unwrap_or_default();
-                            let mut seen = BTreeSet::new();
-                            for r in rows.into_iter().take(25) {
-                                let acct = r.username.trim().to_ascii_lowercase();
-                                if acct.is_empty()
-                                    || acct == st.account
-                                    || AccountName::parse(&acct).is_err()
-                                    || !seen.insert(acct.clone())
-                                {
-                                    continue;
-                                }
-                                if r.total_points.is_finite() && r.total_points > 0.0 {
-                                    let w = (r.total_points * 100.0).round() as u128;
-                                    if w > 0 {
-                                        usage_weights.push((acct, w));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let (burn_raw, staker_raw, node_payouts, usage_payouts) = compute_twap_buyback_split(
-            acquired_raw,
-            bb.burn_bps,
-            bb.staker_bps,
-            bb.node_bps,
-            bb.usage_bps,
-            has_stakers,
-            &active_node_weights,
-            &usage_weights,
-        );
-
-        let mut ops: Vec<HiveOperation> = Vec::new();
-        if burn_raw > 0 {
-            let payload = json!({
-                "op": "token.burn",
-                "symbol": bb.token,
-                "amount": burn_raw.to_string(),
-            });
-            ops.push(HiveOperation::CustomJson {
-                required_auths: vec![st.account.clone()],
-                required_posting_auths: vec![],
-                id: PROTOCOL_ID.to_string(),
-                json: payload.to_string(),
-            });
-        }
-        if staker_raw > 0 {
-            let payload = json!({
-                "op": "token.distribute_stakers",
-                "symbol": bb.token,
-                "amount": staker_raw.to_string(),
-                "memo": "HiveSwap TWAP buyback staker yield",
-            });
-            ops.push(HiveOperation::CustomJson {
-                required_auths: vec![st.account.clone()],
-                required_posting_auths: vec![],
-                id: PROTOCOL_ID.to_string(),
-                json: payload.to_string(),
-            });
-        }
-        for (acct, amt) in &node_payouts {
-            let payload = json!({
-                "op": "token.transfer",
-                "symbol": bb.token,
-                "to": acct,
-                "amount": amt.to_string(),
-                "memo": "HiveSwap verified node reward",
-            });
-            ops.push(HiveOperation::CustomJson {
-                required_auths: vec![st.account.clone()],
-                required_posting_auths: vec![],
-                id: PROTOCOL_ID.to_string(),
-                json: payload.to_string(),
-            });
-        }
-        for (acct, amt) in &usage_payouts {
-            let payload = json!({
-                "op": "token.transfer",
-                "symbol": bb.token,
-                "to": acct,
-                "amount": amt.to_string(),
-                "memo": "HiveSwap points usage reward",
-            });
-            ops.push(HiveOperation::CustomJson {
-                required_auths: vec![st.account.clone()],
-                required_posting_auths: vec![],
-                id: PROTOCOL_ID.to_string(),
-                json: payload.to_string(),
-            });
-        }
-
-        if !ops.is_empty() {
-            if st.dry_run {
-                info!(
-                    token = %bb.token,
-                    burn_raw,
-                    staker_raw,
-                    nodes_paid = node_payouts.len(),
-                    usage_paid = usage_payouts.len(),
-                    "[DRY-RUN] would distribute/burn TWAP buyback tokens"
-                );
-            } else if let Some(key) = st.active_key.as_ref() {
-                let tx_id = st.hive.broadcast_ops(&ops, key).await?;
-                info!(
-                    token = %bb.token,
-                    burn_raw,
-                    staker_raw,
-                    nodes_paid = node_payouts.len(),
-                    tx_id = %tx_id,
-                    "distributed & burned TWAP buyback tokens"
-                );
-            }
-            return Ok(());
-        }
-    }
-
-    // ── Step B: Pay any open buyback claim initiated by this account ──
+    // ── Step B FIRST: Settle any open buyback claim initiated by this account before Step A probes can stall it ──
     let orders_resp: OrdersResp = match st
         .rpc_client
         .get(format!(
@@ -1309,13 +1184,23 @@ async fn run_buyback_tick(
         if claim.status != ClaimStatus::Active || claim.buyer != st.account {
             continue;
         }
+        // CRITICAL: Never send L1 HIVE for an expired or nearly-expired claim (head_block leads LIB by ~15-21 blocks!)
+        if claim.expires_block < head_block.saturating_add(15) {
+            warn!(
+                claim_id = claim.claim_id,
+                expires_block = claim.expires_block,
+                head_block,
+                "skipping TWAP buyback claim payment: too close to or past Hive L1 head expiry"
+            );
+            continue;
+        }
         if st.ledger.is_buyback_claim_paid(claim.claim_id)? {
             return Ok(());
         }
         let memo = format!("hivedex:fill:{}", claim.claim_id);
         if let Some(existing_tx) = st
             .hive
-            .find_sent_transfer_by_memo(&st.account, &claim.seller, &memo, 100)
+            .find_sent_transfer_by_memo(&st.account, &claim.seller, &memo, 500)
             .await?
         {
             st.ledger
@@ -1332,6 +1217,8 @@ async fn run_buyback_tick(
             return Ok(());
         }
         if let Some(key) = st.active_key.as_ref() {
+            // Pre-commit pending record BEFORE L1 broadcast to eliminate crash/timeout double-pay.
+            st.ledger.mark_buyback_claim_pending(claim.claim_id, now)?;
             let op = HiveOperation::Transfer {
                 from: st.account.clone(),
                 to: claim.seller.clone(),
@@ -1351,41 +1238,332 @@ async fn run_buyback_tick(
         return Ok(());
     }
 
-    // ── Step C: Auto-convert accumulated L1 HBD fees -> HIVE via Hive L1 Internal Market ──
-    let (hive_raw, hbd_raw) = st.hive.get_account_l1_balances(&st.account).await?;
-    if hbd_raw >= 1_000 {
-        let ask_hbd_per_hive = st.hive.get_l1_lowest_ask_hbd_per_hive().await?;
-        let min_hive_raw = (((hbd_raw as f64) / ask_hbd_per_hive) * 0.995)
-            .floor()
-            .max(1.0) as u128;
-        if st.dry_run {
-            info!(
-                hbd_raw,
-                min_hive_raw,
-                ask_hbd_per_hive,
-                "[DRY-RUN] would convert L1 HBD fees to HIVE on internal market"
+    // ── Step A: Distribute / burn any already-acquired buyback tokens (waits for LIB after each broadcast) ──
+    let acquired_raw: u128 = bal_map
+        .get(&bb.token)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let last_dist_blk = st.ledger.last_distribution_block()?;
+
+    if acquired_raw > 0 && status.synced_block >= last_dist_blk.saturating_add(20) {
+        let tok_resp_opt: Option<TokenResp> = match st
+            .rpc_client
+            .get(format!("{}/v1/tokens/{}", st.hivedex_rpc_url, bb.token))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r.json().await.ok(),
+            _ => None,
+        };
+        if let Some(tok_resp) = tok_resp_opt {
+            let min_node_stake_raw = MIN_NODE_REWARD_STAKE_WHOLE
+                .saturating_mul(10u128.pow(tok_resp.token.precision as u32));
+            let has_stakers = tok_resp.token.unstake_cooldown_blocks > 0
+                && tok_resp.token.stake_rewards.total_owned_stake > 0;
+
+            let mut active_node_weights: Vec<(String, u128)> = Vec::new();
+            if bb.node_bps > 0 && has_stakers {
+                let staker_weights: BTreeMap<String, u128> = match st
+                    .rpc_client
+                    .get(format!(
+                        "{}/v1/stakers/{}?limit=500",
+                        st.hivedex_rpc_url, bb.token
+                    ))
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => r
+                        .json::<StakersResp>()
+                        .await
+                        .map(|sr| {
+                            sr.stakers
+                                .into_iter()
+                                .filter(|s| s.effective_stake >= min_node_stake_raw)
+                                .map(|s| (s.account, s.effective_stake))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    _ => BTreeMap::new(),
+                };
+
+                let nodes: Vec<NodeRecord> = match st
+                    .rpc_client
+                    .get(format!("{}/v1/nodes", st.hivedex_rpc_url))
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => r
+                        .json::<NodesResp>()
+                        .await
+                        .map(|nr| nr.nodes)
+                        .unwrap_or_default(),
+                    _ => vec![],
+                };
+
+                let mut seen_accts = BTreeSet::new();
+                let mut seen_hosts = BTreeSet::new();
+                let mut seen_ips = BTreeSet::new();
+                let mut probe_budget = 0usize;
+                for node in nodes {
+                    if probe_budget >= 32 {
+                        break;
+                    }
+                    let Some(&weight) = staker_weights.get(&node.account) else {
+                        continue;
+                    };
+                    if weight < min_node_stake_raw || !seen_accts.insert(node.account.clone()) {
+                        continue;
+                    }
+                    // Require an on-chain verified `node.heartbeat` within the last 24h (~28,800 blocks)
+                    let recent_hb = node
+                        .last_heartbeat_block
+                        .is_some_and(|hb| status.synced_block.saturating_sub(hb) <= 28_800);
+                    if !recent_hb {
+                        continue;
+                    }
+                    let base_url = node.url.trim().trim_end_matches('/');
+                    let Some((host, ip)) = resolve_safe_https_host(base_url).await else {
+                        continue;
+                    };
+                    // Block free-riding on the official HiveSwap RPC URL or sharing one server across Sybil accounts.
+                    if host == OFFICIAL_RPC_HOST && node.account != OFFICIAL_RPC_ACCOUNT {
+                        continue;
+                    }
+                    if !seen_hosts.insert(host) || !seen_ips.insert(ip) {
+                        continue;
+                    }
+                    probe_budget += 1;
+                    let health_url = format!("{base_url}/health");
+                    let live_ok = match st
+                        .probe_client
+                        .get(&health_url)
+                        .timeout(Duration::from_secs(3))
+                        .send()
+                        .await
+                    {
+                        Ok(resp) if resp.status().is_success() => {
+                            read_bounded_json::<NodeHealthProbe>(resp, MAX_HEALTH_PROBE_BYTES)
+                                .await
+                                .map(|p| {
+                                    p.ok && p.blocks_behind <= 20
+                                        && !status.state_root.is_empty()
+                                        && p.state_root == status.state_root
+                                })
+                                .unwrap_or(false)
+                        }
+                        _ => false,
+                    };
+                    if live_ok {
+                        active_node_weights.push((node.account, weight));
+                    }
+                }
+            }
+
+            let mut usage_weights: Vec<(String, u128)> = Vec::new();
+            if bb.usage_bps > 0 && bb.points_url.starts_with("https://") {
+                if let Ok(resp) = st
+                    .probe_client
+                    .get(&bb.points_url)
+                    .timeout(Duration::from_secs(4))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Some(env) =
+                            read_bounded_json::<PointsLeaderboardEnvelope>(resp, MAX_POINTS_RESP_BYTES)
+                                .await
+                        {
+                            if env.ok {
+                                let rows = env
+                                    .data
+                                    .map(|d| d.rows)
+                                    .or(env.rows)
+                                    .unwrap_or_default();
+                                let mut seen = BTreeSet::new();
+                                for r in rows.into_iter().take(25) {
+                                    let acct = r.username.trim().to_ascii_lowercase();
+                                    if acct.is_empty()
+                                        || acct == st.account
+                                        || AccountName::parse(&acct).is_err()
+                                        || !seen.insert(acct.clone())
+                                    {
+                                        continue;
+                                    }
+                                    // Bound points to a finite sane ceiling to prevent f64 -> u128 saturation overflow.
+                                    if r.total_points.is_finite()
+                                        && r.total_points > 0.0
+                                        && r.total_points <= 1e12
+                                    {
+                                        let w = (r.total_points * 100.0).round() as u128;
+                                        if w > 0 {
+                                            usage_weights.push((acct, w));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let (burn_raw, staker_raw, node_payouts, usage_payouts) = compute_twap_buyback_split(
+                acquired_raw,
+                bb.burn_bps,
+                bb.staker_bps,
+                bb.node_bps,
+                bb.usage_bps,
+                has_stakers,
+                &active_node_weights,
+                &usage_weights,
             );
-            return Ok(());
+
+            let mut ops: Vec<HiveOperation> = Vec::new();
+            if burn_raw > 0 {
+                let payload = json!({
+                    "op": "token.burn",
+                    "symbol": bb.token,
+                    "amount": burn_raw.to_string(),
+                });
+                ops.push(HiveOperation::CustomJson {
+                    required_auths: vec![st.account.clone()],
+                    required_posting_auths: vec![],
+                    id: PROTOCOL_ID.to_string(),
+                    json: payload.to_string(),
+                });
+            }
+            if staker_raw > 0 {
+                let payload = json!({
+                    "op": "token.distribute_stakers",
+                    "symbol": bb.token,
+                    "amount": staker_raw.to_string(),
+                    "memo": "HiveSwap TWAP buyback staker yield",
+                });
+                ops.push(HiveOperation::CustomJson {
+                    required_auths: vec![st.account.clone()],
+                    required_posting_auths: vec![],
+                    id: PROTOCOL_ID.to_string(),
+                    json: payload.to_string(),
+                });
+            }
+            for (acct, amt) in &node_payouts {
+                let payload = json!({
+                    "op": "token.transfer",
+                    "symbol": bb.token,
+                    "to": acct,
+                    "amount": amt.to_string(),
+                    "memo": "HiveSwap verified node reward",
+                });
+                ops.push(HiveOperation::CustomJson {
+                    required_auths: vec![st.account.clone()],
+                    required_posting_auths: vec![],
+                    id: PROTOCOL_ID.to_string(),
+                    json: payload.to_string(),
+                });
+            }
+            for (acct, amt) in &usage_payouts {
+                let payload = json!({
+                    "op": "token.transfer",
+                    "symbol": bb.token,
+                    "to": acct,
+                    "amount": amt.to_string(),
+                    "memo": "HiveSwap points usage reward",
+                });
+                ops.push(HiveOperation::CustomJson {
+                    required_auths: vec![st.account.clone()],
+                    required_posting_auths: vec![],
+                    id: PROTOCOL_ID.to_string(),
+                    json: payload.to_string(),
+                });
+            }
+
+            if !ops.is_empty() {
+                if st.dry_run {
+                    info!(
+                        token = %bb.token,
+                        burn_raw,
+                        staker_raw,
+                        nodes_paid = node_payouts.len(),
+                        usage_paid = usage_payouts.len(),
+                        "[DRY-RUN] would distribute/burn TWAP buyback tokens"
+                    );
+                } else if let Some(key) = st.active_key.as_ref() {
+                    let _ = st.ledger.set_last_distribution_block(head_block);
+                    // Chunk into <= 40 ops/tx so we never exceed Hive's 64 KiB max transaction size.
+                    for chunk in ops.chunks(MAX_OPS_PER_DIST_TX) {
+                        match st.hive.broadcast_ops(chunk, key).await {
+                            Ok(tx_id) => info!(
+                                token = %bb.token,
+                                ops_count = chunk.len(),
+                                tx_id = %tx_id,
+                                "distributed & burned TWAP buyback batch"
+                            ),
+                            Err(e) => warn!(
+                                token = %bb.token,
+                                error = %e,
+                                "TWAP buyback distribution batch error"
+                            ),
+                        }
+                    }
+                }
+                return Ok(());
+            }
         }
-        if let Some(key) = st.active_key.as_ref() {
-            let op = HiveOperation::LimitOrderCreate {
-                owner: st.account.clone(),
-                orderid: (now & 0xFFFF_FFFF) as u32,
-                amount_to_sell_raw: hbd_raw,
-                sell_is_hbd: true,
-                min_to_receive_raw: min_hive_raw,
-                receive_is_hbd: false,
-                fill_or_kill: true,
-                expiration_unix: u32::try_from(now.saturating_add(60)).unwrap_or(u32::MAX),
-            };
-            let tx_id = st.hive.broadcast_ops(&[op], key).await?;
-            info!(
-                hbd_raw,
-                min_hive_raw,
-                tx_id = %tx_id,
-                "converted L1 HBD fees to HIVE on Hive Internal Market"
-            );
-            return Ok(());
+    }
+
+    // ── Step C: Auto-convert accumulated L1 HBD fees -> HIVE (bounded slice + median feed sanity check) ──
+    let (hive_raw, hbd_raw) = st.hive.get_account_l1_balances(&st.account).await?;
+    if hbd_raw >= MIN_HBD_CONVERT_RAW {
+        let slice_hbd = hbd_raw.min(MAX_HBD_CONVERT_PER_TICK_RAW);
+        if let (Ok(ask_hbd_per_hive), Ok(median_hbd_per_hive)) = (
+            st.hive.get_l1_lowest_ask_hbd_per_hive().await,
+            st.hive.get_l1_median_feed_hbd_per_hive().await,
+        ) {
+            let dev = (ask_hbd_per_hive - median_hbd_per_hive).abs() / median_hbd_per_hive.max(1e-9);
+            if dev <= 0.08 {
+                let min_hive_raw = (((slice_hbd as f64) / ask_hbd_per_hive) * 0.990)
+                    .floor()
+                    .max(1.0) as u128;
+                if st.dry_run {
+                    info!(
+                        slice_hbd,
+                        min_hive_raw,
+                        ask_hbd_per_hive,
+                        "[DRY-RUN] would convert L1 HBD fees to HIVE on internal market"
+                    );
+                } else if let Some(key) = st.active_key.as_ref() {
+                    let op = HiveOperation::LimitOrderCreate {
+                        owner: st.account.clone(),
+                        orderid: (now & 0xFFFF_FFFF) as u32,
+                        amount_to_sell_raw: slice_hbd,
+                        sell_is_hbd: true,
+                        min_to_receive_raw: min_hive_raw,
+                        receive_is_hbd: false,
+                        fill_or_kill: true,
+                        expiration_unix: u32::try_from(now.saturating_add(60)).unwrap_or(u32::MAX),
+                    };
+                    match st.hive.broadcast_ops(&[op], key).await {
+                        Ok(tx_id) => {
+                            info!(
+                                slice_hbd,
+                                min_hive_raw,
+                                tx_id = %tx_id,
+                                "converted L1 HBD fees to HIVE on Hive Internal Market"
+                            );
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            // Never let a dust-ask FOK failure halt Step D TWAP buybacks!
+                            warn!(error = %e, "L1 HBD -> HIVE FOK skipped; continuing to Step D");
+                        }
+                    }
+                }
+            } else {
+                warn!(
+                    ask_hbd_per_hive,
+                    median_hbd_per_hive,
+                    "skipping L1 HBD -> HIVE conversion: lowest_ask deviates >8% from witness median feed"
+                );
+            }
         }
     }
 
@@ -1431,7 +1609,7 @@ async fn run_buyback_tick(
         return Ok(());
     };
 
-    // Anti-spike guard: compare best Ask against recent 1h TWAP candles (skip if > +max_premium_bps)
+    // Anti-spike guard: FAIL CLOSED if candles unavailable/empty; use median of valid >= 1.000 HIVE candles!
     let candles: Vec<CandleRecord> = match st
         .rpc_client
         .get(format!(
@@ -1446,26 +1624,40 @@ async fn run_buyback_tick(
             .await
             .map(|c| c.candles)
             .unwrap_or_default(),
-        _ => vec![],
-    };
-    let valid_closes: Vec<f64> = candles
-        .iter()
-        .map(|c| c.close)
-        .filter(|p| p.is_finite() && *p > 0.0)
-        .collect();
-    if !valid_closes.is_empty() {
-        let twap = valid_closes.iter().sum::<f64>() / (valid_closes.len() as f64);
-        let max_allowed = twap * (1.0 + (bb.max_premium_bps as f64) / 10_000.0);
-        if best_price_hive > max_allowed {
-            warn!(
-                token = %bb.token,
-                best_price_hive,
-                twap,
-                max_allowed,
-                "skipping TWAP buyback: cheapest Ask exceeds TWAP anti-spike ceiling"
-            );
+        _ => {
+            warn!(token = %bb.token, "skipping TWAP buyback: failed to fetch 1h candles (fail-closed)");
             return Ok(());
         }
+    };
+    let mut valid_closes: Vec<f64> = candles
+        .iter()
+        .filter(|c| c.close.is_finite() && c.close > 0.0 && c.volume_hive >= 1_000)
+        .map(|c| c.close)
+        .collect();
+    if valid_closes.is_empty() {
+        warn!(
+            token = %bb.token,
+            "skipping TWAP buyback: no >= 1.000 HIVE 1h candles yet to establish safe median TWAP"
+        );
+        return Ok(());
+    }
+    valid_closes.sort_by(|a, b| a.total_cmp(b));
+    let mid = valid_closes.len() / 2;
+    let twap_median = if valid_closes.len() % 2 == 1 {
+        valid_closes[mid]
+    } else {
+        (valid_closes[mid - 1] + valid_closes[mid]) * 0.5
+    };
+    let max_allowed = twap_median * (1.0 + (bb.max_premium_bps as f64) / 10_000.0);
+    if best_price_hive > max_allowed {
+        warn!(
+            token = %bb.token,
+            best_price_hive,
+            twap_median,
+            max_allowed,
+            "skipping TWAP buyback: cheapest Ask exceeds median TWAP anti-spike ceiling"
+        );
+        return Ok(());
     }
 
     let min_req = best_ord.min_fill_hive.max(DEFAULT_MIN_FILL_HIVE);
@@ -1535,6 +1727,15 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
     let now = now_unix_secs();
     let today = now_utc_date();
 
+    // Fetch live Hive L1 `head_block_number` (CRITICAL: LIB trails head by ~15-21 blocks!).
+    let head_block = match st.hive.get_dynamic_global_properties().await {
+        Ok(dgp) => dgp.head_block_number.max(status.synced_block),
+        Err(e) => {
+            warn!(error = %e, "pausing MM tick: unable to fetch Hive L1 head_block_number");
+            return Ok(());
+        }
+    };
+
     // Fetch operator's liquid balances once per tick
     let bal_map: BTreeMap<String, String> = match st
         .rpc_client
@@ -1578,17 +1779,38 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 .recent_flows
                 .retain(|f| f.ts_unix >= now.saturating_sub(3_600));
 
-            // Block-by-block HP Launch adaptive fair price (tracks delegated HP, emission curve & circulating budget cap)
+            // Block-by-block HP Launch adaptive fair price with 7-day rolling-min VESTS anti-flash-delegation guard
             if cfg.hp_adaptive_floor {
                 if let Some(ref tr) = token_rec_opt {
                     if let Some(ref hp) = tr.hp_launch {
+                        // Record at most 1 snapshot every 15 minutes; prune older than 7 days
+                        let should_sample = tok_st
+                            .hp_vests_samples
+                            .last()
+                            .map_or(true, |(ts, _)| now >= ts.saturating_add(900));
+                        if should_sample {
+                            tok_st.hp_vests_samples.push((now, hp.total_delegated_vests));
+                            tok_st
+                                .hp_vests_samples
+                                .retain(|(ts, _)| *ts >= now.saturating_sub(7 * 86_400));
+                            let _ = st.ledger.save_token_state(&cfg.symbol, &tok_st);
+                        }
+                        // Use rolling minimum over recent samples (min with current live vests) so 1-block flash HP cannot spike bids
+                        let rolling_min_vests = tok_st
+                            .hp_vests_samples
+                            .iter()
+                            .map(|(_, v)| *v)
+                            .min()
+                            .unwrap_or(hp.total_delegated_vests)
+                            .min(hp.total_delegated_vests);
                         let hpm = get_cached_hive_per_mvests(st, now).await;
                         let rem_budget = cfg
                             .hive_budget_raw
                             .saturating_sub(tok_st.net_hive_spent_raw);
-                        tok_st.fair_price_hive = compute_hp_adaptive_fair_price(
+                        tok_st.fair_price_hive = compute_hp_adaptive_fair_price_with_vests(
                             cfg,
                             hp,
+                            rolling_min_vests,
                             tr.supply,
                             tr.precision,
                             rem_budget,
@@ -1659,8 +1881,16 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             next_ladders.insert(cfg.symbol.clone(), plan.clone());
 
             // Reconcile 10-level Ask Ladder on the HiveDEX Order Book (smart drift-threshold repricing)
-            if let Err(e) =
-                reconcile_ask_ladder(st, cfg, &plan, prec, status.synced_block, &my_orders).await
+            if let Err(e) = reconcile_ask_ladder(
+                st,
+                cfg,
+                &plan,
+                prec,
+                status.synced_block,
+                head_block,
+                &my_orders,
+            )
+            .await
             {
                 warn!(token = %cfg.symbol, error = %e, "ask ladder reconciliation error");
             }
@@ -1668,11 +1898,16 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
         *st.live_ladders.write().await = next_ladders;
     }
 
-    // 1b. Optional periodic TWAP Buyback & 75/10/15 Distribution Engine (e.g. @hive-swap-fees -> SWAP)
+    // 1b. Optional periodic TWAP Buyback & 75/10/10/5 Distribution Engine (e.g. @hive-swap-fees -> SWAP)
     if let Some(ref bb) = st.buyback {
-        if let Err(e) = run_buyback_tick(st, bb, &status, &bal_map, now).await {
+        if let Err(e) = run_buyback_tick(st, bb, &status, head_block, &bal_map, now).await {
             warn!(token = %bb.token, error = %e, "TWAP buyback tick error");
         }
+    }
+
+    // Pure buyback bots (no curve & no limit bids) never act as sell-intent solvers.
+    if !st.curve_enabled && !st.limit_bids_enabled {
+        return Ok(());
     }
 
     // 2. Fill open 1-click sell intents designated to this solver across all allowed tokens
@@ -1689,6 +1924,9 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
         .json()
         .await?;
 
+    // Track tokens that already filled 1 strategy-ladder intent this tick so the ladder/skew/circuit breaker recomputes before another fill.
+    let mut filled_strategy_tokens: BTreeSet<String> = BTreeSet::new();
+
     for intent in intents_resp.intents {
         if !is_token_allowed(st, &intent.token).await {
             continue;
@@ -1696,11 +1934,39 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
         if st.ledger.is_intent_paid(intent.intent_id)? {
             continue;
         }
-        if intent.expiry_block <= status.synced_block.saturating_add(2) {
+        // CRITICAL (C1): Verify expiry against live Hive L1 `head_block` (+25 blocks safety margin), NOT LIB!
+        if intent.expiry_block < head_block.saturating_add(25) {
+            warn!(
+                intent_id = intent.intent_id,
+                expiry_block = intent.expiry_block,
+                head_block,
+                "skipping intent: too close to or past Hive L1 head expiry"
+            );
             continue;
         }
 
-        let Some(matched) = compute_best_bid_match(st, &intent.token, intent.sell_amount).await?
+        // Subtract protocol (0.25%) + optional partner (0..0.75%) fees deducted on-chain before pricing our bid!
+        let proto_fee = compute_bps_ceil(intent.sell_amount, PROTOCOL_TRADE_FEE_BPS)
+            .unwrap_or(0)
+            .min(intent.sell_amount.saturating_sub(1));
+        let rem_after_proto = intent.sell_amount.saturating_sub(proto_fee);
+        let partner_bps = intent.fee_bps.min(MAX_PARTNER_FEE_BPS);
+        let partner_fee = if intent.fee_to.is_some() && partner_bps > 0 {
+            compute_bps_ceil(intent.sell_amount, partner_bps)
+                .unwrap_or(0)
+                .min(rem_after_proto.saturating_sub(1))
+        } else {
+            0
+        };
+        let net_tokens_received = intent
+            .sell_amount
+            .saturating_sub(proto_fee)
+            .saturating_sub(partner_fee);
+        if net_tokens_received == 0 {
+            continue;
+        }
+
+        let Some(matched) = compute_best_bid_match(st, &intent.token, net_tokens_received).await?
         else {
             warn!(
                 intent_id = intent.intent_id,
@@ -1709,6 +1975,10 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             );
             continue;
         };
+        if matched.used_strategy_ladder && filled_strategy_tokens.contains(&intent.token) {
+            // Re-evaluate ladder, skew, spread & circuit breaker on the next 3s tick.
+            continue;
+        }
         let quoted_hive_raw: u128 = matched.quote.hive_out_raw.parse().unwrap_or(0);
         if quoted_hive_raw < intent.min_hive {
             warn!(
@@ -1737,6 +2007,14 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 .ledger
                 .load_or_init_token_state(&intent.token, mcfg.initial_price_hive)?;
             if matched.used_strategy_ladder {
+                if tok_st.circuit_breaker_until_unix > now {
+                    warn!(
+                        intent_id = intent.intent_id,
+                        token = %intent.token,
+                        "circuit breaker active; holding buy"
+                    );
+                    continue;
+                }
                 if tok_st.net_hive_spent_raw.saturating_add(intent.min_hive) > mcfg.hive_budget_raw
                 {
                     warn!(
@@ -1755,7 +2033,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 }
             }
 
-            // Record flow & update fair price smoothly (EMA blend toward execution price)
+            // Record flow & update fair price smoothly (volume-weighted EMA clamped to [min, max])
             tok_st.net_hive_spent_raw = tok_st.net_hive_spent_raw.saturating_add(intent.min_hive);
             tok_st.recent_flows.push(FlowSample {
                 ts_unix: now,
@@ -1768,7 +2046,15 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
 
             let exec_price = matched.quote.price_hive;
             if exec_price > 0.0 && exec_price.is_finite() {
-                tok_st.fair_price_hive = (tok_st.fair_price_hive * 0.70) + (exec_price * 0.30);
+                let ref_vol = ((mcfg.hive_budget_raw as f64) * 0.25).max(10_000.0);
+                let alpha = ((intent.min_hive as f64) / ref_vol).clamp(0.01, 0.30);
+                let mut next_fair =
+                    (tok_st.fair_price_hive * (1.0 - alpha)) + (exec_price * alpha);
+                next_fair = next_fair.max(mcfg.min_price_hive).max(1e-9);
+                if mcfg.max_price_hive > 0.0 {
+                    next_fair = next_fair.min(mcfg.max_price_hive);
+                }
+                tok_st.fair_price_hive = next_fair;
             }
             let recent_15m =
                 rolling_sell_flow_hive(&tok_st.recent_flows, now, mcfg.velocity_window_secs);
@@ -1788,7 +2074,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
         let memo = format!("hivedex:fill_intent:{}", intent.intent_id);
         if let Some(existing_tx) = st
             .hive
-            .find_sent_transfer_by_memo(&st.account, &intent.seller, &memo, 100)
+            .find_sent_transfer_by_memo(&st.account, &intent.seller, &memo, 500)
             .await?
         {
             st.ledger
@@ -1821,6 +2107,8 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             "broadcasting native L1 HIVE fill_intent transfer"
         );
 
+        // Pre-commit pending record to redb BEFORE L1 broadcast so timeout/crash can never double-pay!
+        st.ledger.mark_intent_pending(intent.intent_id, now)?;
         let op = HiveOperation::Transfer {
             from: st.account.clone(),
             to: intent.seller.clone(),
@@ -1838,6 +2126,9 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             custom_bid_consumptions: &matched.custom_consumptions,
             updated_token_state: updated_tok_state.as_ref(),
         })?;
+        if matched.used_strategy_ladder {
+            filled_strategy_tokens.insert(intent.token.clone());
+        }
         info!(
             intent_id = intent.intent_id,
             tx_id = %tx_id,
@@ -1953,10 +2244,10 @@ async fn main() -> Result<()> {
     };
 
     if !allow_all_tokens && allowed_tokens.is_empty() {
-        if !args.curve_enabled || buyback.is_some() {
+        if !args.curve_enabled && args.limit_bids_enabled {
             allow_all_tokens = true;
-        } else {
-            bail!("Configure MM_CONFIG (mm.toml) or MM_TOKEN when MM_CURVE_ENABLED=true");
+        } else if buyback.is_none() {
+            bail!("Configure MM_CONFIG (mm.toml), MM_TOKEN, or MM_LIMIT_BIDS_ENABLED=true");
         }
     }
 
@@ -1981,6 +2272,11 @@ async fn main() -> Result<()> {
         .timeout(Duration::from_secs(8))
         .user_agent("hivedex-mm/0.2")
         .build()?;
+    let probe_client = Client::builder()
+        .timeout(Duration::from_secs(4))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("hivedex-mm-probe/0.2")
+        .build()?;
 
     let market_count = markets.len();
     let shared = Arc::new(SharedState {
@@ -1991,6 +2287,7 @@ async fn main() -> Result<()> {
         allowed_tokens: RwLock::new(allowed_tokens),
         allow_all_tokens,
         curve_enabled: args.curve_enabled,
+        limit_bids_enabled: args.limit_bids_enabled,
         buyback,
         dry_run: args.dry_run,
         global_max_single_buy_hive_raw: global_max_single_raw,
@@ -2000,6 +2297,7 @@ async fn main() -> Result<()> {
         hive_per_mvests_cache: RwLock::new(None),
         ledger,
         rpc_client,
+        probe_client,
         hivedex_rpc_url: args.hivedex_rpc_url.trim_end_matches('/').to_string(),
         hive,
         active_key,
