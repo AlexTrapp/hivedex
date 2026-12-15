@@ -190,15 +190,17 @@ fn write_string_vec(out: &mut Vec<u8>, list: &[String]) {
     }
 }
 
-/// Serialize a legacy Hive Asset (`i64 amount` LE + `u8 precision` + 7-byte NUL-padded symbol).
+/// Serialize a legacy Hive Asset (`i64 amount` LE + `u8 precision` + 7-byte NUL-padded legacy symbol).
+/// Note: Hive condenser legacy FC binary encoding ALWAYS uses `STEEM\0\0` for HIVE and `SBD\0\0\0\0` for HBD
+/// (verified byte-for-byte against `condenser_api.get_transaction_hex` on Hive mainnet).
 fn write_l1_asset(out: &mut Vec<u8>, amount_raw: u128, is_hbd: bool) -> Result<()> {
     let amt_i64 = i64::try_from(amount_raw).context("L1 amount overflows i64")?;
     out.extend_from_slice(&amt_i64.to_le_bytes());
     out.push(3u8);
     if is_hbd {
-        out.extend_from_slice(b"HBD\0\0\0\0");
+        out.extend_from_slice(b"SBD\0\0\0\0");
     } else {
-        out.extend_from_slice(b"HIVE\0\0\0");
+        out.extend_from_slice(b"STEEM\0\0");
     }
     Ok(())
 }
