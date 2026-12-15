@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::constants::{MAX_PAYLOAD_BYTES, PROTOCOL_ID};
 use crate::types::{
-    normalize_and_validate_node_url, opt_u128_str, u128_str, validate_opt_memo,
+    is_canonical_u128_str, normalize_and_validate_node_url, opt_u128_str, u128_str, validate_opt_memo,
     validate_opt_node_field, AccountName, CustomJsonOp, ProtocolError, Symbol, TokenMetadata,
 };
 
@@ -422,4 +422,22 @@ pub fn parse_l1_memo(memo: &str) -> Option<L1MemoAction> {
             .map(|intent_id| L1MemoAction::FillIntent { intent_id }),
         _ => None,
     }
+}
+
+/// `parse_l1_memo` with the `SECURITY_V2_ACTIVATION_BLOCK` rule: every numeric memo field (order,
+/// claim and intent ids, HIVE amount, partner bps) must be canonical base-10 (ASCII digits, no `+`,
+/// no leading zeros except `"0"`), the same rule as JSON amounts. Returns `None` otherwise.
+pub fn parse_l1_memo_canonical(memo: &str) -> Option<L1MemoAction> {
+    let action = parse_l1_memo(memo)?;
+    let parts: Vec<&str> = memo.trim().strip_prefix("hivedex:")?.split(':').collect();
+    let numeric: &[usize] = match parts.as_slice() {
+        ["claim", _, _, _, _] => &[1, 2, 4],
+        ["claim", ..] => &[1, 2],
+        ["fill" | "fill_intent", _] => &[1],
+        _ => &[],
+    };
+    numeric
+        .iter()
+        .all(|&i| is_canonical_u128_str(parts[i]))
+        .then_some(action)
 }

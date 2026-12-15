@@ -125,6 +125,10 @@ struct OpMutations {
     stakers_by_symbol_add: BTreeSet<(String, String)>,
     stakers_by_symbol_del: BTreeSet<(String, String)>,
     hp_launches_by_delegatee_add: BTreeSet<(String, String)>,
+    /// SECURITY_V2 only (finished launches); omitted from the hashed JSON when empty so roots of
+    /// pre-activation blocks are unchanged.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    hp_launches_by_delegatee_del: BTreeSet<(String, String)>,
     hp_delegators: BTreeMap<String, HpDelegatorRecord>,
     stake_reward_accounts: BTreeMap<String, StakeRewardAccountRecord>,
     tokens: BTreeMap<String, TokenRecord>,
@@ -170,6 +174,7 @@ impl OpMutations {
             && self.stakers_by_symbol_add.is_empty()
             && self.stakers_by_symbol_del.is_empty()
             && self.hp_launches_by_delegatee_add.is_empty()
+            && self.hp_launches_by_delegatee_del.is_empty()
             && self.hp_delegators.is_empty()
             && self.stake_reward_accounts.is_empty()
             && self.tokens.is_empty()
@@ -1157,6 +1162,7 @@ impl Engine {
 
         // 2. Execute transactions & operations in canonical Hive block order.
         let mut l1_explorer_events_in_block: usize = 0;
+        let mut unmatched_fill_events_in_block: usize = 0;
         for tx in &block.transactions {
             let mut tx_results = Vec::new();
 
@@ -1295,15 +1301,54 @@ impl Engine {
                                     event_ids,
                                 });
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                // Only a fill memo paid in HBD, or (SECURITY_V2) with a non-canonical number.
+                                let reason = if tr.asset != L1Asset::Hive {
+                                    "fill must be paid in HIVE"
+                                } else {
+                                    "non-canonical number in memo"
+                                };
+                                if let Some(event_ids) = record_unmatched_fill(
+                                    &w,
+                                    block.block_num,
+                                    &tx.tx_id,
+                                    op_idx_u32,
+                                    tr,
+                                    reason,
+                                    &mut unmatched_fill_events_in_block,
+                                )? {
+                                    block_event_kinds.insert("fill.unmatched".into());
+                                    tx_results.push(TxOpResult {
+                                        block_num: block.block_num,
+                                        op_index: op_idx_u32,
+                                        op_kind: "l1.transfer".into(),
+                                        ok: false,
+                                        error: Some(reason.into()),
+                                        event_ids,
+                                    });
+                                }
+                            }
                             Err(e) => {
+                                let error = truncate_err(&e.to_string());
+                                let event_ids = record_unmatched_fill(
+                                    &w,
+                                    block.block_num,
+                                    &tx.tx_id,
+                                    op_idx_u32,
+                                    tr,
+                                    &error,
+                                    &mut unmatched_fill_events_in_block,
+                                )?;
+                                if event_ids.is_some() {
+                                    block_event_kinds.insert("fill.unmatched".into());
+                                }
                                 tx_results.push(TxOpResult {
                                     block_num: block.block_num,
                                     op_index: op_idx_u32,
                                     op_kind: "l1.transfer".into(),
                                     ok: false,
-                                    error: Some(truncate_err(&e.to_string())),
-                                    event_ids: vec![],
+                                    error: Some(error),
+                                    event_ids: event_ids.unwrap_or_default(),
                                 });
                             }
                         }
@@ -1494,7 +1539,7 @@ impl Engine {
         }
 
         let checkpoint_root = if block.block_num.is_multiple_of(CHECKPOINT_INTERVAL) {
-            let cp = compute_checkpoint_root(&w)?;
+            let cp = compute_checkpoint_root(&w, block.block_num)?;
             let mut meta = w.open_table(META)?;
             meta.insert("checkpoint_root", cp.as_bytes().as_slice())?;
             Some(cp.to_hex().to_string())
@@ -1597,11 +1642,18 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
 
 fn run_block_hooks(w: &WriteTransaction, block_num: u64) -> Result<OpMutations, EngineError> {
     let mut m = OpMutations::default();
+    // From SECURITY_V2, claims and intents remain fillable during their expiry block (inclusive),
+    // so they are expired at the start of the following block instead.
+    let fill_expiry_cutoff = if block_num >= SECURITY_V2_ACTIVATION_BLOCK {
+        block_num - 1
+    } else {
+        block_num
+    };
 
     // 1. Expire active claims whose window ended.
     let expired_claim_keys: Vec<(u64, u64)> = {
         let idx = w.open_table(ACTIVE_CLAIMS_BY_EXPIRY)?;
-        idx.range(..=(block_num, u64::MAX))?
+        idx.range(..=(fill_expiry_cutoff, u64::MAX))?
             .take(MAX_EXPIRIES_PER_BLOCK)
             .map(|e| e.map(|(k, _)| k.value()))
             .collect::<Result<_, _>>()?
@@ -1688,7 +1740,7 @@ fn run_block_hooks(w: &WriteTransaction, block_num: u64) -> Result<OpMutations, 
     // 3. Expire unfilled 1-click sell intents and refund tokens immediately to seller.
     let expired_intent_keys: Vec<(u64, u64)> = {
         let idx = w.open_table(OPEN_INTENTS_BY_EXPIRY)?;
-        idx.range(..=(block_num, u64::MAX))?
+        idx.range(..=(fill_expiry_cutoff, u64::MAX))?
             .take(MAX_EXPIRIES_PER_BLOCK)
             .map(|e| e.map(|(k, _)| k.value()))
             .collect::<Result<_, _>>()?
@@ -1993,6 +2045,11 @@ fn execute_protocol_op(
             metadata,
             hp_launch,
         } => {
+            if block_num >= SECURITY_V2_ACTIVATION_BLOCK {
+                if let Some(meta) = metadata {
+                    meta.validate_name_v2()?;
+                }
+            }
             if *precision > MAX_TOKEN_PRECISION {
                 return Err(EngineError::Rejected("precision exceeds 8".into()));
             }
@@ -2066,7 +2123,8 @@ fn execute_protocol_op(
                         "hp_launch requires launch_supply > 0".into(),
                     ));
                 }
-                let active_for_del = count_active_hp_launches_for_delegatee(w, &m, cfg.delegatee.as_str())?;
+                let active_for_del =
+                    count_active_hp_launches_for_delegatee(w, &mut m, cfg.delegatee.as_str(), block_num)?;
                 if active_for_del >= MAX_ACTIVE_HP_LAUNCHES_PER_DELEGATEE {
                     return Err(EngineError::Rejected(
                         "max 3 simultaneous HP launches per delegatee account".into(),
@@ -2151,6 +2209,10 @@ fn execute_protocol_op(
                 return Err(EngineError::Rejected("token does not have an HP delegation launch".into()));
             };
             advance_hp_launch_pool(&mut hp, block_num)?;
+            if block_num >= SECURITY_V2_ACTIVATION_BLOCK && hp.active_blocks_elapsed >= hp.duration_blocks {
+                m.hp_launches_by_delegatee_del
+                    .insert((hp.delegatee.clone(), symbol.as_str().to_string()));
+            }
 
             let dk = symbol_account_key(symbol.as_str(), sender);
             let mut del_rec = read_hp_delegator_w(w, &dk)?.unwrap_or(HpDelegatorRecord {
@@ -2488,6 +2550,9 @@ fn execute_protocol_op(
         }
 
         ProtocolOp::TokenSetMeta { symbol, metadata } => {
+            if block_num >= SECURITY_V2_ACTIVATION_BLOCK {
+                metadata.validate_name_v2()?;
+            }
             let mut tok = read_token_w(w, symbol.as_str())?
                 .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
             if tok.issuer != sender {
@@ -2989,7 +3054,12 @@ fn execute_protocol_op(
             if intent.status != IntentStatus::Open {
                 return Err(EngineError::Rejected("intent is not open".into()));
             }
-            if block_num < intent.expiry_block {
+            let fill_window_open = if block_num >= SECURITY_V2_ACTIVATION_BLOCK {
+                block_num <= intent.expiry_block
+            } else {
+                block_num < intent.expiry_block
+            };
+            if fill_window_open {
                 return Err(EngineError::Rejected(
                     "open sell intent cannot be cancelled before expiry_block".into(),
                 ));
@@ -3257,6 +3327,55 @@ fn append_non_consensus_event(
     Ok(ev_id)
 }
 
+/// Trace a `hivedex:fill:` / `hivedex:fill_intent:` L1 transfer that did not settle (wrong amount,
+/// asset, sender or recipient; unknown, filled or unsettleable claim/intent) as a `fill.unmatched`
+/// event. Like every `append_non_consensus_event` it bypasses `OpMutations`, so it never alters
+/// `state_root` or `checkpoint_root` and needs no activation gate. Returns `None` for non-fill memos;
+/// at most `MAX_L1_EXPLORER_EVENTS_PER_BLOCK` events per block (then an empty id list).
+fn record_unmatched_fill(
+    w: &WriteTransaction,
+    block_num: u64,
+    tx_id: &str,
+    op_index: u32,
+    tr: &L1TransferOp,
+    reason: &str,
+    events_in_block: &mut usize,
+) -> Result<Option<Vec<u64>>, EngineError> {
+    let (target_key, target_id) = match parse_l1_memo(&tr.memo) {
+        Some(L1MemoAction::FillClaim { claim_id }) => ("claim_id", claim_id),
+        Some(L1MemoAction::FillIntent { intent_id }) => ("intent_id", intent_id),
+        _ => return Ok(None),
+    };
+    if *events_in_block >= MAX_L1_EXPLORER_EVENTS_PER_BLOCK {
+        return Ok(Some(vec![]));
+    }
+    *events_in_block += 1;
+    let asset = match tr.asset {
+        L1Asset::Hive => "HIVE",
+        L1Asset::Hbd => "HBD",
+    };
+    let mut details = serde_json::json!({
+        "tx_id": tx_id,
+        "from": tr.from,
+        "to": tr.to,
+        "amount": tr.amount_raw.to_string(),
+        "asset": asset,
+        "memo": tr.memo,
+        "reason": reason,
+    });
+    details[target_key] = serde_json::json!(target_id);
+    let ev_id = append_non_consensus_event(
+        w,
+        block_num,
+        tx_id,
+        op_index,
+        "fill.unmatched",
+        &tr.from,
+        details,
+    )?;
+    Ok(Some(vec![ev_id]))
+}
+
 // ---------------------------------------------------------------------------
 // Native Hive L1 HIVE Transfer Triggers
 // ---------------------------------------------------------------------------
@@ -3270,7 +3389,12 @@ fn execute_l1_transfer(
     if tr.asset != L1Asset::Hive {
         return Ok(None);
     }
-    let Some(action) = parse_l1_memo(&tr.memo) else {
+    let action = if block_num >= SECURITY_V2_ACTIVATION_BLOCK {
+        parse_l1_memo_canonical(&tr.memo)
+    } else {
+        parse_l1_memo(&tr.memo)
+    };
+    let Some(action) = action else {
         return Ok(None);
     };
 
@@ -3427,15 +3551,53 @@ fn execute_l1_transfer(
         L1MemoAction::FillClaim { claim_id } => {
             let mut claim = read_claim_w(w, claim_id)?
                 .ok_or_else(|| EngineError::Rejected("claim not found".into()))?;
-            if claim.status != ClaimStatus::Active || block_num >= claim.expires_block {
-                return Err(EngineError::Rejected("claim is not active".into()));
+            // SECURITY_V2 late payment for an already-expired claim: settled from the order's unclaimed
+            // tokens (the expiry hook has already moved this claim's tokens back into `sell_available`).
+            let mut late_order: Option<OrderRecord> = None;
+            if block_num < SECURITY_V2_ACTIVATION_BLOCK {
+                if claim.status != ClaimStatus::Active || block_num >= claim.expires_block {
+                    return Err(EngineError::Rejected("claim is not active".into()));
+                }
+                if tr.from != claim.buyer
+                    || tr.to != claim.seller
+                    || tr.amount_raw != claim.expected_hive
+                {
+                    return Err(EngineError::Rejected("L1 HIVE transfer does not match claim".into()));
+                }
+            } else {
+                if tr.from != claim.buyer || tr.to != claim.seller {
+                    return Err(EngineError::Rejected(
+                        "fill sender/recipient does not match claim buyer/seller".into(),
+                    ));
+                }
+                // Overpayment settles normally; the seller keeps the excess.
+                if tr.amount_raw < claim.expected_hive {
+                    return Err(EngineError::Rejected("fill amount below claim expected_hive".into()));
+                }
+                match claim.status {
+                    // Tokens are still reserved for this claim: on or before `expires_block` (the hook
+                    // expires claims one block later), or past it while the expiry hook is backlogged.
+                    ClaimStatus::Active => {}
+                    ClaimStatus::Expired => {
+                        let order = read_order_w(w, claim.order_id)?
+                            .filter(|o| {
+                                o.status == OrderStatus::Open
+                                    && o.expiry_block > block_num
+                                    && o.sell_available >= claim.token_amount
+                            })
+                            .ok_or_else(|| {
+                                EngineError::Rejected(
+                                    "claim expired and its order can no longer cover it".into(),
+                                )
+                            })?;
+                        late_order = Some(order);
+                    }
+                    ClaimStatus::Filled => {
+                        return Err(EngineError::Rejected("claim already filled".into()));
+                    }
+                }
             }
-            if tr.from != claim.buyer
-                || tr.to != claim.seller
-                || tr.amount_raw != claim.expected_hive
-            {
-                return Err(EngineError::Rejected("L1 HIVE transfer does not match claim".into()));
-            }
+            let late = late_order.is_some();
 
             claim.status = ClaimStatus::Filled;
             let token_sym = claim.token.clone();
@@ -3446,8 +3608,11 @@ fn execute_l1_transfer(
             let fee_to = claim.fee_to.clone();
             let partner_bps = claim.fee_bps.min(MAX_PARTNER_FEE_BPS);
             let exp_blk = claim.expires_block;
+            let expected_hive = claim.expected_hive;
             m.claims.insert(claim_id, claim);
-            m.active_claims_expiry_del.insert((exp_blk, claim_id));
+            if !late {
+                m.active_claims_expiry_del.insert((exp_blk, claim_id));
+            }
 
             // Base 0.25% protocol fee ALWAYS routes to `CLAIM_FEE_ACCOUNT` (`@hive-swap-fees`),
             // plus optional partner fee up to 0.75% (`75 bps`, 1.00% max total).
@@ -3484,8 +3649,17 @@ fn execute_l1_transfer(
                 }
             }
 
-            if let Some(mut order) = read_order_w(w, oid)? {
-                order.sell_claimed = order.sell_claimed.saturating_sub(tok_amt);
+            let order = match late_order {
+                Some(mut o) => {
+                    o.sell_available -= tok_amt;
+                    Some(o)
+                }
+                None => read_order_w(w, oid)?.map(|mut o| {
+                    o.sell_claimed = o.sell_claimed.saturating_sub(tok_amt);
+                    o
+                }),
+            };
+            if let Some(mut order) = order {
                 if order.sell_available == 0 && order.sell_claimed == 0 && order.status == OrderStatus::Open {
                     order.status = OrderStatus::Filled;
                     m.open_orders_expiry_del.insert((order.expiry_block, oid));
@@ -3500,26 +3674,27 @@ fn execute_l1_transfer(
                 m.orders.insert(oid, order);
             }
 
-            m.events.push((
-                "order.filled".into(),
-                buyer,
-                serde_json::json!({
-                    "claim_id": claim_id,
-                    "order_id": oid,
-                    "seller": seller,
-                    "token": token_sym,
-                    "token_amount": tok_amt.to_string(),
-                    "hive_amount": tr.amount_raw.to_string(),
-                    "protocol_fee": protocol_fee.to_string(),
-                    "partner_fee": partner_fee.to_string(),
-                    "partner_fee_to": fee_to,
-                    "referrer_fee": (protocol_fee + partner_fee).to_string(),
-                }),
-            ));
+            let mut details = serde_json::json!({
+                "claim_id": claim_id,
+                "order_id": oid,
+                "seller": seller,
+                "token": token_sym,
+                "token_amount": tok_amt.to_string(),
+                "hive_amount": tr.amount_raw.to_string(),
+                "protocol_fee": protocol_fee.to_string(),
+                "partner_fee": partner_fee.to_string(),
+                "partner_fee_to": fee_to,
+                "referrer_fee": (protocol_fee + partner_fee).to_string(),
+            });
+            if late {
+                details["late"] = serde_json::Value::Bool(true);
+            }
+            m.events.push(("order.filled".into(), buyer, details));
+            // Candles use the order's price; any overpayment is a tip to the seller, not a trade price.
             let trade = SettledTrade {
                 symbol: token_sym,
                 token_amount: tok_amt,
-                hive_amount: tr.amount_raw,
+                hive_amount: expected_hive,
             };
             Ok(Some(("l1.fill_order".into(), m, Some(trade))))
         }
@@ -3527,7 +3702,12 @@ fn execute_l1_transfer(
         L1MemoAction::FillIntent { intent_id } => {
             let mut intent = read_intent_w(w, intent_id)?
                 .ok_or_else(|| EngineError::Rejected("intent not found".into()))?;
-            if intent.status != IntentStatus::Open || block_num >= intent.expiry_block {
+            let past_expiry = if block_num >= SECURITY_V2_ACTIVATION_BLOCK {
+                block_num > intent.expiry_block
+            } else {
+                block_num >= intent.expiry_block
+            };
+            if intent.status != IntentStatus::Open || past_expiry {
                 return Err(EngineError::Rejected("intent is not open".into()));
             }
             if tr.from != intent.solver
@@ -3722,8 +3902,11 @@ fn apply_mutations(
             t.insert((s.as_str(), a.as_str()), ())?;
         }
     }
-    if !m.hp_launches_by_delegatee_add.is_empty() {
+    if !m.hp_launches_by_delegatee_add.is_empty() || !m.hp_launches_by_delegatee_del.is_empty() {
         let mut t = w.open_table(HP_LAUNCHES_BY_DELEGATEE)?;
+        for (del, sym) in &m.hp_launches_by_delegatee_del {
+            t.remove((del.as_str(), sym.as_str()))?;
+        }
         for (del, sym) in &m.hp_launches_by_delegatee_add {
             t.insert((del.as_str(), sym.as_str()), ())?;
         }
@@ -3882,7 +4065,7 @@ fn hash_framed(h: &mut blake3::Hasher, data: &[u8]) {
     h.update(data);
 }
 
-fn compute_checkpoint_root(w: &WriteTransaction) -> Result<blake3::Hash, EngineError> {
+fn compute_checkpoint_root(w: &WriteTransaction, block_num: u64) -> Result<blake3::Hash, EngineError> {
     let mut h = blake3::Hasher::new();
     hash_framed(&mut h, b"hivedex:checkpoint:v1");
 
@@ -3934,6 +4117,64 @@ fn compute_checkpoint_root(w: &WriteTransaction) -> Result<blake3::Hash, EngineE
     hash_u64_bytes!(b"orders", ORDERS);
     hash_u64_bytes!(b"claims", CLAIMS);
     hash_u64_bytes!(b"intents", INTENTS);
+
+    // SECURITY_V2: also commit to the consensus id counters and the index tables the executor reads
+    // (open/pending caps, HP launch matching, staker sets, expiry/unlock queues). `next_event_id` is
+    // left out on purpose: events are non-consensus.
+    if block_num >= SECURITY_V2_ACTIVATION_BLOCK {
+        hash_framed(&mut h, b"meta");
+        {
+            let meta = w.open_table(META)?;
+            for key in ["next_order_id", "next_claim_id", "next_intent_id", "next_unstake_id"] {
+                hash_framed(&mut h, key.as_bytes());
+                h.update(&read_u64_meta(&meta, key)?.to_be_bytes());
+            }
+        }
+        macro_rules! hash_str_u64 {
+            ($label:expr, $tbl:expr) => {{
+                hash_framed(&mut h, $label);
+                let t = w.open_table($tbl)?;
+                for entry in t.iter()? {
+                    let (k, v) = entry?;
+                    hash_framed(&mut h, k.value().as_bytes());
+                    h.update(&v.value().to_be_bytes());
+                }
+            }};
+        }
+        macro_rules! hash_str_pair_set {
+            ($label:expr, $tbl:expr) => {{
+                hash_framed(&mut h, $label);
+                let t = w.open_table($tbl)?;
+                for entry in t.iter()? {
+                    let (k, _) = entry?;
+                    let (a, b) = k.value();
+                    hash_framed(&mut h, a.as_bytes());
+                    hash_framed(&mut h, b.as_bytes());
+                }
+            }};
+        }
+        hash_str_u64!(b"account_open_orders", ACCOUNT_OPEN_ORDERS);
+        hash_str_u64!(b"account_open_intents", ACCOUNT_OPEN_INTENTS);
+        hash_str_u64!(b"account_pending_unstakes", ACCOUNT_PENDING_UNSTAKES);
+        hash_str_pair_set!(b"hp_launches_by_delegatee", HP_LAUNCHES_BY_DELEGATEE);
+        hash_str_pair_set!(b"stakers_by_symbol", STAKERS_BY_SYMBOL);
+        macro_rules! hash_u64_pair_set {
+            ($label:expr, $tbl:expr) => {{
+                hash_framed(&mut h, $label);
+                let t = w.open_table($tbl)?;
+                for entry in t.iter()? {
+                    let (k, _) = entry?;
+                    let (a, b) = k.value();
+                    h.update(&a.to_be_bytes());
+                    h.update(&b.to_be_bytes());
+                }
+            }};
+        }
+        hash_u64_pair_set!(b"open_orders_by_expiry", OPEN_ORDERS_BY_EXPIRY);
+        hash_u64_pair_set!(b"active_claims_by_expiry", ACTIVE_CLAIMS_BY_EXPIRY);
+        hash_u64_pair_set!(b"open_intents_by_expiry", OPEN_INTENTS_BY_EXPIRY);
+        hash_u64_pair_set!(b"pending_unstakes_by_unlock", PENDING_UNSTAKES_BY_UNLOCK);
+    }
 
     Ok(h.finalize())
 }
@@ -4341,9 +4582,11 @@ fn staged_owned_stake(
 
 fn count_active_hp_launches_for_delegatee(
     w: &WriteTransaction,
-    m: &OpMutations,
+    m: &mut OpMutations,
     delegatee: &str,
+    block_num: u64,
 ) -> Result<usize, EngineError> {
+    let v2 = block_num >= SECURITY_V2_ACTIVATION_BLOCK;
     let idx = w.open_table(HP_LAUNCHES_BY_DELEGATEE)?;
     let mut syms = BTreeSet::new();
     for entry in idx.range((delegatee, "")..=(delegatee, "\u{10ffff}"))? {
@@ -4358,9 +4601,16 @@ fn count_active_hp_launches_for_delegatee(
     let mut active = 0usize;
     for sym in syms {
         if let Some(tok) = staged_token(w, m, &sym)? {
-            if let Some(hp) = tok.hp_launch {
+            if let Some(mut hp) = tok.hp_launch {
+                // SECURITY_V2: judge by the launch's state at `block_num` and prune finished ones.
+                if v2 {
+                    advance_hp_launch_pool(&mut hp, block_num)?;
+                }
                 if hp.active_blocks_elapsed < hp.duration_blocks {
                     active += 1;
+                } else if v2 {
+                    m.hp_launches_by_delegatee_del
+                        .insert((delegatee.to_string(), sym));
                 }
             }
         }
@@ -4448,6 +4698,14 @@ fn execute_l1_delegate_vests(
         };
         // Settle pool emissions up to `block_num` before updating delegator shares
         advance_hp_launch_pool(&mut hp, block_num)?;
+        // SECURITY_V2: a finished launch emits nothing more, so delegation changes no longer affect
+        // anyone's rewards (claims read `HP_DELEGATORS`, not this index). Drop it from the index so
+        // this lookup stays bounded by the delegatee's active launches.
+        if block_num >= SECURITY_V2_ACTIVATION_BLOCK && hp.active_blocks_elapsed >= hp.duration_blocks {
+            m.hp_launches_by_delegatee_del
+                .insert((dv.delegatee.clone(), sym.clone()));
+            touched = true;
+        }
 
         let dk = symbol_account_key(&sym, &dv.delegator);
         let mut rec = read_hp_delegator_w(w, &dk)?.unwrap_or(HpDelegatorRecord {
@@ -4506,3 +4764,7 @@ fn execute_l1_delegate_vests(
         Ok(None)
     }
 }
+
+#[cfg(test)]
+#[path = "security_v2_tests.rs"]
+mod security_v2_tests;

@@ -26,7 +26,7 @@ pub enum ProtocolError {
     ZeroAmount,
 }
 
-fn is_canonical_u128_str(s: &str) -> bool {
+pub(crate) fn is_canonical_u128_str(s: &str) -> bool {
     if s.is_empty() || s.len() > 39 || !s.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
@@ -261,6 +261,53 @@ fn has_unsafe_text_chars(s: &str) -> bool {
     })
 }
 
+/// Unicode general category `Cf` (format: zero-width, joiners, bidi marks, BOM, tags, ...) plus the
+/// Hangul filler letters that also render as nothing.
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+/// Combining marks and variation selectors from the main combining blocks.
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FE20}'..='\u{FE2F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
 fn validate_optional_url(url: &str, allow_ipfs: bool) -> Result<(), ProtocolError> {
     if url.is_empty() {
         return Ok(());
@@ -313,6 +360,22 @@ impl TokenMetadata {
         validate_optional_url(&self.icon_url, true)?;
         validate_optional_url(&self.website, false)?;
         validate_optional_url(&self.metadata_uri, true)?;
+        Ok(())
+    }
+
+    /// Extra `name` rules from `SECURITY_V2_ACTIVATION_BLOCK`: no invisible/format characters and no
+    /// name made only of combining marks (and whitespace).
+    pub fn validate_name_v2(&self) -> Result<(), ProtocolError> {
+        let combining_only = self.name.chars().any(is_combining_mark)
+            && self
+                .name
+                .chars()
+                .all(|c| is_combining_mark(c) || c.is_whitespace());
+        if combining_only || self.name.chars().any(is_invisible_format_char) {
+            return Err(ProtocolError::InvalidPayload(
+                "token name contains invisible format characters or only combining marks",
+            ));
+        }
         Ok(())
     }
 }

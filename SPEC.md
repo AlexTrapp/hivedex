@@ -2,84 +2,94 @@
 
 **Protocol ID:** `hivedex`
 **License:** MIT OR Apache-2.0
-**Design Principle:** Zero admin keys, zero mutable smart contracts, zero custodial protocol bridge, 100% deterministic integer state machine indexed directly from Hive Layer 1 irreversible blocks.
+**Design Principle:** Zero admin keys, zero mutable smart contracts, zero custody. Every trade settles in native Hive L1 `HIVE` paid directly from buyer to seller. State is a 100% deterministic integer state machine indexed from Hive Layer 1 irreversible blocks.
+
+This document describes what `crates/protocol` and `crates/engine` implement. If the two disagree, the code is authoritative and this file is a bug.
 
 ---
 
 ## 1. Ingestion, Ordering & Authentication
 
 - **Finality & Hash Chain:** Nodes index strictly up to Hive's `last_irreversible_block_num` (LIB), verify `block_id` 4-byte prefix matches `block_num`, and enforce continuous `block.previous == prev_block.block_id` links.
-- **Ordering:** Operations are executed in canonical `(block_num, tx_idx, op_idx)` order.
-- **Active-key enforcement (all `custom_json` ops):**
-  - `id == "hivedex"`
-  - `required_auths.len() == 1` and `required_posting_auths.is_empty()`
-  - `sender = required_auths[0]`
-  - UTF-8 JSON payload size `<= 8192` bytes. Posting-key `custom_json` ops are rejected.
-- **Hive L1 `transfer` triggers:** Parsed deterministically from native Hive L1 `transfer` operations (`from`, `to`, `amount`, `memo`).
+- **Ordering:** Per block, the expiry hooks (§3.4) run first, then operations execute in canonical `(tx_idx, op_idx)` order.
+- **`custom_json` authentication:**
+  - `id == "hivedex"`, UTF-8 JSON payload `<= 8192` bytes.
+  - Default: exactly 1 Active authority (`required_auths.len() == 1`, `required_posting_auths` empty); `sender = required_auths[0]`.
+  - Exactly 1 Posting authority (and no Active authority) is accepted **only** for `token.claim_launch`, `token.claim_stake_rewards`, `node.announce`, `node.remove`, `node.heartbeat`, `solver.announce` and `solver.remove`. Every other op rejects posting auth.
+- **Hive L1 triggers:** native `transfer` ops (`from`, `to`, `amount`, `memo`) with a `hivedex:` memo (§3.1, §3.3), and `delegate_vesting_shares` ops for HP launches (§3.2). Only `HIVE` transfers can trigger state changes; `HBD` transfers never do.
 
 ## 2. Numeric Types & Validation
 
-- **Amounts:** Unsigned `u128` raw base units, serialized as canonical base-10 strings in JSON (`"1000000"`, no leading zeros except `"0"`).
-- **Intermediate math:** `U256` (`ruint`), zero floating-point arithmetic anywhere in consensus.
-- **Token symbols:** `^[A-Z][A-Z0-9]{1,9}$` (2–10 uppercase ASCII alphanumeric chars starting with a letter). Native L1 symbols (`HIVE`, `HBD`, `VESTS`, `HP`, `STEEM`, `SBD`) are permanently reserved.
+- **Amounts:** Unsigned `u128` raw base units, serialized as canonical base-10 strings in JSON (`"1000000"`: ASCII digits only, no sign, no leading zeros except `"0"`).
+- **L1 memo numbers:** Before block `112,640,000` (`SECURITY_V2_ACTIVATION_BLOCK`), numeric memo fields are parsed leniently (`+5` and `005` read as `5`). From that block, every numeric memo field (order, claim and intent ids, HIVE amount, partner bps) must be canonical like a JSON amount; a memo with a non-canonical number is ignored.
+- **Intermediate math:** `U256`/`U512` (`ruint`); no floating-point arithmetic anywhere in consensus.
+- **Token symbols:** `^[A-Z][A-Z0-9]{1,9}$`. Native L1 symbols (`HIVE`, `HBD`, `VESTS`, `HP`, `STEEM`, `SBD`) are permanently reserved.
 - **Token precision:** `0..=8` decimals; `max_supply` in `1..=10^27` raw units.
-- **Hive L1 assets:** `HIVE` and `HBD` always have precision `3` (`1.000 HIVE` = `1_000` raw units).
+- **Hive L1 assets:** `HIVE` has precision `3` (`1.000 HIVE` = `1_000` raw units).
 - **Hive account names:** 3–16 lowercase chars (`a-z`, `0-9`, `-`, `.`, no `--`) matching Hive L1 account rules.
-- **Token metadata (shared with future NFT collections):** `name <= 64B`, `description <= 280B` (no control or Unicode bidi-spoofing chars), `icon_url <= 256B` (`https://` or `ipfs://`), `website <= 256B` (`https://`), `metadata_uri <= 256B` (`https://` or `ipfs://`).
+- **Token metadata:** `name <= 64B`, `description <= 280B` (neither may contain control characters or Unicode bidi overrides), `icon_url <= 256B` (`https://` or `ipfs://`), `website <= 256B` (`https://`), `metadata_uri <= 256B` (`https://` or `ipfs://`). From block `112,640,000`, `token.create` and `token.set_meta` also reject a `name` containing an invisible format character (Unicode category `Cf`, e.g. `U+200B..U+200F`, `U+2060..U+2064`, `U+FEFF`, plus the Hangul filler letters) or made only of combining marks (and whitespace).
+- **Optional L2 memos** (`token.issue`, `token.transfer`, `token.burn`, `token.distribute_stakers`): `<= 256B`, no control or bidi characters.
 
 ## 3. Operations & Native L1 Triggers
 
 ### 3.1 Tokens
-- **Symbol Reservation (Single L1 `transfer`):** Send `1.000 HIVE` (`1_000` raw) to `@hive-swap-fees` with memo `hivedex:reserve:<SYMBOL>` to prevent zero-cost symbol squatting & token-list spam. Reserves `<SYMBOL>` for `from` for `1_000` blocks. Both ops (`reserve` + `token.create`) can be batched in a single atomic Hive L1 transaction.
-- **`token.create` (`custom_json`):** Consumes sender's active reservation for `symbol`. Immutable fields: `precision`, `max_supply`, `mintable`, `mode` (`"standard"` | `"l1_backed"`), optional `initial_supply` (minted to creator; required `> 0` if `mode == "standard" && !mintable`), optional `unstake_cooldown_blocks` (`0` = staking disabled, or `1_200..=806_400` = 1h–28d).
-  - If `mode == "l1_backed"`: requires `backing_asset` (`"HIVE"` | `"HBD"`), `vault_account == sender` (and `!= "null"`), `withdraw_fee_bps` (`0..=100`); forces `precision = 3`, `mintable = false`, `max_supply = MAX_SUPPLY_CAP`, `initial_supply = 0`, `unstake_cooldown_blocks = 0`.
-- **`token.issue` (`custom_json`):** Issuer mints `amount` to `to` (`mode == "standard"`, `mintable == true`, `supply + amount <= max_supply`).
-- **`token.renounce_mint` (`custom_json`):** Irreversibly sets `mintable = false` (rejects if already `false`).
-- **`token.transfer_issuer` (`custom_json`):** Issuer transfers issuer role to `new_issuer` (setting `new_issuer = "null"` permanently locks both minting and metadata).
-- **`token.transfer` (`custom_json`):** Moves `amount` of `symbol` from `sender` to `to` (`to != sender && to != "null"`, optional `memo <= 256` bytes).
-- **`token.burn` (`custom_json`):** Burns `amount` of `symbol` from `sender` (optional `memo <= 256` bytes). For `l1_backed` tokens, requires `amount >= 1.000` (`1_000` raw), waives fee if `sender == vault_account` (otherwise deducts `withdraw_fee_bps` credited to `vault_account` on L2), and enqueues an indexed `WithdrawalRecord`.
-- **`token.set_meta` (`custom_json`):** Issuer updates bounded XSS-safe metadata (`name`, `icon_url`, `website`, `description`, `metadata_uri`), subject to a `100`-block cooldown between updates.
-- **Native Token Staking & Delegation (`unstake_cooldown_blocks > 0`, zero protocol inflation):**
-  - **`token.stake`:** Instant lock from sender's liquid balance to staked balance (optional `to != "null"` stakes directly to another account).
-  - **`token.unstake`:** Moves owned staked balance into an O(K) indexed cooldown queue (max `10` pending unstakes/undelegates per `(account, symbol)`); auto-releases to liquid balance at `block_num + unstake_cooldown_blocks`.
-  - **`token.cancel_unstake`:** Immediately cancels a pending `unstake` (not `undelegate`) and returns tokens to staked balance.
-  - **`token.delegate`:** Lends effective stake weight to `to` (`to != sender && to != "null"`) without transferring ownership (`to` cannot unstake or re-delegate it).
-  - **`token.undelegate`:** Immediately removes delegated weight from `from` and places tokens in the owner's cooldown queue before returning to staked balance.
-  - **Snapshot RPC:** `GET /v1/stakers/{symbol}` returns indexed effective stake (`staked + delegated_in`) for off-chain curation/governance rewards.
+- **Symbol Reservation (L1 `transfer`):** Send `>= 50.000 HIVE` (`50_000` raw) to `@hive-swap.com` with memo `hivedex:reserve:<SYMBOL>`. Reserves `<SYMBOL>` for `from` for `1_000` blocks. Rejected while the symbol exists or another reservation is still active. Reservation and `token.create` can be batched in one atomic Hive L1 transaction.
+- **`token.create`:** Consumes the sender's active reservation. Immutable fields: `precision`, `max_supply`, `mintable`, optional `initial_supply` (minted to the creator; must be `> 0` if `!mintable` and there is no `hp_launch`), optional `unstake_cooldown_blocks` (`0` = staking disabled, or `1_200..=806_400`), optional `metadata`, optional `hp_launch` (§3.2).
+- **`token.issue`:** Issuer mints `amount > 0` to `to != @null` while `mintable` and `supply + amount <= max_supply`.
+- **`token.renounce_mint`:** Issuer irreversibly sets `mintable = false`.
+- **`token.transfer_issuer`:** Issuer hands the role to `new_issuer`; `@null` also sets `mintable = false` and freezes metadata.
+- **`token.transfer`:** Moves `amount > 0` from `sender` to `to` (`to != sender`, `to != @null`).
+- **`token.burn`:** Burns `amount > 0` from `sender` and reduces `supply`.
+- **`token.set_meta`:** Issuer replaces `metadata`, at most once per `100` blocks.
+- **Staking & delegation** (only when `unstake_cooldown_blocks > 0`, zero protocol inflation):
+  - **`token.stake`:** Liquid -> staked, optionally to another account (`to != @null`).
+  - **`token.unstake`:** Owned stake enters a cooldown queue (max `10` pending unstakes/undelegates per `(account, symbol)`) and returns to liquid balance at `block_num + unstake_cooldown_blocks`.
+  - **`token.cancel_unstake`:** Cancels a pending `unstake` (not an `undelegate`) before it matures and returns it to staked balance.
+  - **`token.delegate`:** Lends stake weight to `to` (`to != sender`, `to != @null`) without transferring ownership.
+  - **`token.undelegate`:** Removes delegated weight from `from` at once; the tokens return to the owner's stake after the cooldown.
+  - **`token.distribute_stakers`:** Sender pays `amount` of liquid tokens pro-rata to all owned stake in O(1) (`acc_reward_per_share`).
+  - **`token.claim_stake_rewards`:** Moves the sender's accrued staker rewards to liquid balance.
+  - **Snapshot RPC:** `GET /v1/stakers/{symbol}` returns indexed effective stake (`staked + delegated_in`).
 
-### 3.2 AMM Liquidity Pools (`x * y = k`)
-Canonical pool ID: `<token_a>:<token_b>:<total_fee_bps>` where `token_a < token_b` lexicographically (one pool per unordered pair per fee tier, preventing 100 bps fee-tier squatting).
-Allowed `total_fee_bps` tiers: `25` (0.25%), `50` (0.50%), `100` (1.00%).
+### 3.2 HP Delegation Fair Launches (`token.create` with `hp_launch`)
+- Config: `delegatee` (must equal the creator from block `112,550,500`; never `@null`), `duration_blocks` (`28_800..=52_560_000`), `start_delay_blocks` (`0..=201_600`), `emission_curve` (`flat` | `decay` | `halving`), `stake_on_claim` (requires staking enabled).
+- Requires `mintable = false`; `initial_supply` (creator allocation) `<= 20%` of `max_supply`; the rest (`launch_supply > 0`) is emitted to HP delegators. At most `3` active launches per delegatee.
+- Every L1 `delegate_vesting_shares` to `delegatee` updates the delegator's share. Emission only advances while some HP is delegated, so the full `launch_supply` reaches delegators. A launch is finished once `duration_blocks` active blocks have elapsed.
+- **`token.claim_launch`:** Mints the sender's accrued launch rewards (liquid, or staked if `stake_on_claim`).
+- From block `112,640,000`, a finished launch is removed from the delegatee index the first time a delegation to that delegatee, a `token.claim_launch` for it, or a new launch by that delegatee touches it. Later delegation changes are ignored (they could not change rewards any more); rewards already earned stay claimable.
 
-- **`pool.create`:** Seeds `(amount_a, amount_b)` into a new pool. Computes `lp = isqrt(amount_a * amount_b)`. Requires `lp > 1_000`. Locks `MINIMUM_LIQUIDITY = 1_000` LP units permanently to `@null`; credits `lp - 1_000` to `sender`.
-- **`pool.add_liquidity`:** Deposits optimal proportional `(used_a, used_b)` within `(amount_a_desired, amount_b_desired)` and `>= (min_a, min_b)` before `max_block`.
-- **`pool.remove_liquidity`:** Burns `lp_shares` and returns proportional `(out_a, out_b) >= (min_a, min_b)` before `max_block`.
-- **`pool.swap`:** Atomic 1–3 hop swap (`route`, `token_in`, `amount_in`, `min_out`, `max_block`, optional `fee_to`).
-  - Per hop `i` (all `U256`):
-    - `total_fee = ceil_div(amt_in * total_fee_bps, 10_000)`
-    - `ref_fee = (i == 0 && fee_to is valid && fee_to != sender) ? (total_fee / 2) : 0`
-    - `amt_quoted = amt_in - total_fee`
-    - `amt_out = floor_div(res_out * amt_quoted, res_in + amt_quoted)`
-    - `res_in' = res_in + (amt_in - ref_fee)` (LP fee `total_fee - ref_fee` stays in reserves)
-    - `res_out' = res_out - amt_out`
-    - If `ref_fee > 0`, credit `fee_to` with `ref_fee` in `token_in`.
-  - If any hop fails or `final_out < min_out`, the entire op reverts with zero balance change and zero fee.
+### 3.3 Native L1 HIVE Orderbook (Zero-Custody Claim-Lock)
+- **`order.create`:** Seller locks `sell_amount > 0` of `token`, asking `want_hive >= 1.000 HIVE` (raw L1 units), `min_fill_hive` (`1.000 HIVE..=want_hive`, default `1.000`), `expiry_block` `60..=864_000` blocks ahead. Max `25` open orders per `(account, token)` and `2_000` per account.
+- **`order.cancel`:** Seller returns the unclaimed `sell_available` and closes the order. Tokens under active claims stay reserved for those claims.
+- **Claim lock (L1 `transfer` to `@hive-swap-fees`):** Memo `hivedex:claim:<order_id>:<hive_amount>[:<fee_to>[:<fee_bps>]]`, paying at least `max(0.010 HIVE, ceil(hive_amount * 10 / 10_000))` in HIVE. Requirements: order open, `order.expiry_block >= block_num + 30`, `from != seller`, `0 < hive_amount <= remaining HIVE value`, and `hive_amount >= min_fill_hive` unless it takes the whole remainder. Reserves `token_amount = floor(hive_amount * sell_total / want_hive)` (the full `sell_available` on a whole-remainder claim) for `from` until `expires_block = block_num + 60`.
+  - `fee_to` is an optional partner account. With no `fee_bps`, the partner fee is `25` bps; `fee_bps` may be `0..=75`. `fee_to` equal to the buyer, the seller, `@null` or `@hive-swap-fees`, or `fee_bps = 0`, means no partner fee.
+- **Order fill (L1 `transfer` buyer -> seller):** Memo `hivedex:fill:<claim_id>`, paid in HIVE from `claim.buyer` to `claim.seller`.
+  - Before block `112,640,000`: the amount must equal `expected_hive` exactly and `block_num < expires_block`.
+  - From block `112,640,000`: the fill is accepted when `block_num <= expires_block` (inclusive) and `amount >= expected_hive`; any overpayment stays with the seller, and the token amounts are unchanged.
+  - Settlement releases `token_amount` to the buyer minus fees (§3.5).
+- **Late fill (from block `112,640,000`):** A `hivedex:fill:<claim_id>` payment from the buyer to the seller of at least `expected_hive` for a claim that has already expired settles if the order is still open, has not reached its `expiry_block`, and still has `sell_available >= token_amount`. The tokens come out of `sell_available` (where the expiry hook returned them) with the same fees as a normal fill. Otherwise nothing changes.
+- **Unmatched fills:** Any `hivedex:fill:` or `hivedex:fill_intent:` transfer that settles nothing (wrong amount, asset, sender or recipient; unknown, filled or unsettleable claim or intent; non-canonical memo) is recorded as a `fill.unmatched` event with `tx_id`, `from`, `to`, `amount`, `asset`, `memo`, `reason` and the claim or intent id (max `64` per block). Events are not consensus state, so this does not affect `state_root`.
 
-### 3.3 Native L1 HIVE / HBD Orderbook (Zero-Custody Claim-Lock)
-- **`order.create` (`custom_json`):** Seller locks `sell_amount` of L2 `token`, asking for `want_asset` (`"HIVE"` | `"HBD"`), `want_amount` (raw L1 units), `min_fill_l1` (`>= 1_000`, default `1_000` = `1.000`, must yield `>= 1` output token), `expiry_block` (TTL `60..=864_000` blocks; max `50` simultaneous open orders per account).
-- **`order.cancel` (`custom_json`):** Unlocks all unclaimed tokens remaining on `order_id` and marks order closed.
-- **Claim Lock (L1 `transfer` to `@hive-swap-fees`):** Send `max(0.010, ceil(l1_amount * 10 / 10_000))` (at least `0.010` or `0.10%` of `l1_amount`) in `order.want_asset` to `@hive-swap-fees` with memo `hivedex:claim:<order_id>:<l1_amount>[:<fee_to>]`. Requires `>= 30` blocks before `order.expiry_block` and forbids partial claims that strand dust `< min_fill_l1`. Reserves `token_amount = floor(l1_amount * sell_total / want_total)` exclusively for `from` until `expires_block = min(block_num + 60, order.expiry_block)`.
-- **Order Fill (L1 `transfer` to `order.seller`):** Buyer sends exact `<l1_amount>` in `order.want_asset` directly to `order.seller` with memo `hivedex:fill:<claim_id>` on or before `claim.expires_block`. Atomically releases `token_amount` to `buyer` (if `fee_to` is set and `!= buyer && != seller`, credits `25 bps` of `token_amount` to `fee_to`).
-- **Auto-Expiry:** Processed deterministically via O(K) indexed expiry tables (capped at `500` expiries/block) at the start of every block; expired unpaid claims return tokens to the parent order (or to `seller` if the order has expired/closed).
+### 3.4 1-Click Sell Intents & Expiry Hooks
+- **`intent.sell`:** Locks `sell_amount > 0` of `token` for a designated `solver` (`!= sender`, `!= @null`) to pay `>= min_hive` (`>= 0.100 HIVE`) to the seller by `expiry_block` (`5..=120` blocks ahead). Optional `fee_to` / `fee_bps` (`0..=75`; `fee_to` without `fee_bps` = `25` bps). Max `10` open intents per `(account, token)` and `200` per account.
+- **Intent fill (L1 `transfer` solver -> seller):** Memo `hivedex:fill_intent:<intent_id>`, `amount >= min_hive`. Before block `112,640,000` it must arrive at `block_num < expiry_block`; from that block, at `block_num <= expiry_block`.
+- **`intent.cancel`:** Seller reclaims an open intent only after its fill window has closed.
+- **Expiry hooks** (start of every block, O(K) indexed, at most `500` per kind per block): expired claims return their tokens to the order if it is still open and before its `expiry_block`, otherwise to the seller; orders past `expiry_block` refund `sell_available` to the seller; expired intents refund the seller; matured unstakes/undelegates are released. Before block `112,640,000` a claim or intent is expired at the start of its expiry block; from that block, at the start of the block after it.
 
-### 3.4 L1-Backed Vault Triggers (`mode == "l1_backed"`)
-- **Auto Peg-In (L1 `transfer` to `vault_account`):** Matching `backing_asset` with memo `""`, `"hivedex:peg"`, or `"hivedex:peg:<recipient>"` mints `amount` 1:1 to recipient (or `from`) and increments `vault.tracked_l1_balance`. Memo `"hivedex:refill"` adds reserve without minting. Other memos increment `tracked_l1_balance` and emit `vault.unmatched_deposit`.
-- **Withdraw Fulfilled (L1 `transfer` from `vault_account`):** Memo `"hivedex:withdraw:<burn_id>"` matching a pending withdrawal with `tr.to == withdrawal.account` and `tr.amount_raw >= withdrawal.net_l1_amount` marks it `Fulfilled` and records payout latency.
-- **Solvency Watch:** Every L1 outflow from `vault_account` in `backing_asset` decrements `vault.tracked_l1_balance` (including vault-to-vault transfers). `solvent = tracked_l1_balance >= l2_supply + pending_withdrawals`.
+### 3.5 Fees
+- **Trade fee:** every order fill and intent fill pays `ceil(token_amount * 25 / 10_000)` (`0.25%`) to `@hive-swap-fees`, capped at `token_amount - 1`.
+- **Partner fee:** `ceil(token_amount * fee_bps / 10_000)` to `fee_to`, capped so the buyer or solver receives at least `1` raw unit. Total fees are at most `1.00%`.
+- **Claim lock fee:** paid in L1 HIVE to `@hive-swap-fees` (§3.3); kept whether or not the claim is filled.
+- **Symbol reservation:** `>= 50.000 HIVE` to `@hive-swap.com` (§3.1).
 
 ## 4. State Root, Pruning & Upgrades
 
-- **Rolling `state_root`:** `blake3(prev_state_root || block_num_be || canonical_mutations_bytes)`. Historical roots are served via `GET /v1/state-root/{block}` for multi-node quorum consensus verification.
-- **Full Checkpoint Root:** Every `1_000` blocks, framed streaming Blake3 over all sorted consensus tables and consensus `META` counters.
-- **History Pruning, Archive Mode & OHLCV Candles:** Non-consensus `EVENTS`, `TX_RESULTS`, and short-timeframe candles (`5m` > 7d, `15m` > 30d, `1h` > 180d; `4h` & `1d` kept forever) are pruned by default (`HIVEDEX_HISTORY_DAYS=7`) with daily `redb` compaction. Setting `HIVEDEX_HISTORY_DAYS=0` enables **Full Archive Mode** (retaining every event, tx result, and candle timeframe since `genesis_block` with zero change to `state_root` or `checkpoint_root`).
-- **Upgrades:** Consensus changes activate strictly at hardcoded future Hive block heights (`block_num >= V2_ACTIVATION_BLOCK`).
+- **Rolling `state_root`:** `blake3(prev_state_root || block_num_be || block_id || canonical_mutations_bytes)`. Historical roots are served via `GET /v1/state-root/{block}` for multi-node verification.
+- **Full Checkpoint Root:** Every `1_000` blocks, a framed streaming Blake3 over all sorted consensus tables (tokens, reservations, balances, stakes, delegations, unstakes, HP delegators, staker reward accounts, orders, claims, intents). From block `112,640,000` it also covers the `next_order_id` / `next_claim_id` / `next_intent_id` / `next_unstake_id` counters and the index tables `account_open_orders`, `account_open_intents`, `account_pending_unstakes`, `hp_launches_by_delegatee`, `stakers_by_symbol`, `open_orders_by_expiry`, `active_claims_by_expiry`, `open_intents_by_expiry` and `pending_unstakes_by_unlock`.
+- **History Pruning, Archive Mode & OHLCV Candles:** Non-consensus `EVENTS`, `TX_RESULTS` and short-timeframe candles (`5m` > 7d, `15m` > 30d, `1h` > 180d; `4h` & `1d` kept forever) are pruned by default (`HIVEDEX_HISTORY_DAYS=7`) with daily `redb` compaction. `HIVEDEX_HISTORY_DAYS=0` enables **Full Archive Mode**, with no change to `state_root` or `checkpoint_root`.
+- **Upgrades:** Consensus changes activate at hardcoded Hive block heights; blocks below a height replay under the old rules unchanged.
+
+| Activation block | Constant | Change |
+| --- | --- | --- |
+| `112,550,500` | `HP_DELEGATEE_SELF_ENFORCE_BLOCK` | HP launch `delegatee` must be the token creator. |
+| `112,640,000` | `SECURITY_V2_ACTIVATION_BLOCK` | Inclusive claim/intent fill expiry; overpaid and late order fills; canonical memo numbers; invisible/combining-only token names rejected; finished HP launches pruned from the delegatee index; checkpoint covers id counters and index tables. |

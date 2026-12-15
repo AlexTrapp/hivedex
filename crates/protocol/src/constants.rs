@@ -7,6 +7,12 @@ pub const PROTOCOL_VERSION: &str = "1.0.0";
 /// from this block to reach the canonical `state_root` (default for `hivedexd --genesis-block`).
 pub const MAINNET_GENESIS_BLOCK: u64 = 112_549_930;
 
+/// SECURITY_V2 consensus upgrade height. Blocks below this replay byte-for-byte under the original
+/// rules; from this block on: inclusive claim/intent fill expiry, overpaid and late L1 fills, canonical
+/// memo numbers, invisible-character token names rejected, finished HP launches pruned from the
+/// delegatee index, and consensus index tables + `META` id counters folded into `checkpoint_root`.
+pub const SECURITY_V2_ACTIVATION_BLOCK: u64 = 112_640_000;
+
 /// Hive's native burn account.
 pub const NULL_ACCOUNT: &str = "null";
 

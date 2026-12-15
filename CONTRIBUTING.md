@@ -43,6 +43,17 @@ HiveDEX V2 nodes derive identical state purely from Hive Layer-1 blocks starting
 - **Never** alter execution rules retroactively for already-finalized blocks.
 - Any consensus or state-transition change **must** be gated behind a future Hive block height constant (activation block) so full replays from genesis `112549930` remain 100% deterministic and produce identical `state_root` hashes across all nodes.
 
+### Network Upgrades (Activation Heights)
+
+Consensus changes take effect at a fixed Hive block. Every node must run a release that knows an activation height **before** the chain reaches it; a node that does not will compute a different `state_root` from that block on. Blocks below each height replay under the old rules, so an upgraded node can still resync from genesis.
+
+| Activation block | Constant | Change | Operator action |
+| --- | --- | --- | --- |
+| `112,550,500` | `HP_DELEGATEE_SELF_ENFORCE_BLOCK` | HP launch `delegatee` must be the token creator. | None (already active). |
+| `112,640,000` | `SECURITY_V2_ACTIVATION_BLOCK` | Inclusive claim/intent fill expiry, overpaid and late order fills, canonical memo numbers, stricter token names, HP launch index pruning, wider `checkpoint_root`. See [SPEC.md](SPEC.md). | **Upgrade `hivedexd` before Hive block 112,640,000.** No resync is needed. |
+
+New activation constants live in `crates/protocol/src/constants.rs` and must come with a test that replays ops on both sides of the height.
+
 ---
 
 ## Forking & Project Continuity

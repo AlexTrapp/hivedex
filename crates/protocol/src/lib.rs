@@ -116,6 +116,60 @@ mod tests {
     }
 
     #[test]
+    fn security_v2_canonical_memo_numbers_and_invisible_names() {
+        // Legacy parser accepts `+` and leading zeros; the SECURITY_V2 parser does not.
+        for memo in [
+            "hivedex:fill:+5",
+            "hivedex:fill:05",
+            "hivedex:fill_intent:007",
+            "hivedex:claim:+1:10000",
+            "hivedex:claim:1:010000",
+            "hivedex:claim:1:10000:peakd:075",
+            "hivedex:claim:1:10000:peakd:+75",
+        ] {
+            assert!(parse_l1_memo(memo).is_some(), "{memo}");
+            assert_eq!(parse_l1_memo_canonical(memo), None, "{memo}");
+        }
+        for memo in [
+            "hivedex:fill:0",
+            "hivedex:fill:5",
+            "hivedex:fill_intent:7",
+            "hivedex:claim:1:10000",
+            "hivedex:claim:1:10000:peakd",
+            "hivedex:claim:1:10000:peakd:0",
+            "hivedex:claim:1:10000:peakd:75",
+            "hivedex:reserve:PIZZA",
+            " hivedex:fill:5 ",
+        ] {
+            assert_eq!(parse_l1_memo_canonical(memo), parse_l1_memo(memo), "{memo}");
+            assert!(parse_l1_memo_canonical(memo).is_some(), "{memo}");
+        }
+
+        let named = |name: &str| TokenMetadata {
+            name: name.into(),
+            ..TokenMetadata::default()
+        };
+        for ok in ["", "Pizza Token", "Caf\u{00E9}", "Cafe\u{0301}", "  "] {
+            assert!(named(ok).validate_name_v2().is_ok(), "{ok:?}");
+        }
+        for bad in [
+            "ZERO\u{200B}WIDTH",
+            "JOIN\u{200D}ER",
+            "WORD\u{2060}JOINER",
+            "\u{FEFF}BOM",
+            "SOFT\u{00AD}HYPHEN",
+            "TAG\u{E0041}",
+            "\u{3164}",
+            "\u{0301}\u{0301}",
+            " \u{20DD} ",
+        ] {
+            // Accepted by the legacy rules, rejected by SECURITY_V2.
+            assert!(named(bad).validate().is_ok(), "{bad:?}");
+            assert!(named(bad).validate_name_v2().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn custom_json_auth_rules() {
         let intent_json = r#"{"op":"intent.sell","token":"PIZZA","sell_amount":"10000","min_hive":"5000","solver":"bot-mm","expiry_block":120,"fee_to":"hive-swap-fees"}"#;
         let active_cj = CustomJsonOp {
