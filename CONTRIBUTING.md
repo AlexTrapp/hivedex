@@ -56,7 +56,7 @@ HiveDEX V2 is intentionally designed so **no single person, server, or account i
   docker compose up -d
   ```
   using `HIVEDEX_GENESIS_BLOCK=112549930` and any public Hive L1 API node.
-- **Independent Frontends & Bots:** Any community frontend (such as a fork of [`hive-swap`](https://github.com/CryptoGnome/hive-swap)) can point at any independent `hivedexd` RPC URL, and anyone can run independent `hivedex-mm` market makers. Operational accounts like `@hive-swap.com` and `@hive-swap-fees` have no special consensus privileges over other tokens, markets, or nodes.
+- **Independent Frontends & Bots:** Any third-party or community frontend can build directly against the open HTTP/WebSocket RPC API (or the open-source TypeScript client in [`sdk-ts/`](sdk-ts/)) and point at any independent `hivedexd` node, and anyone can run independent `hivedex-mm` market makers. Operational accounts like `@hive-swap.com` and `@hive-swap-fees` have no special consensus privileges over other tokens, markets, or nodes.
 - **Community Upgrades:** If the community coordinates a future protocol upgrade under a fork, node operators simply agree on a shared activation block height and publish a tagged release.
 
 ---
