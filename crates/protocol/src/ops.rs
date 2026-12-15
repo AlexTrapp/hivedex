@@ -6,6 +6,33 @@ use crate::types::{
     validate_opt_node_field, AccountName, CustomJsonOp, ProtocolError, Symbol, TokenMetadata,
 };
 
+/// Bonding curve price progression shape for Fair-Launch staircase rungs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CurveShape {
+    Linear,
+    #[default]
+    Convex,
+}
+
+/// Consensus configuration for atomic Fair-Launch bonding curve creation inside `token.create`.
+/// Spawns `rungs` immutable, non-cancellable, non-expiring ascending Ask rungs whose L1 HIVE
+/// proceeds flow to `FAIR_LAUNCH_PROCEEDS_ACCOUNT` (`@hive-swap.com`) to back live mirrored bids.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FairLaunchConfig {
+    /// Number of immutable ascending curve rungs (`5..=20`).
+    pub rungs: u8,
+    /// Total L1 HIVE required to buy the entire first rung (`>= 1.000 HIVE` = `1_000` raw).
+    #[serde(with = "u128_str")]
+    pub first_rung_hive: u128,
+    /// Total L1 HIVE required to buy the entire last rung (`>= first_rung_hive`, `<= 1000x`).
+    #[serde(with = "u128_str")]
+    pub last_rung_hive: u128,
+    /// Price progression shape (`linear` or `convex`; defaults to `convex`).
+    #[serde(default)]
+    pub curve_shape: CurveShape,
+}
+
 /// All `custom_json` operations supported by HiveDEX v1 (100% Zero-Custody Native L1 HIVE).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op")]
@@ -17,7 +44,8 @@ pub enum ProtocolOp {
         #[serde(with = "u128_str")]
         max_supply: u128,
         mintable: bool,
-        /// Optional initial supply minted directly to creator on creation (prevents bricking fixed-supply tokens).
+        /// Optional initial supply minted directly to creator on creation (prevents bricking fixed-supply tokens;
+        /// on Fair Launch tokens, capped at `0%..=20%` of `max_supply` with `0%` default).
         #[serde(default, with = "opt_u128_str")]
         initial_supply: Option<u128>,
         /// Immutable unstake/undelegate cooldown in blocks (`0` = staking disabled; or `1_200..=806_400`).
@@ -25,6 +53,9 @@ pub enum ProtocolOp {
         unstake_cooldown_blocks: Option<u64>,
         #[serde(default)]
         metadata: Option<TokenMetadata>,
+        /// Optional Fair-Launch bonding curve config (forces `mintable = false` and places remaining supply on immutable rungs).
+        #[serde(default)]
+        fair_launch: Option<FairLaunchConfig>,
     },
     #[serde(rename = "token.issue")]
     TokenIssue {

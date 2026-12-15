@@ -1,5 +1,29 @@
-use hivedex_protocol::{u128_str, TokenMetadata};
+use hivedex_protocol::{u128_str, CurveShape, TokenMetadata};
 use serde::{Deserialize, Serialize};
+
+/// Immutable on-chain state for a Fair-Launch bonding curve attached to a token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FairLaunchState {
+    pub proceeds_to: String,
+    pub rungs: u8,
+    pub curve_shape: CurveShape,
+    #[serde(with = "u128_str")]
+    pub first_rung_hive: u128,
+    #[serde(with = "u128_str")]
+    pub last_rung_hive: u128,
+    #[serde(with = "u128_str")]
+    pub creator_alloc: u128,
+    #[serde(with = "u128_str")]
+    pub curve_supply: u128,
+    #[serde(with = "u128_str")]
+    pub curve_sold: u128,
+    #[serde(with = "u128_str")]
+    pub total_target_hive: u128,
+    #[serde(with = "u128_str")]
+    pub hive_raised: u128,
+    pub first_order_id: u64,
+    pub last_order_id: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenRecord {
@@ -18,6 +42,8 @@ pub struct TokenRecord {
     #[serde(default)]
     pub last_meta_block: u64,
     pub metadata: TokenMetadata,
+    #[serde(default)]
+    pub fair_launch: Option<FairLaunchState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +128,12 @@ pub struct OrderRecord {
     pub created_block: u64,
     pub expiry_block: u64,
     pub status: OrderStatus,
+    /// `true` for immutable, non-cancellable, non-expiring Fair-Launch bonding curve rungs.
+    #[serde(default)]
+    pub is_launch_curve: bool,
+    /// 0-indexed ascending rung number (`0..rungs`) when `is_launch_curve == true`.
+    #[serde(default)]
+    pub curve_rung: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

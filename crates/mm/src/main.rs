@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
-use hivedex_engine::state::{CandleRecord, IntentRecord, OrderRecord, TokenRecord};
+use hivedex_engine::state::{CandleRecord, EventRecord, IntentRecord, OrderRecord, TokenRecord};
 use hivedex_protocol::constants::MIN_INTENT_HIVE_RAW;
 use hivedex_protocol::types::{AccountName, Symbol};
 use reqwest::Client;
@@ -35,8 +35,9 @@ use crate::hive_tx::{
 };
 use crate::ledger::{FlowSample, IntentFillCommit, LimitBidRecord, MmLedger, TokenMarketState};
 use crate::strategy::{
-    build_market_ladder, limit_bid_unit_price_hive, parse_decimal_to_raw, quote_combined_bids,
-    rolling_sell_flow_hive, BidBookMatch, LadderPlan, STRATEGY_BID_ID_BASE,
+    build_fair_launch_ladder, build_market_ladder, limit_bid_unit_price_hive, parse_decimal_to_raw,
+    quote_combined_bids, rolling_sell_flow_hive, BidBookMatch, FairLaunchStrategyParams,
+    LadderPlan, STRATEGY_BID_ID_BASE,
 };
 
 /// Open-source, self-hosted Rust Multi-Token Market Maker & Personal Limit Buy Engine (`hivedex-mm`).
@@ -86,6 +87,18 @@ struct Args {
     /// Enable automated 10-level Market Maker ladder (set `false` for pure Limit-Buy-Only mode)
     #[arg(long, env = "MM_CURVE_ENABLED", default_value_t = true)]
     curve_enabled: bool,
+
+    /// Automatically provide curve-mirrored Green Bids for Fair-Launch tokens whose proceeds route to this account
+    #[arg(long, env = "MM_AUTO_FAIR_LAUNCH", default_value_t = true)]
+    auto_fair_launch: bool,
+
+    /// Share of Fair-Launch curve-raised HIVE recycled into Green Bids in bps (default 8500 = 85%)
+    #[arg(long, env = "MM_FAIR_LAUNCH_BID_RATIO_BPS", default_value_t = 8500)]
+    fair_launch_bid_ratio_bps: u16,
+
+    /// Discount below each sold Fair-Launch curve rung's price for mirrored bids in bps (default 1000 = 10%)
+    #[arg(long, env = "MM_FAIR_LAUNCH_BID_DISCOUNT_BPS", default_value_t = 1000)]
+    fair_launch_bid_discount_bps: u16,
 
     /// Number of bid & ask ladder rungs per market (default 10, max 20)
     #[arg(long, env = "MM_LADDER_LEVELS", default_value_t = 10)]
@@ -165,11 +178,15 @@ struct SharedState {
     allowed_tokens: RwLock<BTreeSet<String>>,
     allow_all_tokens: bool,
     curve_enabled: bool,
+    auto_fair_launch: bool,
+    fair_launch_params: FairLaunchStrategyParams,
     dry_run: bool,
     global_max_single_buy_hive_raw: u128,
     global_daily_cap_hive_raw: u128,
-    /// Latest live computed 10-level LadderPlan per token (updated every poll tick).
+    /// Latest live computed 10-level / Fair-Launch LadderPlan per token (updated every poll tick).
     live_ladders: RwLock<BTreeMap<String, LadderPlan>>,
+    /// Hard solvency HIVE budget ceilings for auto-discovered Fair-Launch tokens.
+    fair_launch_budgets: RwLock<BTreeMap<String, u128>>,
     /// Cached token precisions from `/v1/tokens/{symbol}`.
     token_precisions: RwLock<BTreeMap<String, u8>>,
     ledger: Arc<MmLedger>,
@@ -189,6 +206,18 @@ struct StatusResp {
 #[derive(Deserialize)]
 struct TokenResp {
     token: TokenRecord,
+}
+
+#[derive(Deserialize)]
+struct TokensListResp {
+    #[serde(default)]
+    tokens: Vec<TokenRecord>,
+}
+
+#[derive(Deserialize)]
+struct EventsListResp {
+    #[serde(default)]
+    events: Vec<EventRecord>,
 }
 
 #[derive(Deserialize)]
@@ -305,7 +334,10 @@ async fn is_token_allowed(st: &SharedState, sym: &str) -> bool {
     if st.allowed_tokens.read().await.contains(sym) {
         return true;
     }
-    st.markets.read().await.contains_key(sym)
+    if st.markets.read().await.contains_key(sym) {
+        return true;
+    }
+    st.fair_launch_budgets.read().await.contains_key(sym)
 }
 
 async fn verify_operator_signature(
@@ -464,11 +496,17 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Response {
         .map(|v| v.len())
         .unwrap_or(0);
 
+    let fl_count = st.fair_launch_budgets.read().await.len();
+
     Json(json!({
         "ok": true,
         "engine": "hivedex-mm-rust-v2",
         "account": st.account,
         "curve_enabled": st.curve_enabled,
+        "auto_fair_launch": st.auto_fair_launch,
+        "fair_launch_bid_ratio_bps": st.fair_launch_params.bid_ratio_bps,
+        "fair_launch_bid_discount_bps": st.fair_launch_params.bid_discount_bps,
+        "fair_launch_markets": fl_count,
         "limit_bids_supported": true,
         "custom_limit_bids": custom_bids,
         "spot_price_hive": first_spot,
@@ -977,7 +1015,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             let my_orders: Vec<OrderRecord> = orders_resp
                 .orders
                 .into_iter()
-                .filter(|o| o.seller == st.account)
+                .filter(|o| o.seller == st.account && !o.is_launch_curve)
                 .collect();
             let locked_in_asks: u128 = my_orders.iter().map(|o| o.sell_available).sum();
             let total_tok_inv = liquid_raw.saturating_add(locked_in_asks);
@@ -999,6 +1037,170 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 warn!(token = %cfg.symbol, error = %e, "ask ladder reconciliation error");
             }
         }
+
+        // 1b. Auto-discover Fair-Launch tokens whose curve HIVE routes to this account
+        let mut next_fl_budgets = BTreeMap::new();
+        if st.auto_fair_launch {
+            // Sync any recent non-curve Ask fills by our account so recycled HIVE replenishes token budgets
+            if let Ok(resp) = st
+                .rpc_client
+                .get(format!(
+                    "{}/v1/events?kind=order.filled&limit=50",
+                    st.hivedex_rpc_url
+                ))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(ev_list) = resp.json::<EventsListResp>().await {
+                        for ev in ev_list.events {
+                            let seller = ev.details.get("seller").and_then(|v| v.as_str()).unwrap_or("");
+                            let is_curve = ev
+                                .details
+                                .get("is_launch_curve")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            if seller == st.account && !is_curve {
+                                let cid = ev.details.get("claim_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                                let tok = ev.details.get("token").and_then(|v| v.as_str()).unwrap_or("");
+                                let hive_raw = ev
+                                    .details
+                                    .get("hive_amount")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|s| s.parse::<u128>().ok())
+                                    .unwrap_or(0);
+                                if cid > 0 && !tok.is_empty() && hive_raw > 0 {
+                                    let _ = st.ledger.record_ask_fill_if_new(cid, tok, hive_raw, 0.001);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Ok(resp) = st
+                .rpc_client
+                .get(format!("{}/v1/tokens?limit=200", st.hivedex_rpc_url))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(tlist) = resp.json::<TokensListResp>().await {
+                        let manual_syms: BTreeSet<String> =
+                            st.markets.read().await.keys().cloned().collect();
+                        for tok in tlist.tokens {
+                            if manual_syms.contains(&tok.symbol) {
+                                continue;
+                            }
+                            let Some(ref fl) = tok.fair_launch else {
+                                continue;
+                            };
+                            if fl.proceeds_to != st.account || fl.hive_raised == 0 {
+                                continue;
+                            }
+                            st.token_precisions
+                                .write()
+                                .await
+                                .insert(tok.symbol.clone(), tok.precision);
+
+                            let orders_all: OrdersResp = match st
+                                .rpc_client
+                                .get(format!(
+                                    "{}/v1/orders?token={}&status=all&limit=100",
+                                    st.hivedex_rpc_url, tok.symbol
+                                ))
+                                .send()
+                                .await
+                            {
+                                Ok(r) if r.status().is_success() => {
+                                    r.json().await.unwrap_or(OrdersResp { orders: vec![] })
+                                }
+                                _ => OrdersResp { orders: vec![] },
+                            };
+                            let curve_orders: Vec<OrderRecord> = orders_all
+                                .orders
+                                .iter()
+                                .filter(|o| o.is_launch_curve)
+                                .cloned()
+                                .collect();
+                            let my_non_curve_open: Vec<OrderRecord> = orders_all
+                                .orders
+                                .into_iter()
+                                .filter(|o| {
+                                    o.seller == st.account
+                                        && !o.is_launch_curve
+                                        && o.status == hivedex_engine::state::OrderStatus::Open
+                                })
+                                .collect();
+
+                            let liquid_raw: u128 = bal_map
+                                .get(&tok.symbol)
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0);
+                            let locked_raw: u128 =
+                                my_non_curve_open.iter().map(|o| o.sell_available).sum();
+                            let total_repurchased_raw = liquid_raw.saturating_add(locked_raw);
+
+                            let mut tok_st = st
+                                .ledger
+                                .load_or_init_token_state(&tok.symbol, 0.001)?;
+                            tok_st
+                                .recent_flows
+                                .retain(|f| f.ts_unix >= now.saturating_sub(3_600));
+
+                            if let Some((plan, budget_raw)) = build_fair_launch_ladder(
+                                &tok,
+                                &curve_orders,
+                                &tok_st,
+                                total_repurchased_raw,
+                                &st.fair_launch_params,
+                                now,
+                            ) {
+                                next_fl_budgets.insert(tok.symbol.clone(), budget_raw);
+                                next_ladders.insert(tok.symbol.clone(), plan.clone());
+
+                                // Reconcile recycling Ask Ladder if we hold repurchased tokens
+                                if !plan.ask_rungs.is_empty() {
+                                    let synthetic_cfg = ResolvedMarketConfig {
+                                        symbol: tok.symbol.clone(),
+                                        initial_price_hive: plan.fair_price_hive,
+                                        hive_budget_raw: budget_raw,
+                                        token_budget_str: "0".into(),
+                                        ladder_levels: 5,
+                                        min_spread_bps: st.fair_launch_params.bid_discount_bps,
+                                        max_range_bps: 2_000,
+                                        max_spread_bps: 3_500,
+                                        size_curve_power: 0.8,
+                                        inventory_skew_bps: 0,
+                                        reprice_drift_bps: 250,
+                                        velocity_window_secs: 900,
+                                        circuit_breaker_15m_hive_raw: (budget_raw / 2).max(5_000),
+                                        circuit_cooldown_secs: 300,
+                                        max_single_buy_hive_raw: st.global_max_single_buy_hive_raw,
+                                        daily_buy_cap_hive_raw: 0,
+                                        post_ask_ladder: true,
+                                        post_bid_ladder: true,
+                                    };
+                                    if let Err(e) = reconcile_ask_ladder(
+                                        st,
+                                        &synthetic_cfg,
+                                        &plan,
+                                        tok.precision,
+                                        status.synced_block,
+                                        &my_non_curve_open,
+                                    )
+                                    .await
+                                    {
+                                        warn!(token = %tok.symbol, error = %e, "fair-launch ask recycle error");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        *st.fair_launch_budgets.write().await = next_fl_budgets;
         *st.live_ladders.write().await = next_ladders;
     }
 
@@ -1058,6 +1260,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
 
         // Enforce strict per-token isolated budget & daily cap & circuit breaker
         let mcfg_opt = st.markets.read().await.get(&intent.token).cloned();
+        let fl_budget_opt = st.fair_launch_budgets.read().await.get(&intent.token).copied();
         let mut updated_tok_state: Option<TokenMarketState> = None;
         if let Some(ref mcfg) = mcfg_opt {
             let mut tok_st = st
@@ -1107,6 +1310,42 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                     token = %intent.token,
                     cooldown_secs = mcfg.circuit_cooldown_secs,
                     "15m sell velocity circuit breaker tripped; pausing buys for cooldown"
+                );
+            }
+            updated_tok_state = Some(tok_st);
+        } else if let Some(fl_budget_raw) = fl_budget_opt {
+            let mut tok_st = st
+                .ledger
+                .load_or_init_token_state(&intent.token, matched.quote.price_hive.max(1e-9))?;
+            if matched.used_strategy_ladder
+                && tok_st.net_hive_spent_raw.saturating_add(intent.min_hive) > fl_budget_raw
+            {
+                warn!(
+                    intent_id = intent.intent_id,
+                    token = %intent.token,
+                    "fair-launch solvency budget exhausted; holding buy"
+                );
+                continue;
+            }
+            tok_st.net_hive_spent_raw = tok_st.net_hive_spent_raw.saturating_add(intent.min_hive);
+            tok_st.recent_flows.push(FlowSample {
+                ts_unix: now,
+                is_sell_into_bot: true,
+                hive_raw: intent.min_hive,
+            });
+            tok_st
+                .recent_flows
+                .retain(|f| f.ts_unix >= now.saturating_sub(3_600));
+            if matched.quote.price_hive > 0.0 && matched.quote.price_hive.is_finite() {
+                tok_st.fair_price_hive = matched.quote.price_hive;
+            }
+            let recent_15m = rolling_sell_flow_hive(&tok_st.recent_flows, now, 900);
+            let cb_limit = (fl_budget_raw / 2).max(5_000);
+            if fl_budget_raw >= 10_000 && recent_15m >= cb_limit {
+                tok_st.circuit_breaker_until_unix = now + 300;
+                warn!(
+                    token = %intent.token,
+                    "fair-launch 15m sell velocity circuit breaker tripped"
                 );
             }
             updated_tok_state = Some(tok_st);
@@ -1289,10 +1528,16 @@ async fn main() -> Result<()> {
         allowed_tokens: RwLock::new(allowed_tokens),
         allow_all_tokens,
         curve_enabled: args.curve_enabled,
+        auto_fair_launch: args.auto_fair_launch,
+        fair_launch_params: FairLaunchStrategyParams {
+            bid_ratio_bps: args.fair_launch_bid_ratio_bps.clamp(1_000, 9_500),
+            bid_discount_bps: args.fair_launch_bid_discount_bps.clamp(100, 3_000),
+        },
         dry_run: args.dry_run,
         global_max_single_buy_hive_raw: global_max_single_raw,
         global_daily_cap_hive_raw: global_daily_cap_raw,
         live_ladders: RwLock::new(BTreeMap::new()),
+        fair_launch_budgets: RwLock::new(BTreeMap::new()),
         token_precisions: RwLock::new(BTreeMap::new()),
         ledger,
         rpc_client,

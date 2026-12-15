@@ -9,6 +9,22 @@ pub const NULL_ACCOUNT: &str = "null";
 /// Token creation fee destination (`50.000 HIVE` symbol reservation -> `@hive-swap.com` to help fund initial MM liquidity).
 pub const TOKEN_CREATE_FEE_ACCOUNT: &str = "hive-swap.com";
 
+/// Native L1 HIVE destination for all Fair-Launch bonding curve buys (backs automated curve-mirrored Green Bids).
+pub const FAIR_LAUNCH_PROCEEDS_ACCOUNT: &str = "hive-swap.com";
+
+/// Minimum and maximum immutable ascending staircase rungs for Fair-Launch bonding curves.
+pub const MIN_FAIR_LAUNCH_RUNGS: u8 = 5;
+pub const MAX_FAIR_LAUNCH_RUNGS: u8 = 20;
+
+/// Maximum optional creator/treasury allocation on a Fair-Launch token (20.00% = 2_000 bps; 0% = 100% Fair Launch).
+pub const FAIR_LAUNCH_MAX_CREATOR_BPS: u16 = 2_000;
+
+/// Maximum price ramp multiple between first and last curve rung (`last_rung_hive <= first_rung_hive * 1000`).
+pub const FAIR_LAUNCH_MAX_PRICE_MULTIPLE: u128 = 1_000;
+
+/// Sanity ceiling per single Fair-Launch curve rung (10,000,000.000 HIVE = 10_000_000_000 raw).
+pub const FAIR_LAUNCH_MAX_RUNG_HIVE_RAW: u128 = 10_000_000_000;
+
 /// Anti-griefing order claim-lock fee destination (`max(0.010, 0.10%)` HIVE -> `@hive-swap-fees`).
 pub const CLAIM_FEE_ACCOUNT: &str = "hive-swap-fees";
 

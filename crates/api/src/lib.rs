@@ -9,7 +9,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use hivedex_engine::{CandleInterval, Engine, EngineError, IntentStatus, OrderStatus};
-use hivedex_protocol::{CLAIM_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, TOKEN_CREATE_FEE_ACCOUNT};
+use hivedex_protocol::{
+    CLAIM_FEE_ACCOUNT, FAIR_LAUNCH_PROCEEDS_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW,
+    TOKEN_CREATE_FEE_ACCOUNT,
+};
 use serde::Deserialize;
 use serde_json::json;
 use tower::limit::ConcurrencyLimitLayer;
@@ -126,6 +129,7 @@ async fn status(State(st): State<AppState>) -> Response {
                 "archive_mode": st.engine.history_days() == 0,
                 "token_create_fee_hive_raw": SYMBOL_RESERVE_HIVE_RAW.to_string(),
                 "token_create_fee_account": TOKEN_CREATE_FEE_ACCOUNT,
+                "fair_launch_proceeds_account": FAIR_LAUNCH_PROCEEDS_ACCOUNT,
                 "claim_fee_account": CLAIM_FEE_ACCOUNT,
             }))
             .into_response()

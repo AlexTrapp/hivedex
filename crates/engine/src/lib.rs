@@ -288,4 +288,121 @@ mod tests {
         assert_eq!(toka_orders.len(), 25); // capped at 25 per (account, token)
         assert_eq!(tokb_orders.len(), 10); // independent per-market quota works!
     }
+
+    #[test]
+    fn fair_launch_curve_creation_immutability_claim_expiry_and_fills() {
+        let d = tempdir().unwrap();
+        let e = Engine::open(d.path().join("fl.redb"), 500).unwrap();
+
+        // Block 500: Invalid fair launches rejected (>20% creator alloc, mintable=true), valid 0% fair launch JIMMY succeeds
+        e.apply_block(&mk_block(
+            500,
+            vec![HiveTransaction {
+                tx_id: "tx_fl_init".into(),
+                operations: vec![
+                    l1_hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:BADMINT"),
+                    cj("alice", serde_json::json!({
+                        "op": "token.create", "symbol": "BADMINT", "precision": 3,
+                        "max_supply": "100000000", "initial_supply": "0", "mintable": true,
+                        "fair_launch": { "rungs": 10, "first_rung_hive": "10000", "last_rung_hive": "100000", "curve_shape": "convex" }
+                    })),
+                    l1_hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:BADALLOC"),
+                    cj("alice", serde_json::json!({
+                        "op": "token.create", "symbol": "BADALLOC", "precision": 3,
+                        "max_supply": "100000000", "initial_supply": "25000000", "mintable": false,
+                        "fair_launch": { "rungs": 10, "first_rung_hive": "10000", "last_rung_hive": "100000", "curve_shape": "convex" }
+                    })),
+                    // Valid 100% fair launch JIMMY (21M supply, 8 decimals, 0% creator, 20 convex rungs)
+                    l1_hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:JIMMY"),
+                    cj("alice", serde_json::json!({
+                        "op": "token.create", "symbol": "JIMMY", "precision": 8,
+                        "max_supply": "2100000000000000", "initial_supply": "0", "mintable": false,
+                        "unstake_cooldown_blocks": 201600,
+                        "fair_launch": { "rungs": 20, "first_rung_hive": "25000", "last_rung_hive": "250000", "curve_shape": "convex" }
+                    })),
+                    // Valid 10% creator split fair launch (10 linear rungs)
+                    l1_hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:SPLIT"),
+                    cj("alice", serde_json::json!({
+                        "op": "token.create", "symbol": "SPLIT", "precision": 3,
+                        "max_supply": "1000000000", "initial_supply": "100000000", "mintable": false,
+                        "fair_launch": { "rungs": 10, "first_rung_hive": "10000", "last_rung_hive": "100000", "curve_shape": "linear" }
+                    })),
+                ],
+            }],
+        ))
+        .unwrap();
+
+        assert!(e.get_token("BADMINT").unwrap().is_none());
+        assert!(e.get_token("BADALLOC").unwrap().is_none());
+
+        let jimmy = e.get_token("JIMMY").unwrap().unwrap();
+        assert_eq!(jimmy.supply, 2_100_000_000_000_000);
+        assert!(!jimmy.mintable);
+        assert_eq!(e.get_balance("alice", "JIMMY").unwrap(), 0);
+        let jfl = jimmy.fair_launch.as_ref().unwrap();
+        assert_eq!(jfl.proceeds_to, FAIR_LAUNCH_PROCEEDS_ACCOUNT);
+        assert_eq!(jfl.rungs, 20);
+        assert_eq!(jfl.creator_alloc, 0);
+        assert_eq!(jfl.curve_supply, 2_100_000_000_000_000);
+        assert_eq!(jfl.first_order_id, 1);
+        assert_eq!(jfl.last_order_id, 20);
+
+        let split = e.get_token("SPLIT").unwrap().unwrap();
+        assert_eq!(e.get_balance("alice", "SPLIT").unwrap(), 100_000_000);
+        assert_eq!(split.fair_launch.as_ref().unwrap().curve_supply, 900_000_000);
+
+        let jimmy_orders = e.list_orders(Some("JIMMY"), Some(OrderStatus::Open), 50).unwrap();
+        assert_eq!(jimmy_orders.len(), 20);
+        assert!(jimmy_orders.iter().all(|o| o.is_launch_curve && o.expiry_block == 0 && o.seller == FAIR_LAUNCH_PROCEEDS_ACCOUNT));
+
+        // Block 501: Even @hive-swap.com CANNOT cancel an immutable curve rung; Bob claims 10 HIVE on rung 1 (order 1)
+        e.apply_block(&mk_block(
+            501,
+            vec![HiveTransaction {
+                tx_id: "tx_fl_cancel_and_claim".into(),
+                operations: vec![
+                    cj(FAIR_LAUNCH_PROCEEDS_ACCOUNT, serde_json::json!({ "op": "order.cancel", "order_id": 1 })),
+                    l1_hive("bob", CLAIM_FEE_ACCOUNT, 10, "hivedex:claim:1:10000"),
+                ],
+            }],
+        ))
+        .unwrap();
+        let ord1 = e.list_orders(Some("JIMMY"), Some(OrderStatus::Open), 50).unwrap().into_iter().find(|o| o.order_id == 1).unwrap();
+        assert_eq!(ord1.status, OrderStatus::Open);
+        assert_eq!(ord1.sell_claimed, 42_000_000_000_000); // 10/25 of 1,050,000 JIMMY = 420,000 JIMMY
+
+        // Expire Bob's unpaid claim after 60 blocks -> tokens return to sell_available, NEVER to @hive-swap.com!
+        for b in 502..=561 {
+            e.apply_block(&mk_block(b, vec![])).unwrap();
+        }
+        assert_eq!(e.get_balance(FAIR_LAUNCH_PROCEEDS_ACCOUNT, "JIMMY").unwrap(), 0);
+        let ord1_after = e.list_orders(Some("JIMMY"), Some(OrderStatus::Open), 50).unwrap().into_iter().find(|o| o.order_id == 1).unwrap();
+        assert_eq!(ord1_after.sell_available, ord1_after.sell_total);
+        assert_eq!(ord1_after.sell_claimed, 0);
+
+        // Block 562 & 563: Carol claims & fills the entire first rung (25.000 HIVE -> @hive-swap.com)
+        e.apply_block(&mk_block(
+            562,
+            vec![HiveTransaction {
+                tx_id: "tx_carol_claim".into(),
+                operations: vec![l1_hive("carol", CLAIM_FEE_ACCOUNT, 25, "hivedex:claim:1:25000")],
+            }],
+        ))
+        .unwrap();
+        e.apply_block(&mk_block(
+            563,
+            vec![HiveTransaction {
+                tx_id: "tx_carol_fill".into(),
+                operations: vec![l1_hive("carol", FAIR_LAUNCH_PROCEEDS_ACCOUNT, 25_000, "hivedex:fill:2")],
+            }],
+        ))
+        .unwrap();
+
+        assert_eq!(e.get_balance("carol", "JIMMY").unwrap(), 105_000_000_000_000); // 1,050,000 JIMMY
+        let jimmy_after = e.get_token("JIMMY").unwrap().unwrap();
+        let jfl_after = jimmy_after.fair_launch.unwrap();
+        assert_eq!(jfl_after.curve_sold, 105_000_000_000_000);
+        assert_eq!(jfl_after.hive_raised, 25_000);
+        assert_eq!(e.list_orders(Some("JIMMY"), Some(OrderStatus::Open), 50).unwrap().len(), 19);
+    }
 }

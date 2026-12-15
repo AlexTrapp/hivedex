@@ -1090,7 +1090,7 @@ impl Engine {
             }
         }
 
-        let checkpoint_root = if block.block_num % CHECKPOINT_INTERVAL == 0 {
+        let checkpoint_root = if block.block_num.is_multiple_of(CHECKPOINT_INTERVAL) {
             let cp = compute_checkpoint_root(&w)?;
             let mut meta = w.open_table(META)?;
             meta.insert("checkpoint_root", cp.as_bytes().as_slice())?;
@@ -1212,7 +1212,9 @@ fn run_block_hooks(w: &WriteTransaction, block_num: u64) -> Result<OpMutations, 
 
         if let Some(mut order) = staged_order(w, &m, oid)? {
             order.sell_claimed = order.sell_claimed.saturating_sub(tok_amt);
-            if order.status == OrderStatus::Open && order.expiry_block > block_num {
+            if order.status == OrderStatus::Open
+                && (order.expiry_block == 0 || order.expiry_block > block_num)
+            {
                 order.sell_available = order
                     .sell_available
                     .checked_add(tok_amt)
@@ -1474,7 +1476,7 @@ fn record_market_trade(
     let prec = read_token_w(w, &trade.symbol)?.map(|t| t.precision).unwrap_or(3);
     let tok_whole = (trade.token_amount as f64) / 10f64.powi(prec as i32);
     let hive_whole = (trade.hive_amount as f64) / 1_000.0;
-    if !(tok_whole > 0.0) || !(hive_whole > 0.0) {
+    if !tok_whole.is_finite() || tok_whole <= 0.0 || !hive_whole.is_finite() || hive_whole <= 0.0 {
         return Ok(());
     }
     let price_hive = hive_whole / tok_whole;
@@ -1567,6 +1569,7 @@ fn execute_protocol_op(
             initial_supply,
             unstake_cooldown_blocks,
             metadata,
+            fair_launch,
         } => {
             if *precision > MAX_TOKEN_PRECISION {
                 return Err(EngineError::Rejected("precision exceeds 8".into()));
@@ -1578,7 +1581,7 @@ fn execute_protocol_op(
                 return Err(EngineError::Rejected("token symbol already exists".into()));
             }
             let res = read_reservation_w(w, symbol.as_str())?
-                .ok_or_else(|| EngineError::Rejected("symbol not reserved with 1.000 HIVE".into()))?;
+                .ok_or_else(|| EngineError::Rejected("symbol not reserved with 50.000 HIVE".into()))?;
             if res.reserver != sender || res.expires_block < block_num {
                 return Err(EngineError::Rejected("reservation expired or wrong account".into()));
             }
@@ -1586,11 +1589,6 @@ fn execute_protocol_op(
             let init_supply = initial_supply.unwrap_or(0);
             if init_supply > *max_supply {
                 return Err(EngineError::Rejected("initial_supply exceeds max_supply".into()));
-            }
-            if !*mintable && init_supply == 0 {
-                return Err(EngineError::Rejected(
-                    "non-mintable token requires initial_supply > 0".into(),
-                ));
             }
             let cooldown = unstake_cooldown_blocks.unwrap_or(0);
             if cooldown != 0
@@ -1601,17 +1599,91 @@ fn execute_protocol_op(
                 ));
             }
 
+            let (total_supply, fl_state) = if let Some(fl_cfg) = fair_launch {
+                if *mintable {
+                    return Err(EngineError::Rejected(
+                        "fair-launch tokens must have mintable=false".into(),
+                    ));
+                }
+                let max_creator = compute_bps_floor(*max_supply, FAIR_LAUNCH_MAX_CREATOR_BPS)?;
+                if init_supply > max_creator {
+                    return Err(EngineError::Rejected(
+                        "fair-launch creator allocation cannot exceed 20% of max_supply".into(),
+                    ));
+                }
+                let curve_supply = max_supply
+                    .checked_sub(init_supply)
+                    .ok_or(ProtocolError::Overflow)?;
+                let rungs = compute_fair_launch_rungs(curve_supply, fl_cfg)?;
+                let mut total_target_hive: u128 = 0;
+                for (_, want_hive) in &rungs {
+                    total_target_hive = total_target_hive
+                        .checked_add(*want_hive)
+                        .ok_or(ProtocolError::Overflow)?;
+                }
+
+                let first_order_id = read_meta_u64_w(w, "next_order_id")?;
+                let mut oid = first_order_id;
+                for (idx, (sell_tok, want_hive)) in rungs.iter().enumerate() {
+                    m.orders.insert(
+                        oid,
+                        OrderRecord {
+                            order_id: oid,
+                            seller: FAIR_LAUNCH_PROCEEDS_ACCOUNT.to_string(),
+                            token: symbol.as_str().to_string(),
+                            sell_total: *sell_tok,
+                            sell_available: *sell_tok,
+                            sell_claimed: 0,
+                            want_hive: *want_hive,
+                            min_fill_hive: DEFAULT_MIN_FILL_HIVE,
+                            created_block: block_num,
+                            expiry_block: 0,
+                            status: OrderStatus::Open,
+                            is_launch_curve: true,
+                            curve_rung: Some(idx as u8),
+                        },
+                    );
+                    oid = oid.checked_add(1).ok_or(ProtocolError::Overflow)?;
+                }
+                let last_order_id = oid - 1;
+                m.next_order_id = Some(oid);
+
+                let fl = FairLaunchState {
+                    proceeds_to: FAIR_LAUNCH_PROCEEDS_ACCOUNT.to_string(),
+                    rungs: fl_cfg.rungs,
+                    curve_shape: fl_cfg.curve_shape,
+                    first_rung_hive: fl_cfg.first_rung_hive,
+                    last_rung_hive: fl_cfg.last_rung_hive,
+                    creator_alloc: init_supply,
+                    curve_supply,
+                    curve_sold: 0,
+                    total_target_hive,
+                    hive_raised: 0,
+                    first_order_id,
+                    last_order_id,
+                };
+                (*max_supply, Some(fl))
+            } else {
+                if !*mintable && init_supply == 0 {
+                    return Err(EngineError::Rejected(
+                        "non-mintable token requires initial_supply > 0".into(),
+                    ));
+                }
+                (init_supply, None)
+            };
+
             let rec = TokenRecord {
                 symbol: symbol.as_str().to_string(),
                 issuer: sender.to_string(),
                 precision: *precision,
                 max_supply: *max_supply,
-                supply: init_supply,
+                supply: total_supply,
                 mintable: *mintable,
                 unstake_cooldown_blocks: cooldown,
                 created_block: block_num,
                 last_meta_block: block_num,
                 metadata: metadata.clone().unwrap_or_default(),
+                fair_launch: fl_state.clone(),
             };
             m.tokens.insert(symbol.as_str().to_string(), rec);
             m.reservations_del.insert(symbol.as_str().to_string());
@@ -1630,6 +1702,15 @@ fn execute_protocol_op(
                     "max_supply": max_supply.to_string(),
                     "initial_supply": init_supply.to_string(),
                     "unstake_cooldown_blocks": cooldown,
+                    "fair_launch": fl_state.as_ref().map(|fl| serde_json::json!({
+                        "proceeds_to": fl.proceeds_to,
+                        "rungs": fl.rungs,
+                        "curve_shape": fl.curve_shape,
+                        "curve_supply": fl.curve_supply.to_string(),
+                        "total_target_hive": fl.total_target_hive.to_string(),
+                        "first_order_id": fl.first_order_id,
+                        "last_order_id": fl.last_order_id,
+                    })),
                 }),
             ));
         }
@@ -2101,6 +2182,8 @@ fn execute_protocol_op(
                     created_block: block_num,
                     expiry_block: *expiry_block,
                     status: OrderStatus::Open,
+                    is_launch_curve: false,
+                    curve_rung: None,
                 },
             );
             m.open_orders_expiry_add.insert((*expiry_block, order_id));
@@ -2123,6 +2206,11 @@ fn execute_protocol_op(
         ProtocolOp::OrderCancel { order_id } => {
             let mut order = read_order_w(w, *order_id)?
                 .ok_or_else(|| EngineError::Rejected("order not found".into()))?;
+            if order.is_launch_curve {
+                return Err(EngineError::Rejected(
+                    "fair-launch curve orders are immutable and cannot be cancelled".into(),
+                ));
+            }
             if order.seller != sender {
                 return Err(EngineError::Rejected("only seller can cancel".into()));
             }
@@ -2502,7 +2590,9 @@ fn execute_l1_transfer(
             if order.status != OrderStatus::Open {
                 return Err(EngineError::Rejected("order is not open".into()));
             }
-            if order.expiry_block < block_num.saturating_add(MIN_CLAIM_REMAINING_ORDER_BLOCKS) {
+            if order.expiry_block != 0
+                && order.expiry_block < block_num.saturating_add(MIN_CLAIM_REMAINING_ORDER_BLOCKS)
+            {
                 return Err(EngineError::Rejected("order too close to expiry to claim".into()));
             }
             if tr.from == order.seller {
@@ -2625,20 +2715,42 @@ fn execute_l1_transfer(
                 }
             }
 
+            let mut filled_is_curve = false;
+            let mut filled_curve_rung: Option<u8> = None;
             if let Some(mut order) = read_order_w(w, oid)? {
+                filled_is_curve = order.is_launch_curve;
+                filled_curve_rung = order.curve_rung;
                 order.sell_claimed = order.sell_claimed.saturating_sub(tok_amt);
                 if order.sell_available == 0 && order.sell_claimed == 0 && order.status == OrderStatus::Open {
                     order.status = OrderStatus::Filled;
-                    m.open_orders_expiry_del.insert((order.expiry_block, oid));
-                    let open_global = staged_open_order_count(w, &m, &order.seller)?;
-                    m.account_open_orders
-                        .insert(order.seller.clone(), open_global.saturating_sub(1));
-                    let mkt_key = balance_key(&order.seller, &order.token);
-                    let open_mkt = staged_open_order_count(w, &m, &mkt_key)?;
-                    m.account_open_orders
-                        .insert(mkt_key, open_mkt.saturating_sub(1));
+                    if !order.is_launch_curve {
+                        m.open_orders_expiry_del.insert((order.expiry_block, oid));
+                        let open_global = staged_open_order_count(w, &m, &order.seller)?;
+                        m.account_open_orders
+                            .insert(order.seller.clone(), open_global.saturating_sub(1));
+                        let mkt_key = balance_key(&order.seller, &order.token);
+                        let open_mkt = staged_open_order_count(w, &m, &mkt_key)?;
+                        m.account_open_orders
+                            .insert(mkt_key, open_mkt.saturating_sub(1));
+                    }
                 }
                 m.orders.insert(oid, order);
+            }
+
+            if filled_is_curve {
+                if let Some(mut tok) = read_token_w(w, &token_sym)? {
+                    if let Some(fl) = tok.fair_launch.as_mut() {
+                        fl.curve_sold = fl
+                            .curve_sold
+                            .checked_add(tok_amt)
+                            .ok_or(ProtocolError::Overflow)?;
+                        fl.hive_raised = fl
+                            .hive_raised
+                            .checked_add(tr.amount_raw)
+                            .ok_or(ProtocolError::Overflow)?;
+                    }
+                    m.tokens.insert(token_sym.clone(), tok);
+                }
             }
 
             m.events.push((
@@ -2652,6 +2764,8 @@ fn execute_l1_transfer(
                     "token_amount": tok_amt.to_string(),
                     "hive_amount": tr.amount_raw.to_string(),
                     "referrer_fee": ref_fee.to_string(),
+                    "is_launch_curve": filled_is_curve,
+                    "curve_rung": filled_curve_rung,
                 }),
             ));
             let trade = SettledTrade {

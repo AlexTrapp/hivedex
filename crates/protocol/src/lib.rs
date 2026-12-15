@@ -23,7 +23,7 @@ mod tests {
         assert!(AccountName::parse("0alice").is_err());
         assert!(AccountName::parse("bad--acct").is_err());
 
-        assert!(Symbol::parse("HONEYPOT").is_ok());
+        assert!(Symbol::parse("JIMMY").is_ok());
         assert!(Symbol::parse("A1").is_ok());
         assert!(Symbol::parse("1A").is_err());
         assert!(Symbol::parse("a").is_err());
@@ -146,5 +146,47 @@ mod tests {
         assert_eq!(required_claim_burn(1_000).unwrap(), 10); // 1.000 HIVE -> 0.010 min
         assert_eq!(required_claim_burn(50_000).unwrap(), 50); // 50.000 HIVE -> 0.050 (0.10%)
         assert_eq!(compute_order_token_amount(5_000, 100_000, 10_000).unwrap(), 50_000);
+    }
+
+    #[test]
+    fn fair_launch_curve_rungs_deterministic_and_zero_dust() {
+        let supply = 21_000_000u128 * 100_000_000u128 + 7; // non-divisible by 20 to verify remainder handling
+        let convex = FairLaunchConfig {
+            rungs: 20,
+            first_rung_hive: 25_000,
+            last_rung_hive: 250_000,
+            curve_shape: CurveShape::Convex,
+        };
+        let rungs = compute_fair_launch_rungs(supply, &convex).unwrap();
+        assert_eq!(rungs.len(), 20);
+        assert_eq!(rungs.iter().map(|(t, _)| *t).sum::<u128>(), supply);
+        assert_eq!(rungs[0].1, 25_000);
+        assert_eq!(rungs[19].1, 250_000);
+        for w in rungs.windows(2) {
+            assert!(w[1].1 >= w[0].1);
+        }
+
+        let linear = FairLaunchConfig {
+            rungs: 10,
+            first_rung_hive: 10_000,
+            last_rung_hive: 100_000,
+            curve_shape: CurveShape::Linear,
+        };
+        let lin_rungs = compute_fair_launch_rungs(1_000_000, &linear).unwrap();
+        assert_eq!(lin_rungs.len(), 10);
+        assert_eq!(lin_rungs[0].1, 10_000);
+        assert_eq!(lin_rungs[9].1, 100_000);
+        assert_eq!(lin_rungs.iter().map(|(_, h)| *h).sum::<u128>(), 550_000);
+
+        // Bounds validation
+        let bad_rungs = FairLaunchConfig { rungs: 4, ..convex.clone() };
+        assert!(compute_fair_launch_rungs(supply, &bad_rungs).is_err());
+        let bad_mult = FairLaunchConfig {
+            rungs: 10,
+            first_rung_hive: 1_000,
+            last_rung_hive: 1_000_001,
+            curve_shape: CurveShape::Convex,
+        };
+        assert!(compute_fair_launch_rungs(supply, &bad_mult).is_err());
     }
 }
