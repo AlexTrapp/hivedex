@@ -94,3 +94,4 @@ This document describes what `crates/protocol` and `crates/engine` implement. If
 | --- | --- | --- |
 | `112,550,500` | `HP_DELEGATEE_SELF_ENFORCE_BLOCK` | HP launch `delegatee` must be the token creator. |
 | `112,553,450` | `SECURITY_V2_ACTIVATION_BLOCK` | Inclusive claim/intent fill expiry; overpaid and late order fills; canonical memo numbers; invisible/combining-only token names rejected; finished HP launches pruned from the delegatee index; checkpoint covers id counters and index tables. |
+| `112,554,200` | `UNIFIED_MIN_TRADE_ACTIVATION_BLOCK` | Standing sell orders (`order.create` `want_hive` and default/min `min_fill_hive`) lowered from `1.000 HIVE` to `0.100 HIVE` (matching `intent.sell`); minimum claim-lock fee floor lowered from `0.010 HIVE` to `0.001 HIVE` (keeping `0.10%` unchanged for >= 10 HIVE claims). |

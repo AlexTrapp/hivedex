@@ -16,7 +16,7 @@ const MAX_EVENT_SCAN: usize = 2_000;
 const MAX_HISTORY_SCAN: usize = 2_000;
 const MAX_L1_EXPLORER_EVENTS_PER_BLOCK: usize = 64;
 const MAX_PRUNE_PER_BLOCK: usize = 2_000;
-const MIN_CANDLE_PRICE_HIVE_RAW: u128 = 1_000; // 1.000 HIVE minimum trade size to move candle OHLC / TWAP
+const MIN_CANDLE_PRICE_HIVE_RAW: u128 = MIN_INTENT_HIVE_RAW; // 0.100 HIVE minimum trade size (matches min swap) to record candle OHLC / 24h vol
 const HP_DELEGATEE_SELF_ENFORCE_BLOCK: u64 = 112_550_500;
 const MAX_ERROR_LEN: usize = 128;
 const DIR_UPDATE_COOLDOWN_BLOCKS: u64 = 20;
@@ -2968,19 +2968,34 @@ fn execute_protocol_op(
             min_fill_hive,
             expiry_block,
         } => {
-            if *sell_amount == 0 || *want_hive < DEFAULT_MIN_FILL_HIVE {
-                return Err(EngineError::Rejected(
-                    "order requires sell_amount > 0 and want_hive >= 1.000 HIVE".into(),
-                ));
+            let min_order_hive = if block_num >= UNIFIED_MIN_TRADE_ACTIVATION_BLOCK {
+                MIN_ORDER_HIVE_V2_RAW
+            } else {
+                DEFAULT_MIN_FILL_HIVE
+            };
+            if *sell_amount == 0 || *want_hive < min_order_hive {
+                return Err(EngineError::Rejected(format!(
+                    "order requires sell_amount > 0 and want_hive >= {}",
+                    if min_order_hive == MIN_ORDER_HIVE_V2_RAW {
+                        "0.100 HIVE"
+                    } else {
+                        "1.000 HIVE"
+                    }
+                )));
             }
             if read_token_w(w, token.as_str())?.is_none() {
                 return Err(EngineError::Rejected("token not found".into()));
             }
-            let min_fill = min_fill_hive.unwrap_or(DEFAULT_MIN_FILL_HIVE);
-            if min_fill < DEFAULT_MIN_FILL_HIVE || min_fill > *want_hive {
-                return Err(EngineError::Rejected(
-                    "min_fill_hive must be 1.000 HIVE..=want_hive".into(),
-                ));
+            let min_fill = min_fill_hive.unwrap_or(min_order_hive);
+            if min_fill < min_order_hive || min_fill > *want_hive {
+                return Err(EngineError::Rejected(format!(
+                    "min_fill_hive must be {}..=want_hive",
+                    if min_order_hive == MIN_ORDER_HIVE_V2_RAW {
+                        "0.100 HIVE"
+                    } else {
+                        "1.000 HIVE"
+                    }
+                )));
             }
             let ttl = expiry_block.saturating_sub(block_num);
             if !(MIN_ORDER_TTL_BLOCKS..=MAX_ORDER_TTL_BLOCKS).contains(&ttl) {
@@ -3597,7 +3612,7 @@ fn execute_l1_transfer(
             if tr.from == order.seller {
                 return Err(EngineError::Rejected("seller cannot claim own order".into()));
             }
-            let min_req = required_claim_burn(hive_amount)?;
+            let min_req = required_claim_burn_for_block(hive_amount, block_num)?;
             if tr.amount_raw < min_req {
                 return Err(EngineError::Rejected("insufficient HIVE claim-lock fee".into()));
             }

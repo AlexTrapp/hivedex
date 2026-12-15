@@ -13,6 +13,12 @@ pub const MAINNET_GENESIS_BLOCK: u64 = 112_549_930;
 /// delegatee index, and consensus index tables + `META` id counters folded into `checkpoint_root`.
 pub const SECURITY_V2_ACTIVATION_BLOCK: u64 = 112_553_450;
 
+/// UNIFIED_MIN_TRADE consensus upgrade height. From this block on, standing sell orders (`order.create`)
+/// match the 1-click intent floor (`0.100 HIVE` = `MIN_ORDER_HIVE_V2_RAW`) and the minimum claim-lock
+/// fee floor drops from `0.010 HIVE` to `0.001 HIVE` (`MIN_CLAIM_BURN_V2_RAW`, keeping the `0.10%`
+/// proportional fee unchanged for >= 10 HIVE claims).
+pub const UNIFIED_MIN_TRADE_ACTIVATION_BLOCK: u64 = 112_554_200;
+
 /// Hive's native burn account.
 pub const NULL_ACCOUNT: &str = "null";
 
@@ -81,8 +87,11 @@ pub const SET_META_COOLDOWN_BLOCKS: u64 = 100;
 /// Basis-point denominator (100% = 10_000 bps).
 pub const BPS_DENOM: u128 = 10_000;
 
-/// Minimum L1 HIVE sell order fill amount (1.000 HIVE = 1_000 raw units).
+/// Minimum L1 HIVE sell order fill amount before `UNIFIED_MIN_TRADE_ACTIVATION_BLOCK` (1.000 HIVE = 1_000 raw units).
 pub const DEFAULT_MIN_FILL_HIVE: u128 = 1_000;
+
+/// Minimum L1 HIVE sell order & fill amount from `UNIFIED_MIN_TRADE_ACTIVATION_BLOCK` (0.100 HIVE = 100 raw units).
+pub const MIN_ORDER_HIVE_V2_RAW: u128 = 100;
 
 /// Minimum and maximum HIVE orderbook TTL in Hive blocks (~3 minutes to ~30 days).
 pub const MIN_ORDER_TTL_BLOCKS: u64 = 60;
@@ -110,8 +119,11 @@ pub const MAX_OPEN_INTENTS_GLOBAL_PER_ACCOUNT: u64 = 200;
 /// Deterministic cap on order/claim/intent/unstake expirations processed per block.
 pub const MAX_EXPIRIES_PER_BLOCK: usize = 500;
 
-/// Anti-griefing L1 claim-lock fee to `CLAIM_FEE_ACCOUNT`: max(0.010 HIVE, 0.10% of hive_amount).
+/// Anti-griefing L1 claim-lock fee to `CLAIM_FEE_ACCOUNT`:
+/// - Before `UNIFIED_MIN_TRADE_ACTIVATION_BLOCK`: `max(0.010 HIVE, 0.10% of hive_amount)`.
+/// - From `UNIFIED_MIN_TRADE_ACTIVATION_BLOCK`: `max(0.001 HIVE, 0.10% of hive_amount)`.
 pub const MIN_CLAIM_BURN_RAW: u128 = 10;
+pub const MIN_CLAIM_BURN_V2_RAW: u128 = 1;
 pub const CLAIM_BURN_BPS: u16 = 10;
 
 /// Exclusive reservation window for an L1 HIVE order claim (60 Hive blocks ≈ 3 minutes).

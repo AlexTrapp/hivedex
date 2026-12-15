@@ -4,9 +4,9 @@ export const HIVEDEX_TOKEN_CREATE_FEE_ACCOUNT = 'hive-swap.com';
 /** Destination of the order claim-lock fee (`hivedex:claim:...`); also receives the 0.25% base trade fee. */
 export const HIVEDEX_CLAIM_FEE_ACCOUNT = 'hive-swap-fees';
 export const HIVEDEX_RESERVE_HIVE_RAW = '50000'; // 50.000 HIVE token creation fee (minimum)
-export const HIVEDEX_MIN_CLAIM_BURN_RAW = '10'; // 0.010 HIVE minimum claim-lock fee
+export const HIVEDEX_MIN_CLAIM_BURN_RAW = '1'; // 0.001 HIVE minimum claim-lock fee (from UNIFIED_MIN_TRADE)
 export const HIVEDEX_CLAIM_BURN_BPS = 10; // 0.10% of the claimed HIVE amount
-export const HIVEDEX_MIN_ORDER_HIVE_RAW = '1000'; // 1.000 HIVE minimum want_hive / min_fill_hive
+export const HIVEDEX_MIN_ORDER_HIVE_RAW = '100'; // 0.100 HIVE minimum want_hive / min_fill_hive (from UNIFIED_MIN_TRADE)
 export const HIVEDEX_PROTOCOL_TRADE_FEE_BPS = 25; // 0.25% base fee, credited by consensus to @hive-swap-fees
 export const HIVEDEX_MAX_PARTNER_FEE_BPS = 75; // 0.75% max optional partner fee on top of the base fee
 export const HIVEDEX_RESERVED_SYMBOLS = ['HIVE', 'HBD', 'VESTS', 'HP', 'STEEM', 'SBD'] as const;

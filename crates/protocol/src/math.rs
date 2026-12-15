@@ -3,7 +3,10 @@
 
 use ruint::aliases::U256;
 
-use crate::constants::{BPS_DENOM, CLAIM_BURN_BPS, MIN_CLAIM_BURN_RAW};
+use crate::constants::{
+    BPS_DENOM, CLAIM_BURN_BPS, MIN_CLAIM_BURN_RAW, MIN_CLAIM_BURN_V2_RAW,
+    UNIFIED_MIN_TRADE_ACTIVATION_BLOCK,
+};
 use crate::ops::EmissionCurve;
 use crate::types::ProtocolError;
 
@@ -74,13 +77,29 @@ pub fn compute_order_token_amount(
     try_to_u128(floor_div(num, to_u256(order_want_hive))?)
 }
 
-/// Anti-griefing L1 claim-lock fee: `max(0.010 HIVE, ceil(hive_amount * 10 / 10_000))`.
-pub fn required_claim_burn(hive_amount: u128) -> Result<u128, ProtocolError> {
+/// Anti-griefing L1 claim-lock fee with explicit minimum floor.
+pub fn required_claim_burn_with_min(hive_amount: u128, min_burn_raw: u128) -> Result<u128, ProtocolError> {
     if hive_amount == 0 {
         return Err(ProtocolError::ZeroAmount);
     }
     let scaled = compute_bps_ceil(hive_amount, CLAIM_BURN_BPS)?;
-    Ok(scaled.max(MIN_CLAIM_BURN_RAW))
+    Ok(scaled.max(min_burn_raw))
+}
+
+/// Anti-griefing L1 claim-lock fee: `max(0.010 HIVE, ceil(hive_amount * 10 / 10_000))` (pre-activation rule).
+pub fn required_claim_burn(hive_amount: u128) -> Result<u128, ProtocolError> {
+    required_claim_burn_with_min(hive_amount, MIN_CLAIM_BURN_RAW)
+}
+
+/// Consensus L1 claim-lock fee active at `block_num` (`0.010 HIVE` floor before
+/// `UNIFIED_MIN_TRADE_ACTIVATION_BLOCK`, `0.001 HIVE` floor at and after).
+pub fn required_claim_burn_for_block(hive_amount: u128, block_num: u64) -> Result<u128, ProtocolError> {
+    let min_burn = if block_num >= UNIFIED_MIN_TRADE_ACTIVATION_BLOCK {
+        MIN_CLAIM_BURN_V2_RAW
+    } else {
+        MIN_CLAIM_BURN_RAW
+    };
+    required_claim_burn_with_min(hive_amount, min_burn)
 }
 
 /// Pure-integer `U256` cumulative tokens emitted by an HP Delegation Fair Launch after `elapsed_blocks`

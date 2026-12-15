@@ -38,9 +38,9 @@ test('protocol constants match crates/protocol/src/constants.rs', () => {
   assert.equal(sdk.HIVEDEX_TOKEN_CREATE_FEE_ACCOUNT, 'hive-swap.com');
   assert.equal(sdk.HIVEDEX_CLAIM_FEE_ACCOUNT, 'hive-swap-fees');
   assert.equal(sdk.HIVEDEX_RESERVE_HIVE_RAW, '50000');
-  assert.equal(sdk.HIVEDEX_MIN_CLAIM_BURN_RAW, '10');
+  assert.equal(sdk.HIVEDEX_MIN_CLAIM_BURN_RAW, '1');
   assert.equal(sdk.HIVEDEX_CLAIM_BURN_BPS, 10);
-  assert.equal(sdk.HIVEDEX_MIN_ORDER_HIVE_RAW, '1000');
+  assert.equal(sdk.HIVEDEX_MIN_ORDER_HIVE_RAW, '100');
   assert.equal(sdk.HIVEDEX_PROTOCOL_TRADE_FEE_BPS, 25);
   assert.equal(sdk.HIVEDEX_MAX_PARTNER_FEE_BPS, 75);
 });
@@ -153,13 +153,14 @@ test('builders reject inputs the protocol would reject or ignore', () => {
   assert.throws(() => buildTokenReserveAndCreate({ ...create, mintable: false }));
   assert.throws(() => buildTokenReserveAndCreate({ ...create, unstakeCooldownBlocks: 100 }));
 
-  const order = { seller: 'alice', token: 'PIZZA', sellAmountRaw: '1', wantHiveRaw: '1000', expiryBlock: 1 };
-  assert.throws(() => buildOrderCreate({ ...order, wantHiveRaw: '999' }));
-  assert.throws(() => buildOrderCreate({ ...order, minFillHiveRaw: '999' }));
-  assert.throws(() => buildOrderCreate({ ...order, minFillHiveRaw: '1001' }));
+  const order = { seller: 'alice', token: 'PIZZA', sellAmountRaw: '1', wantHiveRaw: '100', expiryBlock: 1 };
+  assert.throws(() => buildOrderCreate({ ...order, wantHiveRaw: '99' }));
+  assert.throws(() => buildOrderCreate({ ...order, minFillHiveRaw: '99' }));
+  assert.throws(() => buildOrderCreate({ ...order, minFillHiveRaw: '101' }));
   assert.throws(() => buildOrderCreate({ ...order, sellAmountRaw: '0' }));
 
-  assert.equal(computeRequiredClaimBurn('1000'), '10');
+  assert.equal(computeRequiredClaimBurn('100'), '1');
+  assert.equal(computeRequiredClaimBurn('1000'), '1');
   assert.equal(computeRequiredClaimBurn('25000'), '25');
   assert.equal(computeRequiredClaimBurn('25001'), '26');
   const claim = { buyer: 'bob', orderId: 42, l1AmountRaw: '25000' };

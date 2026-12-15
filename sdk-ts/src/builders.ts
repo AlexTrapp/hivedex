@@ -384,10 +384,10 @@ export function buildOrderCreate(params: {
   if (sellAmount === BigInt(0)) throw new Error('sellAmountRaw must be > 0');
   const minHive = BigInt(HIVEDEX_MIN_ORDER_HIVE_RAW);
   const wantHive = parseU128(params.wantHiveRaw, 'wantHiveRaw');
-  if (wantHive < minHive) throw new Error('wantHiveRaw must be at least 1.000 HIVE (1000 raw)');
+  if (wantHive < minHive) throw new Error('wantHiveRaw must be at least 0.100 HIVE (100 raw)');
   const minFill = params.minFillHiveRaw ? parseU128(params.minFillHiveRaw, 'minFillHiveRaw') : undefined;
   if (minFill !== undefined && (minFill < minHive || minFill > wantHive)) {
-    throw new Error('minFillHiveRaw must be 1.000 HIVE (1000 raw)..=wantHiveRaw');
+    throw new Error('minFillHiveRaw must be 0.100 HIVE (100 raw)..=wantHiveRaw');
   }
   return makeCustomJson(params.seller, {
     op: 'order.create',

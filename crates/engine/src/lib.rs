@@ -695,4 +695,89 @@ mod tests {
         // `alic` must not match `alice:` via the prefix range.
         assert!(e.list_account_pending_unstakes("alic", 50).unwrap().is_empty());
     }
+
+    #[test]
+    fn unified_min_trade_activation_gating_and_small_candles() {
+        let d = tempdir().unwrap();
+        let b_pre = UNIFIED_MIN_TRADE_ACTIVATION_BLOCK - 2;
+        let e = Engine::open(d.path().join("unified_min.redb"), b_pre).unwrap();
+
+        // Setup token + a 1.000 HIVE order before activation.
+        e.apply_block(&mk_block(
+            b_pre,
+            vec![HiveTransaction {
+                tx_id: "setup".into(),
+                operations: vec![
+                    l1_hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:MICRO"),
+                    cj("alice", serde_json::json!({
+                        "op": "token.create", "symbol": "MICRO", "precision": 3,
+                        "max_supply": "100000000", "initial_supply": "100000000", "mintable": false
+                    })),
+                    // Before activation: 0.100 HIVE order MUST be rejected.
+                    cj("alice", serde_json::json!({
+                        "op": "order.create", "token": "MICRO",
+                        "sell_amount": "500000", "want_hive": "100", "expiry_block": b_pre + 500
+                    })),
+                    // Valid 1.000 HIVE order before activation (order #1).
+                    cj("alice", serde_json::json!({
+                        "op": "order.create", "token": "MICRO",
+                        "sell_amount": "5000000", "want_hive": "1000", "expiry_block": b_pre + 500
+                    })),
+                ],
+            }],
+        ))
+        .unwrap();
+        assert_eq!(e.list_orders(Some("MICRO"), Some(OrderStatus::Open), 10).unwrap().len(), 1);
+
+        // Block UNIFIED_MIN_TRADE_ACTIVATION_BLOCK - 1: 0.001 HIVE claim burn on 1.000 HIVE MUST be rejected.
+        e.apply_block(&mk_block(
+            UNIFIED_MIN_TRADE_ACTIVATION_BLOCK - 1,
+            vec![HiveTransaction {
+                tx_id: "pre-claim".into(),
+                operations: vec![l1_hive("bob", CLAIM_FEE_ACCOUNT, 1, "hivedex:claim:1:1000")],
+            }],
+        ))
+        .unwrap();
+        assert!(e.list_active_claims(Some("MICRO"), 10).unwrap().is_empty());
+
+        // Block UNIFIED_MIN_TRADE_ACTIVATION_BLOCK: 0.100 HIVE order + 0.001 HIVE claim lock fee SUCCEED.
+        e.apply_block(&mk_block(
+            UNIFIED_MIN_TRADE_ACTIVATION_BLOCK,
+            vec![HiveTransaction {
+                tx_id: "post-order-and-claim".into(),
+                operations: vec![
+                    cj("alice", serde_json::json!({
+                        "op": "order.create", "token": "MICRO",
+                        "sell_amount": "500000", "want_hive": "144", "expiry_block": UNIFIED_MIN_TRADE_ACTIVATION_BLOCK + 500
+                    })),
+                    l1_hive("bob", CLAIM_FEE_ACCOUNT, 1, "hivedex:claim:2:144"),
+                ],
+            }],
+        ))
+        .unwrap();
+        let orders = e.list_orders(Some("MICRO"), Some(OrderStatus::Open), 10).unwrap();
+        assert_eq!(orders.len(), 2);
+        let ord2 = orders.iter().find(|o| o.order_id == 2).unwrap();
+        assert_eq!(ord2.want_hive, 144);
+        assert_eq!(ord2.min_fill_hive, 100);
+        let claims = e.list_active_claims(Some("MICRO"), 10).unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].claim_id, 1);
+
+        // Fill claim #1 (0.144 HIVE) -> records a candle & 24h volume immediately!
+        e.apply_block(&mk_block(
+            UNIFIED_MIN_TRADE_ACTIVATION_BLOCK + 1,
+            vec![HiveTransaction {
+                tx_id: "post-fill".into(),
+                operations: vec![l1_hive("bob", "alice", 144, "hivedex:fill:1")],
+            }],
+        ))
+        .unwrap();
+        let candles = e.list_market_candles("MICRO", CandleInterval::H1, 10).unwrap();
+        assert_eq!(candles.len(), 1);
+        assert_eq!(candles[0].volume_hive, 144);
+        assert_eq!(candles[0].trades, 1);
+        let mkt = e.list_markets().unwrap().into_iter().find(|m| m.symbol == "MICRO").unwrap();
+        assert_eq!(mkt.volume_24h_hive, 144);
+    }
 }

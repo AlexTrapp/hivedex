@@ -22,9 +22,9 @@ use hivedex_engine::state::{
 };
 use hivedex_protocol::constants::{
     CLAIM_FEE_ACCOUNT, DEFAULT_MIN_FILL_HIVE, MAX_PARTNER_FEE_BPS, MIN_INTENT_HIVE_RAW,
-    PROTOCOL_ID, PROTOCOL_TRADE_FEE_BPS,
+    MIN_ORDER_HIVE_V2_RAW, PROTOCOL_ID, PROTOCOL_TRADE_FEE_BPS, UNIFIED_MIN_TRADE_ACTIVATION_BLOCK,
 };
-use hivedex_protocol::math::{compute_bps_ceil, required_claim_burn};
+use hivedex_protocol::math::{compute_bps_ceil, required_claim_burn_for_block};
 use hivedex_protocol::types::{AccountName, Symbol};
 use reqwest::Client;
 use ruint::aliases::U256;
@@ -44,9 +44,10 @@ use crate::hive_tx::{
 };
 use crate::ledger::{FlowSample, IntentFillCommit, LimitBidRecord, MmLedger, TokenMarketState};
 use crate::strategy::{
-    build_market_ladder, compute_hp_adaptive_fair_price_with_vests, compute_twap_buyback_split,
-    compute_twap_slice_hive_raw, limit_bid_unit_price_hive, parse_decimal_to_raw,
-    quote_combined_bids, rolling_sell_flow_hive, BidBookMatch, LadderPlan, STRATEGY_BID_ID_BASE,
+    build_market_ladder_with_min_ask, compute_hp_adaptive_fair_price_with_vests,
+    compute_twap_buyback_split, compute_twap_slice_hive_raw, limit_bid_unit_price_hive,
+    parse_decimal_to_raw, quote_combined_bids, rolling_sell_flow_hive, BidBookMatch, LadderPlan,
+    STRATEGY_BID_ID_BASE,
 };
 
 const MAX_HEALTH_PROBE_BYTES: usize = 4 * 1024;
@@ -1744,6 +1745,11 @@ async fn run_buyback_tick(
     };
     let tok_scale = 10f64.powi(prec as i32);
 
+    let active_min_order_hive = if status.synced_block >= UNIFIED_MIN_TRADE_ACTIVATION_BLOCK {
+        MIN_ORDER_HIVE_V2_RAW
+    } else {
+        DEFAULT_MIN_FILL_HIVE
+    };
     // Pick cheapest open Ask order not owned by this account with enough remaining depth
     let mut best: Option<(&OrderRecord, u128, f64)> = None;
     for ord in &orders_resp.orders {
@@ -1753,7 +1759,7 @@ async fn run_buyback_tick(
         let rem_hive_u256 =
             (U256::from(ord.sell_available) * U256::from(ord.want_hive)) / U256::from(ord.sell_total);
         let rem_hive = u128::try_from(rem_hive_u256).unwrap_or(0);
-        let min_req = ord.min_fill_hive.max(DEFAULT_MIN_FILL_HIVE);
+        let min_req = ord.min_fill_hive.max(active_min_order_hive);
         if rem_hive < min_req {
             continue;
         }
@@ -1846,12 +1852,12 @@ async fn run_buyback_tick(
         return Ok(());
     }
 
-    let min_req = best_ord.min_fill_hive.max(DEFAULT_MIN_FILL_HIVE);
+    let min_req = best_ord.min_fill_hive.max(active_min_order_hive);
     let buy_hive = slice_hive_raw.min(best_rem_hive);
     if buy_hive < min_req {
         return Ok(());
     }
-    let lock_fee = required_claim_burn(buy_hive)?;
+    let lock_fee = required_claim_burn_for_block(buy_hive, status.synced_block)?;
     if hive_raw < buy_hive.saturating_add(lock_fee) {
         return Ok(());
     }
@@ -2079,13 +2085,19 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             let locked_in_asks: u128 = my_orders.iter().map(|o| o.sell_available).sum();
             let total_tok_inv = liquid_raw.saturating_add(locked_in_asks);
 
-            let plan = build_market_ladder(
+            let min_ask_hive_raw = if status.synced_block >= UNIFIED_MIN_TRADE_ACTIVATION_BLOCK {
+                MIN_ORDER_HIVE_V2_RAW
+            } else {
+                DEFAULT_MIN_FILL_HIVE
+            };
+            let plan = build_market_ladder_with_min_ask(
                 cfg,
                 &tok_st,
                 prec,
                 total_tok_inv,
                 &candle_closes,
                 now,
+                min_ask_hive_raw,
             );
             next_ladders.insert(cfg.symbol.clone(), plan.clone());
 

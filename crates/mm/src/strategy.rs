@@ -134,6 +134,7 @@ pub fn progressive_rung_weights(levels: usize, power: f64) -> Vec<f64> {
 }
 
 /// Build the full 10-level Avellaneda-Stoikov + Velocity/Volatility Bid & Ask Ladder for one token.
+#[cfg(test)]
 pub fn build_market_ladder(
     cfg: &ResolvedMarketConfig,
     st: &TokenMarketState,
@@ -141,6 +142,27 @@ pub fn build_market_ladder(
     liquid_tokens_raw: u128,
     candle_closes: &[f64],
     now_unix: u64,
+) -> LadderPlan {
+    build_market_ladder_with_min_ask(
+        cfg,
+        st,
+        token_precision,
+        liquid_tokens_raw,
+        candle_closes,
+        now_unix,
+        hivedex_protocol::constants::MIN_ORDER_HIVE_V2_RAW,
+    )
+}
+
+/// Build the 10-level Bid & Ask Ladder with an explicit minimum ask-order HIVE size.
+pub fn build_market_ladder_with_min_ask(
+    cfg: &ResolvedMarketConfig,
+    st: &TokenMarketState,
+    token_precision: u8,
+    liquid_tokens_raw: u128,
+    candle_closes: &[f64],
+    now_unix: u64,
+    min_ask_hive_raw: u128,
 ) -> LadderPlan {
     let mut fair = st.fair_price_hive.max(cfg.min_price_hive).max(1e-9);
     if cfg.max_price_hive > 0.0 {
@@ -259,15 +281,15 @@ pub fn build_market_ladder(
             if avail_tok == 0 {
                 break;
             }
-            let min_tok_for_1_hive =
-                (((DEFAULT_MIN_FILL_HIVE as f64) / 1_000.0) / ask_price * tok_scale).ceil() as u128;
-            let raw_tok = (((active_tokens_raw as f64) * w).floor() as u128).max(min_tok_for_1_hive);
+            let min_tok_for_min_ask =
+                (((min_ask_hive_raw as f64) / 1_000.0) / ask_price * tok_scale).ceil() as u128;
+            let raw_tok = (((active_tokens_raw as f64) * w).floor() as u128).max(min_tok_for_min_ask);
             let rung_tok = raw_tok.min(avail_tok);
             if rung_tok == 0 {
                 continue;
             }
             let want_hive_raw = (((rung_tok as f64) / tok_scale) * ask_price * 1_000.0).ceil() as u128;
-            if want_hive_raw < DEFAULT_MIN_FILL_HIVE {
+            if want_hive_raw < min_ask_hive_raw {
                 continue;
             }
             allocated_tok = allocated_tok.saturating_add(rung_tok);
