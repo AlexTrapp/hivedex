@@ -9,9 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use hivedex_engine::{quote_best_route, CandleInterval, Engine, EngineError, OrderStatus};
-use hivedex_protocol::{
-    L1Asset, SYMBOL_RESERVE_BURN_HIVE_RAW, SYMBOL_RESERVE_REWARD_HIVE_RAW,
-};
+use hivedex_protocol::{L1Asset, SYMBOL_RESERVE_HIVE_RAW, TOKEN_CREATE_FEE_ACCOUNT};
 use serde::Deserialize;
 use serde_json::json;
 use tower::limit::ConcurrencyLimitLayer;
@@ -43,8 +41,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/orders", get(list_orders))
         .route("/v1/vaults", get(list_vaults))
         .route("/v1/vaults/{symbol}/withdrawals", get(list_withdrawals))
-        .route("/v1/nodes", get(list_nodes))
-        .route("/v1/rewards/recipient", get(get_reward_recipient))
         .route("/v1/events", get(list_events))
         .route("/v1/tx/{tx_id}", get(get_tx))
         .layer(ConcurrencyLimitLayer::new(64))
@@ -128,6 +124,8 @@ async fn status(State(st): State<AppState>) -> Response {
                 "op_count": s.op_count,
                 "history_days": st.engine.history_days(),
                 "archive_mode": st.engine.history_days() == 0,
+                "token_create_fee_hive_raw": SYMBOL_RESERVE_HIVE_RAW.to_string(),
+                "token_create_fee_account": TOKEN_CREATE_FEE_ACCOUNT,
             }))
             .into_response()
         }
@@ -481,55 +479,6 @@ async fn list_withdrawals(
     }
 }
 
-async fn list_nodes(State(st): State<AppState>) -> Response {
-    match run_engine("list_nodes", Arc::clone(&st.engine), |e| e.list_indexers()).await {
-        Ok(nodes) => {
-            let items: Vec<_> = nodes
-                .into_iter()
-                .map(|(n, eligible)| {
-                    json!({
-                        "account": n.account,
-                        "rpc_url": n.rpc_url,
-                        "last_heartbeat_block": n.last_heartbeat_block,
-                        "last_state_root": n.last_state_root,
-                        "uptime_7d_epochs": n.heartbeat_epochs.len(),
-                        "eligible_for_rewards": eligible,
-                    })
-                })
-                .collect();
-            Json(json!({ "ok": true, "nodes": items })).into_response()
-        }
-        Err(resp) => resp,
-    }
-}
-
-async fn get_reward_recipient(State(st): State<AppState>) -> Response {
-    match run_engine("get_reward_recipient", Arc::clone(&st.engine), |e| {
-        e.reward_state()
-    })
-    .await
-    {
-        Ok(rs) => {
-            let total_fee = SYMBOL_RESERVE_BURN_HIVE_RAW + SYMBOL_RESERVE_REWARD_HIVE_RAW;
-            Json(json!({
-                "ok": true,
-                "epoch": rs.epoch,
-                "epoch_start_block": rs.epoch_start_block,
-                "epoch_end_block": rs.epoch_end_block,
-                "recipient": rs.recipient,
-                "prev_recipient": rs.prev_recipient,
-                "prev_recipient_grace_until": rs.prev_recipient_grace_until,
-                "reserve_fee_hive_raw": total_fee.to_string(),
-                "reserve_burn_hive_raw": SYMBOL_RESERVE_BURN_HIVE_RAW.to_string(),
-                "reserve_reward_hive_raw": SYMBOL_RESERVE_REWARD_HIVE_RAW.to_string(),
-                "total_hive_distributed": rs.total_hive_distributed.to_string(),
-            }))
-            .into_response()
-        }
-        Err(resp) => resp,
-    }
-}
-
 #[derive(Deserialize)]
 struct EventsQuery {
     #[serde(default)]
@@ -606,15 +555,8 @@ mod tests {
                 operations: vec![
                     HiveOperation::Transfer(L1TransferOp {
                         from: "alice".into(),
-                        to: "null".into(),
-                        amount_raw: SYMBOL_RESERVE_BURN_HIVE_RAW,
-                        asset: L1Asset::Hive,
-                        memo: "hivedex:reserve-burn:AAA".into(),
-                    }),
-                    HiveOperation::Transfer(L1TransferOp {
-                        from: "alice".into(),
-                        to: "null".into(),
-                        amount_raw: SYMBOL_RESERVE_REWARD_HIVE_RAW,
+                        to: TOKEN_CREATE_FEE_ACCOUNT.into(),
+                        amount_raw: SYMBOL_RESERVE_HIVE_RAW,
                         asset: L1Asset::Hive,
                         memo: "hivedex:reserve:AAA".into(),
                     }),
@@ -632,15 +574,8 @@ mod tests {
                     }),
                     HiveOperation::Transfer(L1TransferOp {
                         from: "alice".into(),
-                        to: "null".into(),
-                        amount_raw: SYMBOL_RESERVE_BURN_HIVE_RAW,
-                        asset: L1Asset::Hive,
-                        memo: "hivedex:reserve-burn:BBB".into(),
-                    }),
-                    HiveOperation::Transfer(L1TransferOp {
-                        from: "alice".into(),
-                        to: "null".into(),
-                        amount_raw: SYMBOL_RESERVE_REWARD_HIVE_RAW,
+                        to: TOKEN_CREATE_FEE_ACCOUNT.into(),
+                        amount_raw: SYMBOL_RESERVE_HIVE_RAW,
                         asset: L1Asset::Hive,
                         memo: "hivedex:reserve:BBB".into(),
                     }),
@@ -682,6 +617,8 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(v["synced_block"], 100);
         assert_eq!(v["blocks_behind"], 0);
+        assert_eq!(v["token_create_fee_hive_raw"], "1000");
+        assert_eq!(v["token_create_fee_account"], "hive-swap-fees");
         let root_100 = v["state_root"].as_str().unwrap().to_string();
 
         let (st, v) = get_json(&app, "/v1/state-root/100").await;
@@ -708,13 +645,6 @@ mod tests {
         assert_eq!(v["quote"]["referrer_fee"], "25");
         assert_eq!(v["quote"]["route"][0], "AAA:BBB:50");
 
-        let (st, v) = get_json(&app, "/v1/rewards/recipient").await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(v["recipient"], "null");
-        assert_eq!(v["reserve_fee_hive_raw"], "50000");
-        assert_eq!(v["reserve_burn_hive_raw"], "25000");
-        assert_eq!(v["reserve_reward_hive_raw"], "25000");
-
         let (st, v) = get_json(&app, "/v1/pools/AAA:BBB:50/candles?interval=5m").await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(v["interval"], "5m");
@@ -722,6 +652,6 @@ mod tests {
 
         let (st, v) = get_json(&app, "/v1/tx/tx_init").await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(v["results"].as_array().unwrap().len(), 10);
+        assert_eq!(v["results"].as_array().unwrap().len(), 8);
     }
 }

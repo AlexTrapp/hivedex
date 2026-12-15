@@ -195,31 +195,6 @@ pub struct WithdrawalRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IndexerRecord {
-    pub account: String,
-    pub rpc_url: String,
-    pub last_heartbeat_block: u64,
-    pub last_state_root: String,
-    /// Sorted epoch numbers (`block_num / EPOCH_BLOCKS`) in the rolling 7-day window.
-    pub heartbeat_epochs: Vec<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RewardEpochState {
-    pub epoch: u64,
-    pub epoch_start_block: u64,
-    pub epoch_end_block: u64,
-    pub recipient: String,
-    /// Previous epoch's recipient accepted during the first `EPOCH_GRACE_BLOCKS` of the new epoch.
-    #[serde(default)]
-    pub prev_recipient: Option<String>,
-    #[serde(default)]
-    pub prev_recipient_grace_until: u64,
-    #[serde(with = "u128_str")]
-    pub total_hive_distributed: u128,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventRecord {
     pub event_id: u64,
     pub block_num: u64,

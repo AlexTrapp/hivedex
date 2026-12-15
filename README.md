@@ -6,7 +6,7 @@ A minimal, auditable, **zero-admin-key** Layer-2 token, AMM liquidity pool, and 
 - **No mutable contracts / no pause switch:** All rules are deterministic compiled Rust using `U256` integer math.
 - **Verifiable consensus:** Rolling Blake3 `state_root` every block + full-state `checkpoint_root` every 1,000 blocks.
 - **Zero-custody L1 HIVE/HBD trading:** Native claim-lock orderbook settles directly on Hive L1 `transfer` ops.
-- **Sybil-proof Indexer Rewards:** `50.000 HIVE` token creation fees split 50/50 (`25.000 HIVE` burned to `@null` + `25.000 HIVE` routed directly on L1 to verified Hive witness indexers posting valid `state_root` heartbeats).
+- **Low-Friction Anti-Spam Token Launches:** `1.000 HIVE` symbol reservation (`hivedex:reserve:<SYMBOL>` → `@hive-swap-fees`) batched with `token.create` in one atomic tx — stops zero-cost squatting without heavy fees or complex reward machinery.
 - **Native Token Staking & Delegation:** Optional immutable cooldown unstaking (`1h–28d`), instant staking, delegation without ownership transfer, and `GET /v1/stakers/{symbol}` snapshots (zero protocol inflation).
 - **Sustainable LP + Frontend Split:** AMM pools (`10` / `50` / `100` bps, pool ID `<A>:<B>:<fee_bps>`) split fees 50/50 between LPs and `fee_to` (or 100% to LPs when unreferred).
 - **Public Reference RPC:** `https://rpc.hive-swap.com`
@@ -18,7 +18,7 @@ See [SPEC.md](./SPEC.md) for the complete protocol specification.
 ```bash
 cp Caddyfile.example Caddyfile
 # Edit Caddyfile with your domain for automatic HTTPS (or leave :80 for HTTP)
-# Light witness node (default: 7-day rolling tx/event history + 5m/15m/1h/4h/1d candles + daily compaction)
+# Light community node (default: 7-day rolling tx/event history + 5m/15m/1h/4h/1d candles + daily compaction)
 HIVEDEX_GENESIS_BLOCK=<GENESIS_BLOCK> docker compose up -d --build
 
 # Or Full Archive Mode (keep 100% of events, tx results, and all candle timeframes since genesis_block)

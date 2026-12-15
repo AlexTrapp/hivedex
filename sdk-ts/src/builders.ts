@@ -5,9 +5,9 @@ import {
   HIVEDEX_MIN_CLAIM_BURN_RAW,
   HIVEDEX_MIN_UNSTAKE_COOLDOWN_BLOCKS,
   HIVEDEX_PROTOCOL_ID,
-  HIVEDEX_RESERVE_BURN_HIVE_RAW,
-  HIVEDEX_RESERVE_REWARD_HIVE_RAW,
+  HIVEDEX_RESERVE_HIVE_RAW,
   HIVEDEX_RESERVED_SYMBOLS,
+  HIVEDEX_TOKEN_CREATE_FEE_ACCOUNT,
   HiveCustomJsonTuple,
   HiveOpTuple,
   HiveTransferTuple,
@@ -155,12 +155,11 @@ function makeTransfer(
 }
 
 /**
- * Batches the 50.000 HIVE split reservation (25 HIVE burn to @null + 25 HIVE reward to epoch indexer)
- * plus `token.create` in a single atomic Hive L1 transaction.
+ * Batches the 1.000 HIVE anti-spam symbol reservation (`hivedex:reserve:<SYMBOL>` -> `@hive-swap-fees`)
+ * plus `token.create` in one atomic Hive L1 transaction.
  */
 export function buildTokenReserveAndCreate(params: {
   sender: string;
-  rewardRecipient: string;
   symbol: string;
   precision: number;
   maxSupplyRaw: string;
@@ -174,7 +173,6 @@ export function buildTokenReserveAndCreate(params: {
   metadata?: TokenMetadata;
 }): HiveOpTuple[] {
   const sender = assertValidHiveAccount(params.sender);
-  const rewardRecipient = assertValidHiveAccount(params.rewardRecipient);
   const symbol = assertValidSymbol(params.symbol);
   const precision = params.mode === 'l1_backed' ? 3 : params.precision;
   assertValidPrecision(precision);
@@ -183,17 +181,10 @@ export function buildTokenReserveAndCreate(params: {
     throw new Error('maxSupplyRaw must be > 0');
   }
 
-  const reserveBurn = makeTransfer(
+  const reserveOp = makeTransfer(
     sender,
-    'null',
-    HIVEDEX_RESERVE_BURN_HIVE_RAW,
-    'HIVE',
-    `hivedex:reserve-burn:${symbol}`,
-  );
-  const reserveReward = makeTransfer(
-    sender,
-    rewardRecipient,
-    HIVEDEX_RESERVE_REWARD_HIVE_RAW,
+    HIVEDEX_TOKEN_CREATE_FEE_ACCOUNT,
+    HIVEDEX_RESERVE_HIVE_RAW,
     'HIVE',
     `hivedex:reserve:${symbol}`,
   );
@@ -244,7 +235,7 @@ export function buildTokenReserveAndCreate(params: {
       metadata_uri: params.metadata.metadata_uri ?? '',
     };
   }
-  return [reserveBurn, reserveReward, makeCustomJson(sender, payload)];
+  return [reserveOp, makeCustomJson(sender, payload)];
 }
 
 export function buildTokenIssue(params: {

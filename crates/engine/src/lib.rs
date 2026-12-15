@@ -34,15 +34,6 @@ mod tests {
         })
     }
 
-    fn cj_posting(sender: &str, json: serde_json::Value) -> HiveOperation {
-        HiveOperation::CustomJson(CustomJsonOp {
-            id: PROTOCOL_ID.into(),
-            required_auths: vec![],
-            required_posting_auths: vec![sender.into()],
-            json: json.to_string(),
-        })
-    }
-
     fn l1_tr(from: &str, to: &str, amount_raw: u128, asset: L1Asset, memo: &str) -> HiveOperation {
         HiveOperation::Transfer(L1TransferOp {
             from: from.into(),
@@ -53,23 +44,14 @@ mod tests {
         })
     }
 
-    fn reserve_pair(payer: &str, recipient: &str, symbol: &str) -> Vec<HiveOperation> {
-        vec![
-            l1_tr(
-                payer,
-                "null",
-                SYMBOL_RESERVE_BURN_HIVE_RAW,
-                L1Asset::Hive,
-                &format!("hivedex:reserve-burn:{symbol}"),
-            ),
-            l1_tr(
-                payer,
-                recipient,
-                SYMBOL_RESERVE_REWARD_HIVE_RAW,
-                L1Asset::Hive,
-                &format!("hivedex:reserve:{symbol}"),
-            ),
-        ]
+    fn reserve_pair(payer: &str, symbol: &str) -> Vec<HiveOperation> {
+        vec![l1_tr(
+            payer,
+            TOKEN_CREATE_FEE_ACCOUNT,
+            SYMBOL_RESERVE_HIVE_RAW,
+            L1Asset::Hive,
+            &format!("hivedex:reserve:{symbol}"),
+        )]
     }
 
     #[test]
@@ -79,7 +61,7 @@ mod tests {
         let e1 = Engine::open(dir1.path().join("db.redb"), 1_000).unwrap();
         let e2 = Engine::open(dir2.path().join("db.redb"), 1_000).unwrap();
 
-        let mut tx1_ops = reserve_pair("alice", "null", "PIZZA");
+        let mut tx1_ops = reserve_pair("alice", "PIZZA");
         tx1_ops.push(cj(
             "alice",
             serde_json::json!({
@@ -101,7 +83,7 @@ mod tests {
             }),
         ));
 
-        let mut tx2_ops = reserve_pair("hivevault", "null", "WHIVE");
+        let mut tx2_ops = reserve_pair("hivevault", "WHIVE");
         tx2_ops.push(cj(
             "hivevault",
             serde_json::json!({
@@ -299,124 +281,40 @@ mod tests {
         e1.apply_block(&drain_block).unwrap();
         let vaults_after = e1.list_vaults().unwrap();
         assert!(!vaults_after[0].2, "unauthorized drain must flip solvent=false");
-
-        // Verify valid posting-key heartbeat from active witness is accepted
-        let root_1005 = e1.status().unwrap().state_root;
-        let hb_block = mk_block(
-            1_006,
-            "witness1",
-            vec![HiveTransaction {
-                tx_id: "tx_hb".into(),
-                operations: vec![cj_posting(
-                    "witness1",
-                    serde_json::json!({
-                        "op": "node.heartbeat",
-                        "block": 1005,
-                        "state_root": root_1005,
-                        "rpc_url": "https://rpc.witness1.example"
-                    }),
-                )],
-            }],
-        );
-        e1.apply_block(&hb_block).unwrap();
-        let indexers = e1.list_indexers().unwrap();
-        assert_eq!(indexers.len(), 1);
-        assert_eq!(indexers[0].0.account, "witness1");
-        assert_eq!(indexers[0].0.heartbeat_epochs.len(), 1);
     }
 
     #[test]
-    fn indexer_reward_rotation_selects_eligible_witness_and_routes_25_plus_25_hive_with_grace() {
+    fn symbol_reservation_requires_1_hive_to_fee_account() {
         let dir = tempdir().unwrap();
-        let start = EPOCH_BLOCKS; // epoch 1
-        let engine = Engine::open(dir.path().join("db.redb"), start).unwrap();
+        let e = Engine::open(dir.path().join("db.redb"), 400).unwrap();
 
-        // Simulate 24 epochs of valid heartbeats from witness1 (who produces blocks)
-        let mut bn = start;
-        for epoch_idx in 0..HEARTBEAT_MIN_EPOCHS {
-            let epoch_start = start + epoch_idx * EPOCH_BLOCKS;
-            while bn <= epoch_start {
-                engine.apply_block(&mk_block(bn, "witness1", vec![])).unwrap();
-                bn += 1;
-            }
-            let root = engine.status().unwrap().state_root;
-            let hb_block = mk_block(
-                bn,
-                "witness1",
-                vec![HiveTransaction {
-                    tx_id: format!("hb_{epoch_idx}"),
-                    operations: vec![cj_posting(
-                        "witness1",
-                        serde_json::json!({
-                            "op": "node.heartbeat",
-                            "block": bn - 1,
-                            "state_root": root,
-                            "rpc_url": "https://rpc.w1.org"
-                        }),
-                    )],
-                }],
-            );
-            engine.apply_block(&hb_block).unwrap();
-            bn += 1;
-        }
+        e.apply_block(&mk_block(
+            400,
+            "w1",
+            vec![HiveTransaction {
+                tx_id: "res_checks".into(),
+                operations: vec![
+                    // Wrong recipient must fail
+                    l1_tr("alice", "null", SYMBOL_RESERVE_HIVE_RAW, L1Asset::Hive, "hivedex:reserve:BAD1"),
+                    // Underpayment (< 1.000 HIVE) must fail
+                    l1_tr("alice", TOKEN_CREATE_FEE_ACCOUNT, 999, L1Asset::Hive, "hivedex:reserve:BAD2"),
+                    // Wrong asset (HBD instead of HIVE) must fail
+                    l1_tr("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, L1Asset::Hbd, "hivedex:reserve:BAD3"),
+                    // Valid 1.000 HIVE to @hive-swap-fees succeeds
+                    l1_tr("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, L1Asset::Hive, "hivedex:reserve:GOOD"),
+                    // Duplicate active reservation must fail
+                    l1_tr("bob", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, L1Asset::Hive, "hivedex:reserve:GOOD"),
+                ],
+            }],
+        ))
+        .unwrap();
 
-        // Advance to next epoch boundary so recipient rotates from "null" -> "witness1"
-        let next_epoch_block = start + HEARTBEAT_MIN_EPOCHS * EPOCH_BLOCKS;
-        while bn <= next_epoch_block {
-            engine.apply_block(&mk_block(bn, "witness1", vec![])).unwrap();
-            bn += 1;
-        }
-
-        let rs = engine.reward_state().unwrap();
-        assert_eq!(rs.recipient, "witness1");
-        assert_eq!(rs.prev_recipient.as_deref(), Some("null"));
-        assert_eq!(rs.prev_recipient_grace_until, next_epoch_block + EPOCH_GRACE_BLOCKS);
-
-        // During the 20-block grace window, paying prev_recipient ("null") is still accepted!
-        let mut grace_ops = reserve_pair("alice", "null", "GRACE");
-        grace_ops.extend(reserve_pair("alice", "witness1", "GOOD"));
-        engine
-            .apply_block(&mk_block(
-                bn,
-                "witness1",
-                vec![HiveTransaction {
-                    tx_id: "res_grace".into(),
-                    operations: grace_ops,
-                }],
-            ))
-            .unwrap();
-        let grace_res = engine.get_tx_results("res_grace").unwrap().unwrap();
-        assert!(grace_res.iter().all(|r| r.ok));
-        bn += 1;
-
-        // Advance past the 20-block grace window; now paying @null for the reward half must FAIL!
-        while bn <= rs.prev_recipient_grace_until + 1 {
-            engine.apply_block(&mk_block(bn, "witness1", vec![])).unwrap();
-            bn += 1;
-        }
-
-        let mut post_grace_ops = reserve_pair("alice", "null", "BAD");
-        post_grace_ops.extend(reserve_pair("alice", "witness1", "GOOD2"));
-        engine
-            .apply_block(&mk_block(
-                bn,
-                "witness1",
-                vec![HiveTransaction {
-                    tx_id: "res_tx".into(),
-                    operations: post_grace_ops,
-                }],
-            ))
-            .unwrap();
-        let results = engine.get_tx_results("res_tx").unwrap().unwrap();
-        // op 0 = reserve-burn BAD (ok), op 1 = reserve BAD to @null (fail), op 2 = reserve-burn GOOD2 (ok), op 3 = reserve GOOD2 to witness1 (ok)
-        assert!(results[0].ok);
-        assert!(!results[1].ok);
-        assert!(results[2].ok);
-        assert!(results[3].ok);
-        assert_eq!(
-            engine.reward_state().unwrap().total_hive_distributed,
-            SYMBOL_RESERVE_REWARD_HIVE_RAW * 2
-        );
+        let res = e.get_tx_results("res_checks").unwrap().unwrap();
+        assert!(!res[0].ok, "wrong recipient must fail");
+        assert!(!res[1].ok, "underpayment must fail");
+        assert!(!res[2].ok, "wrong asset must fail");
+        assert!(res[3].ok, "valid 1.000 HIVE reservation to @hive-swap-fees must succeed");
+        assert!(!res[4].ok, "duplicate active reservation must fail");
     }
 
     #[test]
@@ -426,7 +324,7 @@ mod tests {
 
         let mut ops = Vec::new();
         for sym in ["AAA", "BBB", "CCC"] {
-            ops.extend(reserve_pair("alice", "null", sym));
+            ops.extend(reserve_pair("alice", sym));
             ops.push(cj(
                 "alice",
                 serde_json::json!({"op":"token.create","symbol":sym,"precision":3,"max_supply":"100000000","mintable":true,"mode":"standard"}),
@@ -499,7 +397,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let e = Engine::open(dir.path().join("db.redb"), 500).unwrap();
 
-        let mut ops = reserve_pair("vops", "null", "VHIVE");
+        let mut ops = reserve_pair("vops", "VHIVE");
         ops.push(cj(
             "vops",
             serde_json::json!({
@@ -561,8 +459,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let e = Engine::open(dir.path().join("db.redb"), 600).unwrap();
 
-        let mut ops = reserve_pair("attacker", "null", "EVIL1");
-        ops.extend(reserve_pair("attacker", "null", "EVIL2"));
+        let mut ops = reserve_pair("attacker", "EVIL1");
+        ops.extend(reserve_pair("attacker", "EVIL2"));
         // Attempt 1: claim @null as vault_account
         ops.push(cj(
             "attacker",
@@ -614,7 +512,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let e = Engine::open(dir.path().join("db.redb"), 1_000).unwrap();
 
-        let mut setup = reserve_pair("alice", "null", "TOK");
+        let mut setup = reserve_pair("alice", "TOK");
         setup.push(cj(
             "alice",
             serde_json::json!({"op":"token.create","symbol":"TOK","precision":3,"max_supply":"10000000","mintable":true,"mode":"standard"}),
@@ -725,7 +623,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let e = Engine::open(dir.path().join("db.redb"), 100).unwrap();
 
-        let mut ops = reserve_pair("alice", "null", "MEME");
+        let mut ops = reserve_pair("alice", "MEME");
         ops.push(cj(
             "alice",
             serde_json::json!({"op":"token.create","symbol":"MEME","precision":3,"max_supply":"100000","initial_supply":"1000","mintable":false,"mode":"standard"}),
@@ -777,7 +675,7 @@ mod tests {
         assert!(!res[2].ok, "second set_meta within cooldown must fail");
 
         // Prefix scan isolation: "alice" vs "alice2"
-        let mut ops2 = reserve_pair("alice", "null", "COIN");
+        let mut ops2 = reserve_pair("alice", "COIN");
         ops2.push(cj(
             "alice",
             serde_json::json!({"op":"token.create","symbol":"COIN","precision":3,"max_supply":"100000","mintable":true,"mode":"standard"}),
@@ -817,7 +715,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let e = Engine::open(dir.path().join("db.redb"), 200).unwrap();
 
-        let mut ops = reserve_pair("vault1", "null", "VH1");
+        let mut ops = reserve_pair("vault1", "VH1");
         ops.push(cj(
             "vault1",
             serde_json::json!({
@@ -825,7 +723,7 @@ mod tests {
                 "mintable":false,"mode":"l1_backed","backing_asset":"HIVE","vault_account":"vault1","withdraw_fee_bps":0
             }),
         ));
-        ops.extend(reserve_pair("vault2", "null", "VH2"));
+        ops.extend(reserve_pair("vault2", "VH2"));
         ops.push(cj(
             "vault2",
             serde_json::json!({
@@ -885,7 +783,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let e = Engine::open(dir.path().join("db.redb"), 300).unwrap();
 
-        let mut ops = reserve_pair("alice", "null", "AAA");
+        let mut ops = reserve_pair("alice", "AAA");
         ops.push(cj("alice", serde_json::json!({"op":"token.create","symbol":"AAA","precision":3,"max_supply":"1000000","mintable":true,"mode":"standard"})));
         ops.push(cj("alice", serde_json::json!({"op":"token.issue","symbol":"AAA","to":"alice","amount":"100000"})));
         ops.push(cj("alice", serde_json::json!({
@@ -933,46 +831,11 @@ mod tests {
     }
 
     #[test]
-    fn security_m1_m5_reserve_split_and_non_witness_heartbeat() {
-        let dir = tempdir().unwrap();
-        let e = Engine::open(dir.path().join("db.redb"), 400).unwrap();
-
-        // Reserve without reserve-burn must fail; non-witness heartbeat must fail and not pollute INDEXERS
-        e.apply_block(&mk_block(400, "realwitness", vec![])).unwrap();
-        let root_400 = e.status().unwrap().state_root;
-        e.apply_block(&mk_block(
-            401,
-            "realwitness",
-            vec![HiveTransaction {
-                tx_id: "m1_m5".into(),
-                operations: vec![
-                    l1_tr("alice", "null", 25_000, L1Asset::Hive, "hivedex:reserve:NOBURN"),
-                    cj_posting(
-                        "sybilacct",
-                        serde_json::json!({
-                            "op": "node.heartbeat",
-                            "block": 400,
-                            "state_root": root_400,
-                            "rpc_url": "https://sybil.example"
-                        }),
-                    ),
-                ],
-            }],
-        ))
-        .unwrap();
-
-        let res = e.get_tx_results("m1_m5").unwrap().unwrap();
-        assert!(!res[0].ok, "reserve without matching reserve-burn must fail");
-        assert!(!res[1].ok, "non-witness heartbeat must fail");
-        assert!(e.list_indexers().unwrap().is_empty());
-    }
-
-    #[test]
     fn staking_delegation_cooldown_cancel_and_supply_conservation() {
         let dir = tempdir().unwrap();
         let e = Engine::open(dir.path().join("db.redb"), 1_000).unwrap();
 
-        let mut ops = reserve_pair("alice", "null", "STAKE");
+        let mut ops = reserve_pair("alice", "STAKE");
         ops.push(cj(
             "alice",
             serde_json::json!({
@@ -1061,14 +924,14 @@ mod tests {
         let dir = tempdir().unwrap();
         let e = Engine::open(dir.path().join("db.redb"), 500).unwrap();
 
-        let mut ops = reserve_pair("alice", "null", "BRICK");
+        let mut ops = reserve_pair("alice", "BRICK");
         ops.push(cj(
             "alice",
             serde_json::json!({
                 "op":"token.create","symbol":"BRICK","precision":3,"max_supply":"100000","mintable":false,"mode":"standard"
             }),
         ));
-        ops.extend(reserve_pair("alice", "null", "GOOD"));
+        ops.extend(reserve_pair("alice", "GOOD"));
         ops.push(cj(
             "alice",
             serde_json::json!({
@@ -1100,18 +963,18 @@ mod tests {
         assert!(!good.mintable);
         assert_eq!(good.supply, 10_500);
         let res = e.get_tx_results("edges").unwrap().unwrap();
-        // ops: 0,1 reserve BRICK; 2 create BRICK (fail); 3,4 reserve GOOD; 5 create GOOD;
-        // 6 transfer->null (fail); 7 tiny TTL order (fail); 8 zero-output order (fail);
-        // 9 transfer_issuer->bob (ok); 10 bob issue (ok); 11 transfer_issuer->null (ok); 12 bob issue after null (fail)
-        assert!(!res[2].ok);
-        assert!(res[5].ok);
+        // ops: 0 reserve BRICK; 1 create BRICK (fail); 2 reserve GOOD; 3 create GOOD;
+        // 4 transfer->null (fail); 5 tiny TTL order (fail); 6 zero-output order (fail);
+        // 7 transfer_issuer->bob (ok); 8 bob issue (ok); 9 transfer_issuer->null (ok); 10 bob issue after null (fail)
+        assert!(!res[1].ok);
+        assert!(res[3].ok);
+        assert!(!res[4].ok);
+        assert!(!res[5].ok);
         assert!(!res[6].ok);
-        assert!(!res[7].ok);
-        assert!(!res[8].ok);
+        assert!(res[7].ok);
+        assert!(res[8].ok);
         assert!(res[9].ok);
-        assert!(res[10].ok);
-        assert!(res[11].ok);
-        assert!(!res[12].ok);
+        assert!(!res[10].ok);
     }
 
     #[test]
@@ -1131,12 +994,12 @@ mod tests {
         )
         .unwrap();
 
-        let mut ops = reserve_pair("alice", "null", "AAA");
+        let mut ops = reserve_pair("alice", "AAA");
         ops.push(cj(
             "alice",
             serde_json::json!({"op":"token.create","symbol":"AAA","precision":3,"max_supply":"10000000","initial_supply":"500000","mintable":false,"mode":"standard"}),
         ));
-        ops.extend(reserve_pair("alice", "null", "BBB"));
+        ops.extend(reserve_pair("alice", "BBB"));
         ops.push(cj(
             "alice",
             serde_json::json!({"op":"token.create","symbol":"BBB","precision":3,"max_supply":"10000000","initial_supply":"500000","mintable":false,"mode":"standard"}),

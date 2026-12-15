@@ -39,23 +39,18 @@ test('exact decimal/raw conversion avoids float precision drift and validates bo
 });
 
 test('all Keychain op builders emit canonical hardened HiveDEX v1 payloads', () => {
-  const [burnOp, rewardOp, createOp] = buildTokenReserveAndCreate({
+  const [reserveOp, createOp] = buildTokenReserveAndCreate({
     sender: 'alice',
-    rewardRecipient: 'witness1',
     symbol: 'pizza',
     precision: 3,
     maxSupplyRaw: '1000000000',
     mintable: true,
     mode: 'standard',
   });
-  assert.equal(burnOp[0], 'transfer');
-  assert.equal(burnOp[1].to, 'null');
-  assert.equal(burnOp[1].amount, '25.000 HIVE');
-  assert.equal(burnOp[1].memo, 'hivedex:reserve-burn:PIZZA');
-  assert.equal(rewardOp[0], 'transfer');
-  assert.equal(rewardOp[1].to, 'witness1');
-  assert.equal(rewardOp[1].amount, '25.000 HIVE');
-  assert.equal(rewardOp[1].memo, 'hivedex:reserve:PIZZA');
+  assert.equal(reserveOp[0], 'transfer');
+  assert.equal(reserveOp[1].to, 'hive-swap-fees');
+  assert.equal(reserveOp[1].amount, '1.000 HIVE');
+  assert.equal(reserveOp[1].memo, 'hivedex:reserve:PIZZA');
   assert.equal(createOp[0], 'custom_json');
   assert.equal(createOp[1].id, 'hivedex');
   assert.deepEqual(createOp[1].required_auths, ['alice']);
@@ -65,7 +60,6 @@ test('all Keychain op builders emit canonical hardened HiveDEX v1 payloads', () 
   assert.throws(() =>
     buildTokenReserveAndCreate({
       sender: 'alice',
-      rewardRecipient: 'null',
       symbol: 'HIVE',
       precision: 3,
       maxSupplyRaw: '1000000',
@@ -76,7 +70,6 @@ test('all Keychain op builders emit canonical hardened HiveDEX v1 payloads', () 
   assert.throws(() =>
     buildTokenReserveAndCreate({
       sender: 'alice',
-      rewardRecipient: 'null',
       symbol: 'BRICK',
       precision: 3,
       maxSupplyRaw: '1000000',
@@ -89,7 +82,6 @@ test('all Keychain op builders emit canonical hardened HiveDEX v1 payloads', () 
   assert.throws(() =>
     buildTokenReserveAndCreate({
       sender: 'attacker',
-      rewardRecipient: 'null',
       symbol: 'EVIL',
       precision: 3,
       maxSupplyRaw: '1000000',

@@ -26,7 +26,6 @@ import {
 const ops = [
   ...buildTokenReserveAndCreate({
     sender: 'alice',
-    rewardRecipient: 'witness1',
     symbol: 'pizza',
     precision: 3,
     maxSupplyRaw: '1000000000',
@@ -44,7 +43,6 @@ const ops = [
   }),
   ...buildTokenReserveAndCreate({
     sender: 'hivevault',
-    rewardRecipient: 'null',
     symbol: 'WHIVE',
     precision: 3,
     maxSupplyRaw: '100000000000',

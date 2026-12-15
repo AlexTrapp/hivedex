@@ -117,7 +117,7 @@ mod tests {
         };
         assert!(parse_custom_json(&active_cj).unwrap().is_some());
 
-        // Posting auth must be rejected for swaps
+        // Posting auth must be rejected for all protocol ops
         let posting_cj = CustomJsonOp {
             id: PROTOCOL_ID.into(),
             required_auths: vec![],
@@ -125,26 +125,6 @@ mod tests {
             json: swap_json.into(),
         };
         assert!(parse_custom_json(&posting_cj).is_err());
-
-        // Heartbeat must use posting auth
-        let hb_json = format!(
-            r#"{{"op":"node.heartbeat","block":100,"state_root":"{}","rpc_url":"https://rpc.example.com"}}"#,
-            "a".repeat(64)
-        );
-        let hb_ok = CustomJsonOp {
-            id: PROTOCOL_ID.into(),
-            required_auths: vec![],
-            required_posting_auths: vec!["witness1".into()],
-            json: hb_json.clone(),
-        };
-        assert!(parse_custom_json(&hb_ok).unwrap().is_some());
-        let hb_active = CustomJsonOp {
-            id: PROTOCOL_ID.into(),
-            required_auths: vec!["witness1".into()],
-            required_posting_auths: vec![],
-            json: hb_json,
-        };
-        assert!(parse_custom_json(&hb_active).is_err());
     }
 
     #[test]

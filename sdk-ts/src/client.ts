@@ -3,12 +3,10 @@ import {
   CandleInterval,
   CandleRecord,
   ClaimRecord,
-  IndexerNodeInfo,
   L1Asset,
   NodeStatus,
   OrderRecord,
   PoolRecord,
-  RewardRecipientInfo,
   StakerSummary,
   SwapQuote,
   TokenRecord,
@@ -153,15 +151,6 @@ export class HiveDexClient {
   async getVaults(): Promise<VaultSummary[]> {
     const res = await this.getJson<{ vaults: VaultSummary[] }>('/v1/vaults');
     return res.vaults;
-  }
-
-  async getIndexerNodes(): Promise<IndexerNodeInfo[]> {
-    const res = await this.getJson<{ nodes: IndexerNodeInfo[] }>('/v1/nodes');
-    return res.nodes;
-  }
-
-  async getRewardRecipient(): Promise<RewardRecipientInfo> {
-    return this.getJson<RewardRecipientInfo>('/v1/rewards/recipient', true);
   }
 
   /**

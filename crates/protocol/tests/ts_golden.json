@@ -3,17 +3,8 @@
     "transfer",
     {
       "from": "alice",
-      "to": "null",
-      "amount": "25.000 HIVE",
-      "memo": "hivedex:reserve-burn:PIZZA"
-    }
-  ],
-  [
-    "transfer",
-    {
-      "from": "alice",
-      "to": "witness1",
-      "amount": "25.000 HIVE",
+      "to": "hive-swap-fees",
+      "amount": "1.000 HIVE",
       "memo": "hivedex:reserve:PIZZA"
     }
   ],
@@ -32,17 +23,8 @@
     "transfer",
     {
       "from": "hivevault",
-      "to": "null",
-      "amount": "25.000 HIVE",
-      "memo": "hivedex:reserve-burn:WHIVE"
-    }
-  ],
-  [
-    "transfer",
-    {
-      "from": "hivevault",
-      "to": "null",
-      "amount": "25.000 HIVE",
+      "to": "hive-swap-fees",
+      "amount": "1.000 HIVE",
       "memo": "hivedex:reserve:WHIVE"
     }
   ],

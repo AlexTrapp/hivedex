@@ -113,8 +113,6 @@ struct OpMutations {
     lp_shares: BTreeMap<String, u128>,
     lp_shares_by_account: BTreeMap<String, u128>,
     tokens: BTreeMap<String, TokenRecord>,
-    reserve_burns_set: BTreeMap<String, u64>,
-    reserve_burns_del: BTreeSet<String>,
     reservations_set: BTreeMap<String, ReservationRecord>,
     reservations_del: BTreeSet<String>,
     pools: BTreeMap<String, PoolRecord>,
@@ -128,9 +126,6 @@ struct OpMutations {
     vaults: BTreeMap<String, VaultRecord>,
     vault_account_links: BTreeMap<String, String>,
     withdrawals: BTreeMap<u64, WithdrawalRecord>,
-    indexers_set: BTreeMap<String, IndexerRecord>,
-    indexers_del: BTreeSet<String>,
-    reward_state: Option<RewardEpochState>,
     next_order_id: Option<u64>,
     next_claim_id: Option<u64>,
     next_burn_id: Option<u64>,
@@ -155,8 +150,6 @@ impl OpMutations {
             && self.lp_shares.is_empty()
             && self.lp_shares_by_account.is_empty()
             && self.tokens.is_empty()
-            && self.reserve_burns_set.is_empty()
-            && self.reserve_burns_del.is_empty()
             && self.reservations_set.is_empty()
             && self.reservations_del.is_empty()
             && self.pools.is_empty()
@@ -170,9 +163,6 @@ impl OpMutations {
             && self.vaults.is_empty()
             && self.vault_account_links.is_empty()
             && self.withdrawals.is_empty()
-            && self.indexers_set.is_empty()
-            && self.indexers_del.is_empty()
-            && self.reward_state.is_none()
             && self.next_order_id.is_none()
             && self.next_claim_id.is_none()
             && self.next_burn_id.is_none()
@@ -335,13 +325,6 @@ impl Engine {
             checkpoint_root: hex::encode(read_bytes_meta(&meta, "checkpoint_root")?),
             op_count: read_u64_meta(&meta, "op_count")?,
         })
-    }
-
-    pub fn reward_state(&self) -> Result<RewardEpochState, EngineError> {
-        let r = self.begin_read()?;
-        let meta = r.open_table(META)?;
-        let bytes = read_bytes_meta(&meta, "reward_state")?;
-        serde_json::from_slice(&bytes).map_err(|e| EngineError::Storage(e.to_string()))
     }
 
     pub fn list_tokens(&self) -> Result<Vec<TokenRecord>, EngineError> {
@@ -746,37 +729,6 @@ impl Engine {
         Ok(out)
     }
 
-    pub fn list_indexers(&self) -> Result<Vec<(IndexerRecord, bool)>, EngineError> {
-        let r = self.begin_read()?;
-        let meta = r.open_table(META)?;
-        let synced = read_u64_meta(&meta, "synced_block")?;
-        let cur_epoch = synced / EPOCH_BLOCKS;
-        let min_epoch = cur_epoch.saturating_sub(HEARTBEAT_WINDOW_EPOCHS.saturating_sub(1));
-        let witness_tbl = r.open_table(WITNESS_LAST_BLOCK)?;
-        let idx_tbl = r.open_table(INDEXERS)?;
-        let mut out = Vec::new();
-        for entry in idx_tbl.iter()? {
-            let (_, v) = entry?;
-            let rec: IndexerRecord =
-                serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
-            let recent_hbs = rec
-                .heartbeat_epochs
-                .iter()
-                .filter(|&&e| e >= min_epoch)
-                .count() as u64;
-            let witness_ok = witness_tbl
-                .get(rec.account.as_str())?
-                .map(|b| synced.saturating_sub(b.value()) <= WITNESS_LOOKBACK_BLOCKS)
-                .unwrap_or(false);
-            let eligible = witness_ok && recent_hbs >= HEARTBEAT_MIN_EPOCHS;
-            out.push((rec, eligible));
-            if out.len() >= 200 {
-                break;
-            }
-        }
-        Ok(out)
-    }
-
     pub fn list_events(
         &self,
         account: Option<&str>,
@@ -877,15 +829,8 @@ impl Engine {
         hasher.update(&prev_root);
         hasher.update(&block.block_num.to_be_bytes());
 
-        // 1. Record Hive L1 witness header and rolling 21-block entropy window.
-        if !block.witness.is_empty() {
-            let mut wt = w.open_table(WITNESS_LAST_BLOCK)?;
-            wt.insert(block.witness.as_str(), block.block_num)?;
-        }
-        let recent_ids = update_recent_block_ids(&w, &block.block_id)?;
-
-        // 2. Deterministic block-start hooks (O(K) indexed expirations & multi-block epoch reward rotation).
-        let hook_muts = run_block_start_hooks(&w, block, &recent_ids)?;
+        // 1. Deterministic block-start hooks (O(K) indexed expirations & unstake unlocks).
+        let hook_muts = run_block_start_hooks(&w, block)?;
         apply_mutations(&w, &hook_muts, block.block_num, "__block__", 0, &mut hasher)?;
 
         // 3. Process transactions and operations in canonical (tx_idx, op_idx) order.
@@ -1055,7 +1000,6 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
         let mut meta = w.open_table(META)?;
         let _ = w.open_table(STATE_ROOTS)?;
         let _ = w.open_table(TOKENS)?;
-        let _ = w.open_table(RESERVE_BURNS)?;
         let _ = w.open_table(RESERVATIONS)?;
         let _ = w.open_table(BALANCES)?;
         let _ = w.open_table(STAKED_BALANCES)?;
@@ -1078,8 +1022,6 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
         let _ = w.open_table(VAULTS)?;
         let _ = w.open_table(VAULT_BY_ACCOUNT)?;
         let _ = w.open_table(WITHDRAWALS)?;
-        let _ = w.open_table(WITNESS_LAST_BLOCK)?;
-        let _ = w.open_table(INDEXERS)?;
         let _ = w.open_table(EVENTS)?;
         let _ = w.open_table(EVENTS_BY_BLOCK)?;
         let _ = w.open_table(TX_RESULTS)?;
@@ -1119,53 +1061,17 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
             meta.insert("state_root", initial_root.as_bytes().as_slice())?;
             meta.insert("checkpoint_root", initial_root.as_bytes().as_slice())?;
             meta.insert("last_block_id", b"".as_slice())?;
-            meta.insert("recent_block_ids", b"[]".as_slice())?;
             meta.insert("op_count", 0u64.to_be_bytes().as_slice())?;
             meta.insert("next_order_id", 1u64.to_be_bytes().as_slice())?;
             meta.insert("next_claim_id", 1u64.to_be_bytes().as_slice())?;
             meta.insert("next_burn_id", 1u64.to_be_bytes().as_slice())?;
             meta.insert("next_unstake_id", 1u64.to_be_bytes().as_slice())?;
             meta.insert("next_event_id", 1u64.to_be_bytes().as_slice())?;
-
-            let epoch = cli_genesis / EPOCH_BLOCKS;
-            let reward_state = RewardEpochState {
-                epoch,
-                epoch_start_block: epoch * EPOCH_BLOCKS,
-                epoch_end_block: (epoch + 1) * EPOCH_BLOCKS - 1,
-                recipient: NULL_ACCOUNT.to_string(),
-                prev_recipient: None,
-                prev_recipient_grace_until: 0,
-                total_hive_distributed: 0,
-            };
-            let bytes = serde_json::to_vec(&reward_state)
-                .map_err(|e| EngineError::Storage(e.to_string()))?;
-            meta.insert("reward_state", bytes.as_slice())?;
             cli_genesis
         }
     };
     w.commit()?;
     Ok(persisted_genesis)
-}
-
-fn update_recent_block_ids(
-    w: &WriteTransaction,
-    block_id: &str,
-) -> Result<Vec<String>, EngineError> {
-    let mut meta = w.open_table(META)?;
-    let mut ids: Vec<String> = match meta.get("recent_block_ids")? {
-        Some(v) => serde_json::from_slice(v.value()).unwrap_or_default(),
-        None => Vec::new(),
-    };
-    if !block_id.is_empty() {
-        ids.push(block_id.to_string());
-        if ids.len() > ENTROPY_BLOCK_WINDOW {
-            let excess = ids.len() - ENTROPY_BLOCK_WINDOW;
-            ids.drain(0..excess);
-        }
-        let bytes = serde_json::to_vec(&ids).map_err(|e| EngineError::Storage(e.to_string()))?;
-        meta.insert("recent_block_ids", bytes.as_slice())?;
-    }
-    Ok(ids)
 }
 
 fn record_swap_candles(
@@ -1318,18 +1224,17 @@ fn prune_old_history(
 }
 
 // ---------------------------------------------------------------------------
-// Block-start hooks (O(K) indexed expirations & multi-block epoch reward selection)
+// Block-start hooks (O(K) indexed expirations & unstake cooldown releases)
 // ---------------------------------------------------------------------------
 
 fn run_block_start_hooks(
     w: &WriteTransaction,
     block: &HiveBlock,
-    recent_block_ids: &[String],
 ) -> Result<OpMutations, EngineError> {
     let mut m = OpMutations::default();
     let bn = block.block_num;
 
-    // A. Expire stale symbol reservations & reserve-burns (bounded table, 50 HIVE each).
+    // A. Expire stale symbol reservations (bounded table, 1 HIVE each).
     {
         let res_tbl = w.open_table(RESERVATIONS)?;
         for entry in res_tbl.iter()? {
@@ -1338,13 +1243,6 @@ fn run_block_start_hooks(
                 serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
             if rec.expires_block < bn {
                 m.reservations_del.insert(k.value().to_string());
-            }
-        }
-        let rb_tbl = w.open_table(RESERVE_BURNS)?;
-        for entry in rb_tbl.iter()? {
-            let (k, v) = entry?;
-            if v.value() < bn {
-                m.reserve_burns_del.insert(k.value().to_string());
             }
         }
     }
@@ -1513,89 +1411,6 @@ fn run_block_start_hooks(
             sync_staker_index(w, &mut m, &rec.symbol, &rec.account)?;
             m.unstakes.insert(uid, rec);
         }
-    }
-
-    // D. Epoch boundary: deterministically select the Indexer Reward Recipient using 21-block entropy
-    //    and prune inactive stale indexers.
-    let cur_epoch = bn / EPOCH_BLOCKS;
-    let cur_reward = read_reward_state_w(w)?;
-    if cur_epoch > cur_reward.epoch {
-        let min_epoch = cur_epoch.saturating_sub(HEARTBEAT_WINDOW_EPOCHS);
-        let witness_tbl = w.open_table(WITNESS_LAST_BLOCK)?;
-        let idx_tbl = w.open_table(INDEXERS)?;
-
-        let mut eligible: Vec<(String, u64)> = Vec::new();
-        let mut total_weight: u64 = 0;
-        for entry in idx_tbl.iter()? {
-            let (_, v) = entry?;
-            let rec: IndexerRecord =
-                serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
-            let weight = rec
-                .heartbeat_epochs
-                .iter()
-                .filter(|&&e| e >= min_epoch && e < cur_epoch)
-                .count() as u64;
-            if weight == 0 {
-                m.indexers_del.insert(rec.account);
-                continue;
-            }
-            let witness_ok = witness_tbl
-                .get(rec.account.as_str())?
-                .map(|b| bn.saturating_sub(b.value()) <= WITNESS_LOOKBACK_BLOCKS)
-                .unwrap_or(false);
-            if !witness_ok {
-                continue;
-            }
-            if weight >= HEARTBEAT_MIN_EPOCHS {
-                total_weight = total_weight.saturating_add(weight);
-                eligible.push((rec.account, weight));
-            }
-        }
-
-        let recipient = if total_weight == 0 {
-            NULL_ACCOUNT.to_string()
-        } else {
-            // Mix all recent 21 irreversible block IDs so no single witness can grind epoch selection.
-            let mut h = blake3::Hasher::new();
-            for bid in recent_block_ids {
-                h.update(bid.as_bytes());
-            }
-            h.update(&cur_epoch.to_be_bytes());
-            h.update(b"hivedex-indexer-reward-v1");
-            let digest = h.finalize();
-            let roll =
-                u64::from_be_bytes(digest.as_bytes()[0..8].try_into().unwrap()) % total_weight;
-            let mut acc = 0u64;
-            let mut chosen = NULL_ACCOUNT.to_string();
-            for (acct, w_val) in eligible {
-                acc += w_val;
-                if roll < acc {
-                    chosen = acct;
-                    break;
-                }
-            }
-            chosen
-        };
-
-        let epoch_start = cur_epoch * EPOCH_BLOCKS;
-        m.reward_state = Some(RewardEpochState {
-            epoch: cur_epoch,
-            epoch_start_block: epoch_start,
-            epoch_end_block: (cur_epoch + 1) * EPOCH_BLOCKS - 1,
-            recipient: recipient.clone(),
-            prev_recipient: Some(cur_reward.recipient),
-            prev_recipient_grace_until: epoch_start + EPOCH_GRACE_BLOCKS,
-            total_hive_distributed: cur_reward.total_hive_distributed,
-        });
-        m.events.push((
-            "rewards.epoch_rotated".into(),
-            recipient.clone(),
-            serde_json::json!({
-                "epoch": cur_epoch,
-                "recipient": recipient,
-                "total_weight": total_weight,
-            }),
-        ));
     }
 
     Ok(m)
@@ -2678,68 +2493,6 @@ fn execute_protocol_op(
                 }),
             ));
         }
-
-        ProtocolOp::NodeHeartbeat {
-            block,
-            state_root,
-            rpc_url,
-        } => {
-            // HARDENED (M-5): Only active Hive L1 witnesses can populate INDEXERS.
-            let witness_ok = {
-                let wt = w.open_table(WITNESS_LAST_BLOCK)?;
-                let res = wt
-                    .get(sender)?
-                    .map(|b| block_num.saturating_sub(b.value()) <= WITNESS_LOOKBACK_BLOCKS)
-                    .unwrap_or(false);
-                res
-            };
-            if !witness_ok {
-                return Err(EngineError::Rejected(
-                    "node.heartbeat restricted to active Hive L1 witnesses".into(),
-                ));
-            }
-            if *block >= block_num || block_num.saturating_sub(*block) > HEARTBEAT_MAX_AGE_BLOCKS {
-                return Err(EngineError::Rejected("heartbeat block out of window".into()));
-            }
-            let expected_root = {
-                let rt = w.open_table(STATE_ROOTS)?;
-                let res = rt.get(*block)?.map(|v| hex::encode(v.value()));
-                res
-            };
-            let Some(expected_hex) = expected_root else {
-                return Err(EngineError::Rejected("unknown historical block root".into()));
-            };
-            if expected_hex != state_root.to_ascii_lowercase() {
-                return Err(EngineError::Rejected("state_root mismatch".into()));
-            }
-            let epoch = block_num / EPOCH_BLOCKS;
-            let min_keep = epoch.saturating_sub(HEARTBEAT_WINDOW_EPOCHS);
-            let mut rec = read_indexer_w(w, sender)?.unwrap_or(IndexerRecord {
-                account: sender.to_string(),
-                rpc_url: rpc_url.clone(),
-                last_heartbeat_block: 0,
-                last_state_root: String::new(),
-                heartbeat_epochs: Vec::new(),
-            });
-            if rec.heartbeat_epochs.last() == Some(&epoch) {
-                return Err(EngineError::Rejected("already sent heartbeat this epoch".into()));
-            }
-            rec.rpc_url = rpc_url.clone();
-            rec.last_heartbeat_block = block_num;
-            rec.last_state_root = expected_hex;
-            rec.heartbeat_epochs.retain(|&e| e >= min_keep);
-            rec.heartbeat_epochs.push(epoch);
-            m.indexers_set.insert(sender.to_string(), rec);
-            m.events.push((
-                "node.heartbeat".into(),
-                sender.to_string(),
-                serde_json::json!({
-                    "block": block,
-                    "epoch": epoch,
-                    "rpc_url": rpc_url,
-                }),
-            ));
-        }
     }
 
     Ok(m)
@@ -2886,8 +2639,7 @@ fn execute_l1_transfer(
             }
             // Non-vault protocol memos targeting a vault account still count toward L1 reserves,
             // AND continue into step 3 below so reserve/claim/fill can NEVER be shadowed!
-            Some(L1MemoAction::ReserveBurn { .. })
-            | Some(L1MemoAction::ReserveSymbol { .. })
+            Some(L1MemoAction::ReserveSymbol { .. })
             | Some(L1MemoAction::ClaimOrder { .. })
             | Some(L1MemoAction::FillClaim { .. }) => {
                 m.vaults.insert(vault_sym.clone(), vault);
@@ -2907,52 +2659,20 @@ fn execute_l1_transfer(
         }
     }
 
-    // 3. Process explicit protocol L1 memo triggers (reserve-burn, reserve, claim, fill).
+    // 3. Process explicit protocol L1 memo triggers (reserve, claim, fill).
     match memo_action {
-        Some(L1MemoAction::ReserveBurn { symbol }) => {
-            if tr.asset != L1Asset::Hive
-                || tr.to != NULL_ACCOUNT
-                || tr.amount_raw < SYMBOL_RESERVE_BURN_HIVE_RAW
-            {
-                return Err(EngineError::Rejected(
-                    "reserve-burn requires >= 25.000 HIVE to @null".into(),
-                ));
-            }
-            let sym = symbol.as_str();
-            if read_token_w(w, sym)?.is_some() {
-                return Err(EngineError::Rejected("symbol already exists".into()));
-            }
-            let key = reserve_burn_key(&tr.from, sym);
-            let exp = block_num + RESERVATION_TTL_BLOCKS;
-            m.reserve_burns_set.insert(key, exp);
-            m.events.push((
-                "token.reserve_burned".into(),
-                tr.from.clone(),
-                serde_json::json!({
-                    "symbol": sym,
-                    "burned_hive_raw": tr.amount_raw.to_string(),
-                    "expires_block": exp,
-                }),
-            ));
-            return Ok(Some(("l1.reserve_burn".into(), m)));
-        }
-
         Some(L1MemoAction::ReserveSymbol { symbol }) => {
-            let mut reward_state = read_reward_state_w(w)?;
             if tr.asset != L1Asset::Hive {
                 return Err(EngineError::Rejected("symbol reservation must be paid in HIVE".into()));
             }
-            if tr.amount_raw < SYMBOL_RESERVE_REWARD_HIVE_RAW {
+            if tr.to != TOKEN_CREATE_FEE_ACCOUNT {
                 return Err(EngineError::Rejected(
-                    "symbol reservation reward requires >= 25.000 HIVE".into(),
+                    "symbol reservation must be paid to @hive-swap-fees".into(),
                 ));
             }
-            // Accept current epoch recipient OR previous epoch recipient during grace window!
-            let in_grace = block_num <= reward_state.prev_recipient_grace_until
-                && reward_state.prev_recipient.as_deref() == Some(tr.to.as_str());
-            if tr.to != reward_state.recipient && !in_grace {
+            if tr.amount_raw < SYMBOL_RESERVE_HIVE_RAW {
                 return Err(EngineError::Rejected(
-                    "symbol reservation must be paid to current epoch recipient".into(),
+                    "symbol reservation requires >= 1.000 HIVE".into(),
                 ));
             }
             let sym = symbol.as_str();
@@ -2964,31 +2684,13 @@ fn execute_l1_transfer(
                     return Err(EngineError::Rejected("symbol already reserved".into()));
                 }
             }
-            // Verify mandatory 25.000 HIVE anti-squatting burn was recorded for (from, symbol)!
-            let burn_key = reserve_burn_key(&tr.from, sym);
-            let burn_exp = read_reserve_burn_w(w, &burn_key)?.ok_or_else(|| {
-                EngineError::Rejected(
-                    "missing 25.000 HIVE reserve-burn to @null for this symbol".into(),
-                )
-            })?;
-            if burn_exp < block_num {
-                return Err(EngineError::Rejected("reserve-burn expired".into()));
-            }
-            m.reserve_burns_del.insert(burn_key);
-
-            if tr.to != NULL_ACCOUNT {
-                reward_state.total_hive_distributed = reward_state
-                    .total_hive_distributed
-                    .saturating_add(tr.amount_raw);
-            }
-            m.reward_state = Some(reward_state);
             m.reservations_set.insert(
                 sym.to_string(),
                 ReservationRecord {
                     symbol: sym.to_string(),
                     reserver: tr.from.clone(),
                     paid_to: tr.to.clone(),
-                    paid_hive_raw: SYMBOL_RESERVE_BURN_HIVE_RAW + tr.amount_raw,
+                    paid_hive_raw: tr.amount_raw,
                     reserved_block: block_num,
                     expires_block: block_num + RESERVATION_TTL_BLOCKS,
                 },
@@ -3319,15 +3021,6 @@ fn apply_mutations(
             t.insert(k.as_str(), b.as_slice())?;
         }
     }
-    if !m.reserve_burns_set.is_empty() || !m.reserve_burns_del.is_empty() {
-        let mut t = w.open_table(RESERVE_BURNS)?;
-        for k in &m.reserve_burns_del {
-            t.remove(k.as_str())?;
-        }
-        for (k, v) in &m.reserve_burns_set {
-            t.insert(k.as_str(), *v)?;
-        }
-    }
     if !m.reservations_set.is_empty() || !m.reservations_del.is_empty() {
         let mut t = w.open_table(RESERVATIONS)?;
         for k in &m.reservations_del {
@@ -3407,27 +3100,12 @@ fn apply_mutations(
             t.insert(*k, b.as_slice())?;
         }
     }
-    if !m.indexers_set.is_empty() || !m.indexers_del.is_empty() {
-        let mut t = w.open_table(INDEXERS)?;
-        for k in &m.indexers_del {
-            t.remove(k.as_str())?;
-        }
-        for (k, v) in &m.indexers_set {
-            let b = serde_json::to_vec(v).map_err(|e| EngineError::Storage(e.to_string()))?;
-            t.insert(k.as_str(), b.as_slice())?;
-        }
-    }
-    if m.reward_state.is_some()
-        || m.next_order_id.is_some()
+    if m.next_order_id.is_some()
         || m.next_claim_id.is_some()
         || m.next_burn_id.is_some()
         || m.next_unstake_id.is_some()
     {
         let mut meta = w.open_table(META)?;
-        if let Some(rs) = &m.reward_state {
-            let b = serde_json::to_vec(rs).map_err(|e| EngineError::Storage(e.to_string()))?;
-            meta.insert("reward_state", b.as_slice())?;
-        }
         if let Some(v) = m.next_order_id {
             meta.insert("next_order_id", v.to_be_bytes().as_slice())?;
         }
@@ -3529,7 +3207,6 @@ fn compute_checkpoint_root(w: &WriteTransaction) -> Result<blake3::Hash, EngineE
     }
 
     hash_str_bytes_table!(b"TOKENS", TOKENS);
-    hash_str_u64_table!(b"RESERVE_BURNS", RESERVE_BURNS);
     hash_str_bytes_table!(b"RESERVATIONS", RESERVATIONS);
     hash_str_u128_table!(b"BALANCES", BALANCES);
     hash_str_u128_table!(b"STAKED_BALANCES", STAKED_BALANCES);
@@ -3545,15 +3222,12 @@ fn compute_checkpoint_root(w: &WriteTransaction) -> Result<blake3::Hash, EngineE
     hash_u64_bytes_table!(b"CLAIMS", CLAIMS);
     hash_str_bytes_table!(b"VAULTS", VAULTS);
     hash_u64_bytes_table!(b"WITHDRAWALS", WITHDRAWALS);
-    hash_str_u64_table!(b"WITNESS_LAST_BLOCK", WITNESS_LAST_BLOCK);
-    hash_str_bytes_table!(b"INDEXERS", INDEXERS);
 
-    // Include consensus META keys (reward_state + counters) in checkpoint commitment (L-3).
+    // Include consensus META counters in checkpoint commitment (L-3).
     {
         hash_framed(&mut h, b"META_CONSENSUS");
         let meta = w.open_table(META)?;
         for key in [
-            "reward_state",
             "next_order_id",
             "next_claim_id",
             "next_burn_id",
@@ -3754,12 +3428,6 @@ fn read_meta_u64_w(w: &WriteTransaction, key: &str) -> Result<u64, EngineError> 
     read_u64_meta(&t, key)
 }
 
-fn read_reward_state_w(w: &WriteTransaction) -> Result<RewardEpochState, EngineError> {
-    let t = w.open_table(META)?;
-    let b = read_bytes_meta(&t, "reward_state")?;
-    serde_json::from_slice(&b).map_err(|e| EngineError::Storage(e.to_string()))
-}
-
 fn read_balance_w(w: &WriteTransaction, account: &str, symbol: &str) -> Result<u128, EngineError> {
     let t = w.open_table(BALANCES)?;
     let k = balance_key(account, symbol);
@@ -3782,12 +3450,6 @@ fn read_token_w(w: &WriteTransaction, symbol: &str) -> Result<Option<TokenRecord
         ),
         None => None,
     };
-    Ok(res)
-}
-
-fn read_reserve_burn_w(w: &WriteTransaction, key: &str) -> Result<Option<u64>, EngineError> {
-    let t = w.open_table(RESERVE_BURNS)?;
-    let res = t.get(key)?.map(|v| v.value());
     Ok(res)
 }
 
@@ -3872,17 +3534,6 @@ fn read_withdrawal_w(
     Ok(res)
 }
 
-fn read_indexer_w(w: &WriteTransaction, account: &str) -> Result<Option<IndexerRecord>, EngineError> {
-    let t = w.open_table(INDEXERS)?;
-    let res = match t.get(account)? {
-        Some(v) => Some(
-            serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?,
-        ),
-        None => None,
-    };
-    Ok(res)
-}
-
 fn op_kind_name(op: &ProtocolOp) -> &'static str {
     match op {
         ProtocolOp::TokenCreate { .. } => "token.create",
@@ -3903,6 +3554,5 @@ fn op_kind_name(op: &ProtocolOp) -> &'static str {
         ProtocolOp::PoolSwap { .. } => "pool.swap",
         ProtocolOp::OrderCreate { .. } => "order.create",
         ProtocolOp::OrderCancel { .. } => "order.cancel",
-        ProtocolOp::NodeHeartbeat { .. } => "node.heartbeat",
     }
 }

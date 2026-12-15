@@ -6,6 +6,9 @@ pub const PROTOCOL_VERSION: &str = "1.0.0";
 /// Hive's native burn account.
 pub const NULL_ACCOUNT: &str = "null";
 
+/// Anti-spam token symbol creation fee destination (`1.000 HIVE` via `hivedex:reserve:<SYMBOL>`).
+pub const TOKEN_CREATE_FEE_ACCOUNT: &str = "hive-swap-fees";
+
 /// Native Hive/Steem L1 symbols permanently reserved so L2 tokens cannot impersonate them.
 pub const RESERVED_SYMBOLS: &[&str] = &["HIVE", "HBD", "VESTS", "HP", "STEEM", "SBD"];
 
@@ -20,13 +23,11 @@ pub const MAX_META_NAME_BYTES: usize = 64;
 pub const MAX_META_DESCRIPTION_BYTES: usize = 280;
 pub const MAX_META_URL_BYTES: usize = 256;
 
-/// Token symbol reservation total fee: 50.000 HIVE split 50/50:
-/// - 25.000 HIVE provably burned to `@null` (`hivedex:reserve-burn:<SYM>`) to prevent zero-cost squatting
-/// - 25.000 HIVE paid directly to the current epoch's verified indexer (`hivedex:reserve:<SYM>`)
-pub const SYMBOL_RESERVE_BURN_HIVE_RAW: u128 = 25_000;
-pub const SYMBOL_RESERVE_REWARD_HIVE_RAW: u128 = 25_000;
+/// Anti-spam token symbol reservation fee: `1.000 HIVE` (`1_000` raw) sent to `TOKEN_CREATE_FEE_ACCOUNT`
+/// with memo `hivedex:reserve:<SYMBOL>`.
+pub const SYMBOL_RESERVE_HIVE_RAW: u128 = 1_000;
 
-/// How many Hive blocks a symbol reservation (or burn half) remains valid before expiring (~50 min).
+/// How many Hive blocks a symbol reservation remains valid before expiring (~50 min).
 pub const RESERVATION_TTL_BLOCKS: u64 = 1_000;
 
 /// Maximum token decimal precision.
@@ -93,32 +94,8 @@ pub const MIN_CLAIM_REMAINING_ORDER_BLOCKS: u64 = 30;
 /// Frontend referrer fee on settled L1 order fills (0.25% = 25 bps).
 pub const ORDER_FILL_REFERRER_BPS: u16 = 25;
 
-/// Blocks per indexer reward / heartbeat epoch (1_200 blocks ≈ 1 hour).
-pub const EPOCH_BLOCKS: u64 = 1_200;
-
-/// Grace window at the start of a new epoch accepting the previous epoch's reward recipient (~1 min).
-pub const EPOCH_GRACE_BLOCKS: u64 = 20;
-
-/// Number of recent block IDs mixed into epoch reward entropy (prevents single-witness grinding).
-pub const ENTROPY_BLOCK_WINDOW: usize = 21;
-
-/// Rolling window of Hive L1 `block.witness` headers for Sybil-proof indexer eligibility (14 days).
-pub const WITNESS_LOOKBACK_BLOCKS: u64 = 403_200;
-
-/// Rolling heartbeat window in epochs (7 days = 168 hours).
-pub const HEARTBEAT_WINDOW_EPOCHS: u64 = 168;
-
-/// Minimum valid heartbeats in the rolling 7-day window before earning rewards (24 hours).
-pub const HEARTBEAT_MIN_EPOCHS: u64 = 24;
-
-/// Maximum block lag accepted for a `node.heartbeat` state_root proof.
-pub const HEARTBEAT_MAX_AGE_BLOCKS: u64 = 100;
-
 /// Full-state checkpoint root interval in blocks.
 pub const CHECKPOINT_INTERVAL: u64 = 1_000;
 
 /// Non-consensus history retention window for `EVENTS` and `TX_RESULTS` (~7 days = 201,600 blocks).
 pub const HISTORY_RETENTION_BLOCKS: u64 = 201_600;
-
-/// Maximum RPC URL length in `node.heartbeat`.
-pub const MAX_RPC_URL_BYTES: usize = 256;

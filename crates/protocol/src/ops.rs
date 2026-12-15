@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::constants::{MAX_PAYLOAD_BYTES, MAX_RPC_URL_BYTES, PROTOCOL_ID};
+use crate::constants::{MAX_PAYLOAD_BYTES, PROTOCOL_ID};
 use crate::types::{
     opt_u128_str, u128_str, validate_opt_memo, AccountName, CustomJsonOp, L1Asset, PoolId,
     ProtocolError, Symbol, TokenMetadata, TokenMode,
@@ -167,20 +167,12 @@ pub enum ProtocolOp {
     },
     #[serde(rename = "order.cancel")]
     OrderCancel { order_id: u64 },
-    /// Posting-key allowed heartbeat proving an indexer is synced to `state_root`.
-    #[serde(rename = "node.heartbeat")]
-    NodeHeartbeat {
-        block: u64,
-        state_root: String,
-        rpc_url: String,
-    },
 }
 
 /// Authenticated and parsed protocol operation extracted from a Hive `custom_json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedCustomJson {
     pub sender: AccountName,
-    pub used_posting_auth: bool,
     pub op: ProtocolOp,
 }
 
@@ -194,53 +186,17 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
         return Err(ProtocolError::InvalidPayload("payload exceeds 8192 bytes"));
     }
 
-    let (sender, used_posting_auth) =
-        if cj.required_auths.len() == 1 && cj.required_posting_auths.is_empty() {
-            (AccountName::parse(&cj.required_auths[0])?, false)
-        } else if cj.required_posting_auths.len() == 1 && cj.required_auths.is_empty() {
-            (AccountName::parse(&cj.required_posting_auths[0])?, true)
-        } else {
-            return Err(ProtocolError::InvalidPayload(
-                "must have exactly 1 active or 1 posting authority",
-            ));
-        };
+    // All HiveDEX v1 custom_json operations strictly require exactly 1 Active authority.
+    let sender = if cj.required_auths.len() == 1 && cj.required_posting_auths.is_empty() {
+        AccountName::parse(&cj.required_auths[0])?
+    } else {
+        return Err(ProtocolError::InvalidPayload(
+            "must have exactly 1 active authority (posting auth is not allowed)",
+        ));
+    };
 
     let op: ProtocolOp =
         serde_json::from_str(&cj.json).map_err(|_| ProtocolError::InvalidPayload("invalid json"))?;
-
-    // Enforce active-key-only on all value-moving ops; posting key only on `node.heartbeat`.
-    match &op {
-        ProtocolOp::NodeHeartbeat {
-            state_root,
-            rpc_url,
-            ..
-        } => {
-            if !used_posting_auth {
-                return Err(ProtocolError::InvalidPayload(
-                    "node.heartbeat must use posting auth",
-                ));
-            }
-            if state_root.len() != 64 || !state_root.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(ProtocolError::InvalidPayload("invalid state_root hex"));
-            }
-            if rpc_url.is_empty()
-                || rpc_url.len() > MAX_RPC_URL_BYTES
-                || !rpc_url.starts_with("https://")
-                || rpc_url.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-            {
-                return Err(ProtocolError::InvalidPayload(
-                    "rpc_url must be a valid https:// URL",
-                ));
-            }
-        }
-        _ => {
-            if used_posting_auth {
-                return Err(ProtocolError::InvalidPayload(
-                    "financial op requires active auth",
-                ));
-            }
-        }
-    }
 
     // Validate bounded optional memos / metadata.
     match &op {
@@ -254,19 +210,13 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
         _ => {}
     }
 
-    Ok(Some(ParsedCustomJson {
-        sender,
-        used_posting_auth,
-        op,
-    }))
+    Ok(Some(ParsedCustomJson { sender, op }))
 }
 
 /// Deterministic memo actions triggered by native Hive L1 `transfer` ops.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum L1MemoAction {
-    /// `hivedex:reserve-burn:<SYMBOL>` — 25.000 HIVE burned to `@null` (anti-squatting half)
-    ReserveBurn { symbol: Symbol },
-    /// `hivedex:reserve:<SYMBOL>` — 25.000 HIVE paid to current epoch indexer recipient (reward half)
+    /// `hivedex:reserve:<SYMBOL>` — 1.000 HIVE anti-spam symbol reservation sent to `TOKEN_CREATE_FEE_ACCOUNT`
     ReserveSymbol { symbol: Symbol },
     /// `hivedex:claim:<order_id>:<l1_amount_raw>[:<fee_to>]`
     ClaimOrder {
@@ -293,9 +243,6 @@ pub fn parse_l1_memo(memo: &str) -> Option<L1MemoAction> {
     let rest = trimmed.strip_prefix("hivedex:")?;
     let parts: Vec<&str> = rest.split(':').collect();
     match parts.as_slice() {
-        ["reserve-burn", sym] => Symbol::parse(sym)
-            .ok()
-            .map(|symbol| L1MemoAction::ReserveBurn { symbol }),
         ["reserve", sym] => Symbol::parse(sym)
             .ok()
             .map(|symbol| L1MemoAction::ReserveSymbol { symbol }),

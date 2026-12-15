@@ -1,7 +1,6 @@
 export const HIVEDEX_PROTOCOL_ID = 'hivedex';
-export const HIVEDEX_RESERVE_HIVE_RAW = '50000'; // 50.000 HIVE total
-export const HIVEDEX_RESERVE_BURN_HIVE_RAW = '25000'; // 25.000 HIVE burned to @null
-export const HIVEDEX_RESERVE_REWARD_HIVE_RAW = '25000'; // 25.000 HIVE paid to epoch witness indexer
+export const HIVEDEX_TOKEN_CREATE_FEE_ACCOUNT = 'hive-swap-fees';
+export const HIVEDEX_RESERVE_HIVE_RAW = '1000'; // 1.000 HIVE anti-spam token creation fee
 export const HIVEDEX_MIN_CLAIM_BURN_RAW = '10'; // 0.010 HIVE or HBD minimum
 export const HIVEDEX_CLAIM_BURN_BPS = 10; // 0.10% of l1_amount
 export const HIVEDEX_ALLOWED_FEE_TIERS = [10, 50, 100] as const;
@@ -141,28 +140,6 @@ export interface VaultSummary {
   avg_payout_blocks: number | null;
 }
 
-export interface IndexerNodeInfo {
-  account: string;
-  rpc_url: string;
-  last_heartbeat_block: number;
-  last_state_root: string;
-  uptime_7d_epochs: number;
-  eligible_for_rewards: boolean;
-}
-
-export interface RewardRecipientInfo {
-  epoch: number;
-  epoch_start_block: number;
-  epoch_end_block: number;
-  recipient: string;
-  prev_recipient: string | null;
-  prev_recipient_grace_until: number;
-  reserve_fee_hive_raw: string;
-  reserve_burn_hive_raw: string;
-  reserve_reward_hive_raw: string;
-  total_hive_distributed: string;
-}
-
 export interface NodeStatus {
   protocol_id: string;
   version: string;
@@ -175,6 +152,8 @@ export interface NodeStatus {
   op_count: number;
   history_days?: number;
   archive_mode?: boolean;
+  token_create_fee_hive_raw?: string;
+  token_create_fee_account?: string;
 }
 
 export type CandleInterval = '5m' | '15m' | '1h' | '4h' | '1d';

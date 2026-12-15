@@ -3,7 +3,6 @@ use redb::TableDefinition;
 pub const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 pub const STATE_ROOTS: TableDefinition<u64, &[u8]> = TableDefinition::new("state_roots");
 pub const TOKENS: TableDefinition<&str, &[u8]> = TableDefinition::new("tokens");
-pub const RESERVE_BURNS: TableDefinition<&str, u64> = TableDefinition::new("reserve_burns");
 pub const RESERVATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("reservations");
 pub const BALANCES: TableDefinition<&str, u128> = TableDefinition::new("balances");
 /// Owned staked balance (excluding delegated_out and pending_unstake): `"{account}:{symbol}" -> u128`.
@@ -47,8 +46,6 @@ pub const ACTIVE_CLAIMS_BY_EXPIRY: TableDefinition<(u64, u64), ()> =
 pub const VAULTS: TableDefinition<&str, &[u8]> = TableDefinition::new("vaults");
 pub const VAULT_BY_ACCOUNT: TableDefinition<&str, &str> = TableDefinition::new("vault_by_account");
 pub const WITHDRAWALS: TableDefinition<u64, &[u8]> = TableDefinition::new("withdrawals");
-pub const WITNESS_LAST_BLOCK: TableDefinition<&str, u64> = TableDefinition::new("witness_last_block");
-pub const INDEXERS: TableDefinition<&str, &[u8]> = TableDefinition::new("indexers");
 pub const EVENTS: TableDefinition<u64, &[u8]> = TableDefinition::new("events");
 /// Secondary block index `(block_num, event_id) -> ()` for rolling 7-day history pruning.
 pub const EVENTS_BY_BLOCK: TableDefinition<(u64, u64), ()> =
@@ -81,8 +78,4 @@ pub fn lp_by_account_key(account: &str, pool_id: &str) -> String {
 
 pub fn vault_account_key(vault_account: &str, asset: &str) -> String {
     format!("{vault_account}:{asset}")
-}
-
-pub fn reserve_burn_key(account: &str, symbol: &str) -> String {
-    format!("{account}:{symbol}")
 }
