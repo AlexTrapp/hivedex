@@ -19,10 +19,10 @@ See [SPEC.md](./SPEC.md) for the complete protocol specification.
 cp Caddyfile.example Caddyfile
 # Edit Caddyfile with your domain for automatic HTTPS (or leave :80 for HTTP)
 # Light community node (default: 7-day rolling tx/event history + 5m/15m/1h/4h/1d candles + daily compaction)
-HIVEDEX_GENESIS_BLOCK=<GENESIS_BLOCK> docker compose up -d --build
+HIVEDEX_GENESIS_BLOCK=112532337 docker compose up -d --build
 
 # Or Full Archive Mode (keep 100% of events, tx results, and all candle timeframes since genesis_block)
-HIVEDEX_GENESIS_BLOCK=<GENESIS_BLOCK> HIVEDEX_HISTORY_DAYS=0 docker compose up -d --build
+HIVEDEX_GENESIS_BLOCK=112532337 HIVEDEX_HISTORY_DAYS=0 docker compose up -d --build
 curl http://localhost/v1/status
 ```
 
