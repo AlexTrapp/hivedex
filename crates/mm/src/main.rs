@@ -123,9 +123,17 @@ struct Args {
     #[arg(long, env = "MM_BUYBACK_STAKER_BPS", default_value_t = 1000)]
     buyback_staker_bps: u16,
 
-    /// Share of bought-back tokens distributed to verified active `hivedexd` RPC nodes in bps (default 1500 = 15%)
-    #[arg(long, env = "MM_BUYBACK_NODE_BPS", default_value_t = 1500)]
+    /// Share of bought-back tokens distributed to verified active `hivedexd` RPC nodes in bps (default 1000 = 10%)
+    #[arg(long, env = "MM_BUYBACK_NODE_BPS", default_value_t = 1000)]
     buyback_node_bps: u16,
+
+    /// Share of bought-back tokens distributed to active HiveSwap Points & Usage leaders in bps (default 500 = 5%)
+    #[arg(long, env = "MM_BUYBACK_USAGE_BPS", default_value_t = 500)]
+    buyback_usage_bps: u16,
+
+    /// Optional JSON endpoint returning `{ ok: true, data: { rows: [{ username, totalPoints }] } }` for 5% usage rewards
+    #[arg(long, env = "MM_BUYBACK_POINTS_URL", default_value = "")]
+    buyback_points_url: String,
 
     /// Number of bid & ask ladder rungs per market (default 10, max 20)
     #[arg(long, env = "MM_LADDER_LEVELS", default_value_t = 10)]
@@ -207,6 +215,8 @@ struct BuybackConfig {
     burn_bps: u16,
     staker_bps: u16,
     node_bps: u16,
+    usage_bps: u16,
+    points_url: String,
 }
 
 struct SharedState {
@@ -258,6 +268,29 @@ struct NodesResp {
 struct StakersResp {
     #[serde(default)]
     stakers: Vec<StakerSummary>,
+}
+
+#[derive(Deserialize)]
+struct PointsLeaderboardEnvelope {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    data: Option<PointsLeaderboardData>,
+    #[serde(default)]
+    rows: Option<Vec<PointsLeaderboardRow>>,
+}
+
+#[derive(Deserialize)]
+struct PointsLeaderboardData {
+    #[serde(default)]
+    rows: Vec<PointsLeaderboardRow>,
+}
+
+#[derive(Deserialize)]
+struct PointsLeaderboardRow {
+    username: String,
+    #[serde(rename = "totalPoints", default)]
+    total_points: f64,
 }
 
 #[derive(Deserialize)]
@@ -557,6 +590,7 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Response {
             "burn_bps": b.burn_bps,
             "staker_bps": b.staker_bps,
             "node_bps": b.node_bps,
+            "usage_bps": b.usage_bps,
         })),
         "limit_bids_supported": true,
         "custom_limit_bids": custom_bids,
@@ -1122,13 +1156,55 @@ async fn run_buyback_tick(
             }
         }
 
-        let (burn_raw, staker_raw, node_payouts) = compute_twap_buyback_split(
+        let mut usage_weights: Vec<(String, u128)> = Vec::new();
+        if bb.usage_bps > 0 && !bb.points_url.is_empty() {
+            if let Ok(resp) = st
+                .rpc_client
+                .get(&bb.points_url)
+                .timeout(Duration::from_secs(4))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(env) = resp.json::<PointsLeaderboardEnvelope>().await {
+                        if env.ok {
+                            let rows = env
+                                .data
+                                .map(|d| d.rows)
+                                .or(env.rows)
+                                .unwrap_or_default();
+                            let mut seen = BTreeSet::new();
+                            for r in rows.into_iter().take(25) {
+                                let acct = r.username.trim().to_ascii_lowercase();
+                                if acct.is_empty()
+                                    || acct == st.account
+                                    || AccountName::parse(&acct).is_err()
+                                    || !seen.insert(acct.clone())
+                                {
+                                    continue;
+                                }
+                                if r.total_points.is_finite() && r.total_points > 0.0 {
+                                    let w = (r.total_points * 100.0).round() as u128;
+                                    if w > 0 {
+                                        usage_weights.push((acct, w));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let (burn_raw, staker_raw, node_payouts, usage_payouts) = compute_twap_buyback_split(
             acquired_raw,
             bb.burn_bps,
             bb.staker_bps,
             bb.node_bps,
+            bb.usage_bps,
             has_stakers,
             &active_node_weights,
+            &usage_weights,
         );
 
         let mut ops: Vec<HiveOperation> = Vec::new();
@@ -1174,6 +1250,21 @@ async fn run_buyback_tick(
                 json: payload.to_string(),
             });
         }
+        for (acct, amt) in &usage_payouts {
+            let payload = json!({
+                "op": "token.transfer",
+                "symbol": bb.token,
+                "to": acct,
+                "amount": amt.to_string(),
+                "memo": "HiveSwap points usage reward",
+            });
+            ops.push(HiveOperation::CustomJson {
+                required_auths: vec![st.account.clone()],
+                required_posting_auths: vec![],
+                id: PROTOCOL_ID.to_string(),
+                json: payload.to_string(),
+            });
+        }
 
         if !ops.is_empty() {
             if st.dry_run {
@@ -1182,6 +1273,7 @@ async fn run_buyback_tick(
                     burn_raw,
                     staker_raw,
                     nodes_paid = node_payouts.len(),
+                    usage_paid = usage_payouts.len(),
                     "[DRY-RUN] would distribute/burn TWAP buyback tokens"
                 );
             } else if let Some(key) = st.active_key.as_ref() {
@@ -1853,6 +1945,8 @@ async fn main() -> Result<()> {
             burn_bps: args.buyback_burn_bps,
             staker_bps: args.buyback_staker_bps,
             node_bps: args.buyback_node_bps,
+            usage_bps: args.buyback_usage_bps,
+            points_url: args.buyback_points_url.trim().to_string(),
         })
     } else {
         None

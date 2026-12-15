@@ -384,23 +384,29 @@ pub fn compute_twap_slice_hive_raw(
     Some(pct_slice.max(min_req).min(spendable))
 }
 
-/// Split acquired protocol tokens (e.g. `SWAP`) into `(burn_raw, staker_raw, node_payouts)` using
-/// configurable basis points (default `7500` burn / `1000` stakers / `1500` active verified nodes).
-/// Any unused staker share (if 0 stakers) or unused node share (if 0 verified staked nodes) rolls into burn.
+/// Split acquired protocol tokens (e.g. `SWAP`) into `(burn_raw, staker_raw, node_payouts, usage_payouts)` using
+/// configurable basis points (default `7500` burn / `1000` stakers / `1000` active verified nodes / `500` usage & points rewards).
+/// Any unused staker, node, or usage slice rolls cleanly into burn.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn compute_twap_buyback_split(
     total_tokens_raw: u128,
     burn_bps: u16,
     staker_bps: u16,
     node_bps: u16,
+    usage_bps: u16,
     has_stakers: bool,
     active_node_weights: &[(String, u128)],
-) -> (u128, u128, Vec<(String, u128)>) {
+    usage_weights: &[(String, u128)],
+) -> (u128, u128, Vec<(String, u128)>, Vec<(String, u128)>) {
     if total_tokens_raw == 0 {
-        return (0, 0, vec![]);
+        return (0, 0, vec![], vec![]);
     }
-    let sum_bps = (burn_bps as u128) + (staker_bps as u128) + (node_bps as u128);
+    let sum_bps = (burn_bps as u128)
+        + (staker_bps as u128)
+        + (node_bps as u128)
+        + (usage_bps as u128);
     if sum_bps == 0 {
-        return (total_tokens_raw, 0, vec![]);
+        return (total_tokens_raw, 0, vec![], vec![]);
     }
 
     let staker_raw = if has_stakers && staker_bps > 0 {
@@ -410,36 +416,42 @@ pub fn compute_twap_buyback_split(
     };
     let staker_u128 = u128::try_from(staker_raw).unwrap_or(0);
 
-    let total_node_weight: u128 = active_node_weights
-        .iter()
-        .map(|(_, w)| *w)
-        .fold(0u128, |a, b| a.saturating_add(b));
-    let mut node_payouts = Vec::new();
-    let mut node_distributed: u128 = 0;
-
-    if total_node_weight > 0 && node_bps > 0 {
-        let node_pool_u256 =
-            (U256::from(total_tokens_raw) * U256::from(node_bps)) / U256::from(sum_bps);
-        let node_pool = u128::try_from(node_pool_u256).unwrap_or(0);
-        for (acct, weight) in active_node_weights {
+    let distribute_weighted = |pool_bps: u16, weights: &[(String, u128)]| -> (u128, Vec<(String, u128)>) {
+        let total_w: u128 = weights
+            .iter()
+            .map(|(_, w)| *w)
+            .fold(0u128, |a, b| a.saturating_add(b));
+        if total_w == 0 || pool_bps == 0 {
+            return (0, vec![]);
+        }
+        let pool_u256 =
+            (U256::from(total_tokens_raw) * U256::from(pool_bps)) / U256::from(sum_bps);
+        let pool = u128::try_from(pool_u256).unwrap_or(0);
+        let mut out = Vec::new();
+        let mut distributed: u128 = 0;
+        for (acct, weight) in weights {
             if *weight == 0 {
                 continue;
             }
-            let share_u256 =
-                (U256::from(node_pool) * U256::from(*weight)) / U256::from(total_node_weight);
+            let share_u256 = (U256::from(pool) * U256::from(*weight)) / U256::from(total_w);
             let share = u128::try_from(share_u256).unwrap_or(0);
             if share > 0 {
-                node_distributed = node_distributed.saturating_add(share);
-                node_payouts.push((acct.clone(), share));
+                distributed = distributed.saturating_add(share);
+                out.push((acct.clone(), share));
             }
         }
-    }
+        (distributed, out)
+    };
 
-    // Remainder (target burn_bps + any unused staker/node slice + integer dust) goes cleanly to burn!
+    let (node_distributed, node_payouts) = distribute_weighted(node_bps, active_node_weights);
+    let (usage_distributed, usage_payouts) = distribute_weighted(usage_bps, usage_weights);
+
+    // Remainder (target burn_bps + any unused staker/node/usage slice + integer dust) goes cleanly to burn!
     let burn_u128 = total_tokens_raw
         .saturating_sub(staker_u128)
-        .saturating_sub(node_distributed);
-    (burn_u128, staker_u128, node_payouts)
+        .saturating_sub(node_distributed)
+        .saturating_sub(usage_distributed);
+    (burn_u128, staker_u128, node_payouts, usage_payouts)
 }
 
 /// Compare two Limit Buy bids by exact HIVE-per-token unit price descending (best bid for seller first).
@@ -721,20 +733,23 @@ mod tests {
         // 0.900 HIVE liquid => below 1.000 HIVE + buffer => None
         assert_eq!(compute_twap_slice_hive_raw(900, 100, 1_000), None);
 
-        // 100,000 raw SWAP split 75% burn / 10% stakers / 15% active nodes (1:2 stake weights)
-        let nodes = vec![("node1".to_string(), 10_000u128), ("node2".to_string(), 20_000u128)];
-        let (burn, stakers, payouts) =
-            compute_twap_buyback_split(100_000, 7_500, 1_000, 1_500, true, &nodes);
+        // 100,000 raw SWAP split 75% burn / 10% stakers / 10% active nodes (1:3) / 5% usage rewards (4:1)
+        let nodes = vec![("node1".to_string(), 10_000u128), ("node2".to_string(), 30_000u128)];
+        let usage = vec![("alice".to_string(), 400u128), ("bob".to_string(), 100u128)];
+        let (burn, stakers, payouts, usage_payouts) =
+            compute_twap_buyback_split(100_000, 7_500, 1_000, 1_000, 500, true, &nodes, &usage);
         assert_eq!(burn, 75_000);
         assert_eq!(stakers, 10_000);
-        assert_eq!(payouts, vec![("node1".into(), 5_000), ("node2".into(), 10_000)]);
+        assert_eq!(payouts, vec![("node1".into(), 2_500), ("node2".into(), 7_500)]);
+        assert_eq!(usage_payouts, vec![("alice".into(), 4_000), ("bob".into(), 1_000)]);
 
-        // If no external nodes qualify yet, the 15% node share rolls cleanly into burn (90% burn / 10% stakers)
-        let (burn2, stakers2, payouts2) =
-            compute_twap_buyback_split(100_000, 7_500, 1_000, 1_500, true, &[]);
+        // If no external nodes or usage holders qualify yet, unused slices roll cleanly into burn (90% burn / 10% stakers)
+        let (burn2, stakers2, payouts2, usage2) =
+            compute_twap_buyback_split(100_000, 7_500, 1_000, 1_000, 500, true, &[], &[]);
         assert_eq!(burn2, 90_000);
         assert_eq!(stakers2, 10_000);
         assert!(payouts2.is_empty());
+        assert!(usage2.is_empty());
     }
 
     #[test]

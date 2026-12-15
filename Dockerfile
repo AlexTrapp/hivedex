@@ -1,4 +1,6 @@
+# syntax=docker/dockerfile:1.7
 # Multi-stage build for hivedexd + hivedex-mm (~28 MB runtime image, 100% Rust)
+# Uses BuildKit cache mounts for Cargo registry & target dir so incremental rebuilds take ~15-25s!
 FROM rust:1-slim-bookworm AS builder
 
 WORKDIR /build
@@ -7,15 +9,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends pkg-config ca-c
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release --bin hivedexd --bin hivedex-mm
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/build/target \
+    cargo build --release --bin hivedexd --bin hivedex-mm \
+    && cp /build/target/release/hivedexd /usr/local/bin/hivedexd \
+    && cp /build/target/release/hivedex-mm /usr/local/bin/hivedex-mm
 
 FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 1000 hivedex
 
-COPY --from=builder /build/target/release/hivedexd /usr/local/bin/hivedexd
-COPY --from=builder /build/target/release/hivedex-mm /usr/local/bin/hivedex-mm
+COPY --from=builder /usr/local/bin/hivedexd /usr/local/bin/hivedexd
+COPY --from=builder /usr/local/bin/hivedex-mm /usr/local/bin/hivedex-mm
 
 RUN mkdir -p /data /mm-state && chown -R hivedex:hivedex /data /mm-state
 USER hivedex
