@@ -2,7 +2,11 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::Client;
-use secp256k1::{ecdsa::RecoverableSignature, Message, Secp256k1, SecretKey};
+use ripemd::Ripemd160;
+use secp256k1::{
+    ecdsa::{RecoverableSignature, RecoveryId},
+    Message, PublicKey, Secp256k1, SecretKey,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -69,6 +73,69 @@ impl HivePrivateKey {
     pub fn secret_key(&self) -> &SecretKey {
         &self.secret
     }
+
+    #[cfg(test)]
+    pub fn hive_public_key(&self) -> String {
+        let secp = Secp256k1::new();
+        pubkey_to_hive_stm(&self.secret.public_key(&secp))
+    }
+}
+
+/// Encode a compressed secp256k1 public key (33 bytes) into Hive's `STM...` Base58+RIPEMD160 format.
+pub fn pubkey_to_hive_stm(pk: &PublicKey) -> String {
+    let bytes = pk.serialize();
+    let checksum = Ripemd160::digest(bytes);
+    let mut full = Vec::with_capacity(37);
+    full.extend_from_slice(&bytes);
+    full.extend_from_slice(&checksum[..4]);
+    format!("STM{}", bs58::encode(full).into_string())
+}
+
+/// Recover the Hive `STM...` public key that signed `message` via Hive Keychain `requestSignBuffer`.
+/// Hive Keychain hashes `SHA256(message.as_bytes())` and returns a 65-byte compact recoverable signature hex.
+pub fn recover_hive_buffer_signer(message: &str, signature_hex: &str) -> Result<String> {
+    let raw = hex::decode(signature_hex.trim()).context("signature must be valid hex")?;
+    if raw.len() != 65 {
+        bail!("expected 65-byte Hive signature, got {} bytes", raw.len());
+    }
+    let header = raw[0];
+    if !(27..=34).contains(&header) {
+        bail!("invalid Hive signature recovery header: {header}");
+    }
+    let rec_id_i32 = ((header - 27) & 3) as i32;
+    let rec_id = RecoveryId::from_i32(rec_id_i32).context("invalid recovery id")?;
+    let rec_sig = RecoverableSignature::from_compact(&raw[1..65], rec_id)
+        .context("invalid compact secp256k1 signature")?;
+
+    let digest: [u8; 32] = Sha256::digest(message.as_bytes()).into();
+    let secp = Secp256k1::new();
+    let pk = secp
+        .recover_ecdsa(&Message::from_digest(digest), &rec_sig)
+        .context("failed to recover public key from signature")?;
+    Ok(pubkey_to_hive_stm(&pk))
+}
+
+/// Sign an arbitrary UTF-8 buffer identically to Hive Keychain `requestSignBuffer` (for tests/CLI).
+#[cfg(test)]
+pub fn sign_hive_buffer(message: &str, key: &HivePrivateKey) -> Result<String> {
+    let digest: [u8; 32] = Sha256::digest(message.as_bytes()).into();
+    let secp = Secp256k1::new();
+    let msg = Message::from_digest(digest);
+    for counter in 0u32..10_000 {
+        let mut nd = Sha256::new();
+        nd.update(digest);
+        nd.update(counter.to_le_bytes());
+        let nonce_data: [u8; 32] = nd.finalize().into();
+        let rec_sig = secp.sign_ecdsa_recoverable_with_noncedata(&msg, key.secret_key(), &nonce_data);
+        let (rec_id, compact) = rec_sig.serialize_compact();
+        let mut sig65 = [0u8; 65];
+        sig65[0] = 31u8 + (rec_id.to_i32() as u8);
+        sig65[1..65].copy_from_slice(&compact);
+        if is_canonical_hive_signature(&sig65) {
+            return Ok(hex::encode(sig65));
+        }
+    }
+    bail!("failed to produce canonical buffer signature")
 }
 
 /// Format raw milli-HIVE (`u128`) as `"X.YYY HIVE"`.
@@ -392,6 +459,31 @@ impl HiveBroadcaster {
             .await
     }
 
+    /// Fetch authorized `STM...` public keys (`posting.key_auths` and `active.key_auths`) for `account`.
+    pub async fn get_account_authorized_pubkeys(&self, account: &str) -> Result<Vec<String>> {
+        let accounts: Vec<Value> = self
+            .call("condenser_api.get_accounts", json!([[account]]))
+            .await?;
+        let Some(acct) = accounts.first() else {
+            bail!("Hive account @{account} not found");
+        };
+        let mut keys = Vec::new();
+        for role in ["posting", "active"] {
+            if let Some(arr) = acct
+                .get(role)
+                .and_then(|r| r.get("key_auths"))
+                .and_then(|k| k.as_array())
+            {
+                for pair in arr {
+                    if let Some(k) = pair.get(0).and_then(|v| v.as_str()) {
+                        keys.push(k.to_string());
+                    }
+                }
+            }
+        }
+        Ok(keys)
+    }
+
     /// Check live Hive L1 account history for an already-sent transfer with exact `(from, to, memo)`.
     /// Prevents double-paying an intent even if the bot's local disk was wiped or restored.
     pub async fn find_sent_transfer_by_memo(
@@ -567,5 +659,21 @@ mod tests {
             .unwrap();
         let expected = key.secret_key().public_key(&secp);
         assert_eq!(recovered, expected);
+    }
+
+    #[test]
+    fn keychain_buffer_sign_and_recover_stm_pubkey() {
+        let key = HivePrivateKey::from_wif(&make_test_wif([0x77u8; 32])).unwrap();
+        let expected_stm = key.hive_public_key();
+        assert!(expected_stm.starts_with("STM"));
+
+        let msg = "hivedex-mm:create_bid:alice:HONEYPOT:100000:5000:604800:1797333753000:abc123";
+        let sig_hex = sign_hive_buffer(msg, &key).unwrap();
+        let recovered = recover_hive_buffer_signer(msg, &sig_hex).unwrap();
+        assert_eq!(recovered, expected_stm);
+
+        // Tampered message must recover a different key
+        let wrong = recover_hive_buffer_signer("tampered", &sig_hex).unwrap();
+        assert_ne!(wrong, expected_stm);
     }
 }

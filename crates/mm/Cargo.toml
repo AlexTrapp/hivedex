@@ -20,6 +20,7 @@ clap.workspace = true
 hex.workspace = true
 redb.workspace = true
 reqwest.workspace = true
+ripemd.workspace = true
 ruint.workspace = true
 secp256k1.workspace = true
 serde.workspace = true

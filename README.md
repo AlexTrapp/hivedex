@@ -16,7 +16,7 @@ A minimal, auditable, **100% zero-custody** Layer-2 token, native staking, and *
   - **Buy `HIVE → TOKEN`:** Anti-race Claim → Direct L1 HIVE transfer to seller on the Order Book.
   - **Sell `TOKEN → HIVE` (Market or Limit):** Instant Market sells via designated-solver `intent.sell` filled in ~3–6 seconds with real native L1 HIVE straight to your wallet, or Limit sell orders on the Order Book.
 - **Native HIVE OHLCV Candles:** Built-in `5m / 15m / 1h / 4h / 1d` candlesticks & market stats recorded from every settled HIVE trade.
-- **Low-Friction Anti-Spam Token Launches:** `1.000 HIVE` symbol reservation (`hivedex:reserve:<SYMBOL>` → `@hive-swap-fees`) batched with `token.create` in one atomic tx.
+- **Token Launches (`50.000 HIVE` → `@hive-swap.com`):** Anti-spam symbol reservation (`hivedex:reserve:<SYMBOL>`) batched with `token.create` in one atomic tx; fees help seed initial native L1 HIVE liquidity.
 - **Native Token Staking & Delegation:** Optional immutable cooldown unstaking (`1h–28d`), instant staking, delegation without ownership transfer, and `GET /v1/stakers/{symbol}` snapshots.
 
 ## Quickstart (Run Your Own Indexer in 60 Seconds)
@@ -44,14 +44,19 @@ HIVEDEX_GENESIS_BLOCK=112543639 HIVEDEX_HISTORY_DAYS=0 docker compose up -d --bu
 curl http://localhost/v1/status
 ```
 
-## Optional: Run Your Own Rust Market Maker / Intent Solver (`hivedex-mm`)
+## Optional: Run Your Own Rust Market Maker / Limit Buy Bot (`hivedex-mm`)
 
-Token creators and traders can provide instant two-way HIVE liquidity using our native Rust `hivedex-mm` binary (~5 MiB RAM, embedded `redb` anti-double-pay ledger, exact `U256` curve math) with **only their own Hive wallet** (zero custody of anyone else's funds) — configure via `.env` or CLI flags and keep 100% of your spread:
+Run our native Rust `hivedex-mm` binary (~5 MiB RAM, embedded `redb`, exact `U256` math) with **only your own Hive wallet** (zero custody of anyone else's funds) in **three modes**:
+- **Limit-Only Mode (`MM_CURVE_ENABLED=false`):** Place and cancel exact resting **Buy Limit** orders straight from [hive-swap.com/swap](https://www.hive-swap.com/swap) using your Hive **Posting key** via Keychain — your bot displays green bids on the Order Book and auto-fills sellers 24/7 with real L1 HIVE!
+- **Market-Maker Mode (`MM_CURVE_ENABLED=true`):** Runs a continuous virtual `x * y = k` curve + optional standing sell orders on the Order Book.
+- **Hybrid Mode (Both):** Runs custom frontend Limit Buys alongside your automated curve (best bid fills first).
 
 ```env
 MM_ACCOUNT=your-mm-account
 MM_ACTIVE_KEY=5J...
-MM_TOKEN=HONEYPOT
+MM_TOKEN=HONEYPOT          # primary curve token (optional if MM_CURVE_ENABLED=false)
+MM_TOKENS=HONEYPOT         # comma-separated allowed tokens for Limit Buys (or * for any)
+MM_CURVE_ENABLED=true      # set false for pure Limit-Buy-Only mode
 MM_SPREAD_BPS=100
 MM_VIRTUAL_HIVE=100
 MM_VIRTUAL_TOKENS=100000

@@ -260,9 +260,9 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
 /// Deterministic memo actions triggered by native Hive L1 `HIVE` transfer ops.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum L1MemoAction {
-    /// `hivedex:reserve:<SYMBOL>` — 1.000 HIVE anti-spam symbol reservation sent to `TOKEN_CREATE_FEE_ACCOUNT`
+    /// `hivedex:reserve:<SYMBOL>` — 50.000 HIVE token creation & symbol reservation sent to `TOKEN_CREATE_FEE_ACCOUNT` (`@hive-swap.com`)
     ReserveSymbol { symbol: Symbol },
-    /// `hivedex:claim:<order_id>:<hive_raw>[:<fee_to>]` — lock fee sent to `TOKEN_CREATE_FEE_ACCOUNT`
+    /// `hivedex:claim:<order_id>:<hive_raw>[:<fee_to>]` — anti-griefing lock fee sent to `CLAIM_FEE_ACCOUNT` (`@hive-swap-fees`)
     ClaimOrder {
         order_id: u64,
         hive_amount: u128,

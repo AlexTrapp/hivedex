@@ -6,8 +6,11 @@ pub const PROTOCOL_VERSION: &str = "1.0.0";
 /// Hive's native burn account.
 pub const NULL_ACCOUNT: &str = "null";
 
-/// Anti-spam protocol fee destination (`1.000 HIVE` token reservation & `max(0.010, 0.10%)` order claim lock).
-pub const TOKEN_CREATE_FEE_ACCOUNT: &str = "hive-swap-fees";
+/// Token creation fee destination (`50.000 HIVE` symbol reservation -> `@hive-swap.com` to help fund initial MM liquidity).
+pub const TOKEN_CREATE_FEE_ACCOUNT: &str = "hive-swap.com";
+
+/// Anti-griefing order claim-lock fee destination (`max(0.010, 0.10%)` HIVE -> `@hive-swap-fees`).
+pub const CLAIM_FEE_ACCOUNT: &str = "hive-swap-fees";
 
 /// Native Hive/Steem L1 symbols permanently reserved so L2 tokens cannot impersonate them.
 pub const RESERVED_SYMBOLS: &[&str] = &["HIVE", "HBD", "VESTS", "HP", "STEEM", "SBD"];
@@ -23,9 +26,9 @@ pub const MAX_META_NAME_BYTES: usize = 64;
 pub const MAX_META_DESCRIPTION_BYTES: usize = 280;
 pub const MAX_META_URL_BYTES: usize = 256;
 
-/// Anti-spam token symbol reservation fee: `1.000 HIVE` (`1_000` raw) sent to `TOKEN_CREATE_FEE_ACCOUNT`
-/// with memo `hivedex:reserve:<SYMBOL>`.
-pub const SYMBOL_RESERVE_HIVE_RAW: u128 = 1_000;
+/// Token symbol reservation fee: `50.000 HIVE` (`50_000` raw) sent to `TOKEN_CREATE_FEE_ACCOUNT`
+/// (`@hive-swap.com`) with memo `hivedex:reserve:<SYMBOL>`.
+pub const SYMBOL_RESERVE_HIVE_RAW: u128 = 50_000;
 
 /// How many Hive blocks a symbol reservation remains valid before expiring (~50 min).
 pub const RESERVATION_TTL_BLOCKS: u64 = 1_000;
@@ -75,7 +78,7 @@ pub const MAX_OPEN_INTENTS_PER_ACCOUNT: u64 = 10;
 /// Deterministic cap on order/claim/intent/unstake expirations processed per block.
 pub const MAX_EXPIRIES_PER_BLOCK: usize = 500;
 
-/// Anti-griefing L1 claim-lock fee to `TOKEN_CREATE_FEE_ACCOUNT`: max(0.010 HIVE, 0.10% of hive_amount).
+/// Anti-griefing L1 claim-lock fee to `CLAIM_FEE_ACCOUNT`: max(0.010 HIVE, 0.10% of hive_amount).
 pub const MIN_CLAIM_BURN_RAW: u128 = 10;
 pub const CLAIM_BURN_BPS: u16 = 10;
 

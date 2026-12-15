@@ -100,7 +100,7 @@ mod tests {
                 tx_id: "tx2".into(),
                 operations: vec![l1_hive(
                     "bob",
-                    TOKEN_CREATE_FEE_ACCOUNT,
+                    CLAIM_FEE_ACCOUNT,
                     10,
                     "hivedex:claim:1:10000:hive-swap-fees",
                 )],

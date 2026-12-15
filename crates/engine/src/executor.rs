@@ -2458,7 +2458,7 @@ fn execute_l1_transfer(
             hive_amount,
             fee_to,
         } => {
-            if tr.to != TOKEN_CREATE_FEE_ACCOUNT {
+            if tr.to != CLAIM_FEE_ACCOUNT {
                 return Ok(None);
             }
             let mut order = read_order_w(w, order_id)?

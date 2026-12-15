@@ -23,6 +23,7 @@ thiserror = "2.0"
 blake3 = "1.5"
 hex = "0.4"
 sha2 = "0.10"
+ripemd = "0.1"
 bs58 = "0.5"
 secp256k1 = { version = "0.29", features = ["recovery"] }
 ruint = { version = "1.12", features = ["serde"] }

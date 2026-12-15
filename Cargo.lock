@@ -1082,6 +1082,7 @@ dependencies = [
  "hivedex-protocol",
  "redb",
  "reqwest",
+ "ripemd",
  "ruint",
  "secp256k1",
  "serde",
@@ -2157,6 +2158,15 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "ripemd"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd124222d17ad93a644ed9d011a40f4fb64aa54275c08cc216524a9ea82fb09f"
+dependencies = [
+ "digest 0.10.7",
 ]
 
 [[package]]
