@@ -204,4 +204,20 @@ test('builders reject inputs the protocol would reject or ignore', () => {
     amountRaw: '100000000000000000000000000',
   }));
   assert.throws(() => buildTokenTransferMany({ sender: 'alice', symbol: 'PIZZA', recipients: oversized }));
+  assert.throws(() =>
+    buildTokenTransferMany({
+      sender: 'alice',
+      symbol: 'PIZZA',
+      recipients: [{ to: 'bob', amountRaw: '10' }],
+      memo: 'x'.repeat(257),
+    }),
+  );
+  assert.throws(() =>
+    buildTokenIssueMany({
+      issuer: 'alice',
+      symbol: 'PIZZA',
+      recipients: [{ to: 'bob', amountRaw: '10' }],
+      memo: 'x'.repeat(257),
+    }),
+  );
 });

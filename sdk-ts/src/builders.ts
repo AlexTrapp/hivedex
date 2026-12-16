@@ -3,6 +3,7 @@ import {
   HIVEDEX_CLAIM_BURN_BPS,
   HIVEDEX_CLAIM_FEE_ACCOUNT,
   HIVEDEX_MAX_BATCH_RECIPIENTS,
+  HIVEDEX_MAX_MEMO_BYTES,
   HIVEDEX_MAX_PARTNER_FEE_BPS,
   HIVEDEX_MAX_PAYLOAD_BYTES,
   HIVEDEX_MAX_UNSTAKE_COOLDOWN_BLOCKS,
@@ -252,8 +253,15 @@ function encodeBatchRecipients(
   });
 }
 
-function assertPayloadFits(op: HiveCustomJsonTuple): HiveCustomJsonTuple {
-  const bytes = new TextEncoder().encode(op[1].json).length;
+function assertPayloadFits(op: HiveCustomJsonTuple, memo?: string): HiveCustomJsonTuple {
+  const enc = new TextEncoder();
+  if (memo !== undefined) {
+    const memoBytes = enc.encode(memo).length;
+    if (memoBytes > HIVEDEX_MAX_MEMO_BYTES) {
+      throw new Error(`memo (${memoBytes} bytes) exceeds ${HIVEDEX_MAX_MEMO_BYTES}-byte limit`);
+    }
+  }
+  const bytes = enc.encode(op[1].json).length;
   if (bytes > HIVEDEX_MAX_PAYLOAD_BYTES) {
     throw new Error(`custom_json payload (${bytes} bytes) exceeds ${HIVEDEX_MAX_PAYLOAD_BYTES}-byte limit`);
   }
@@ -276,6 +284,7 @@ export function buildTokenIssueMany(params: {
       recipients: encoded,
       ...(params.memo ? { memo: params.memo } : {}),
     }),
+    params.memo,
   );
 }
 
@@ -426,6 +435,7 @@ export function buildTokenTransferMany(params: {
       recipients: encoded,
       ...(params.memo ? { memo: params.memo } : {}),
     }),
+    params.memo,
   );
 }
 
