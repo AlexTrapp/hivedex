@@ -44,10 +44,10 @@ use crate::hive_tx::{
 };
 use crate::ledger::{FlowSample, IntentFillCommit, LimitBidRecord, MmLedger, TokenMarketState};
 use crate::strategy::{
-    build_market_ladder_with_min_ask, compute_hp_adaptive_fair_price_with_vests,
-    compute_twap_buyback_split, compute_twap_slice_hive_raw, limit_bid_unit_price_hive,
-    parse_decimal_to_raw, quote_combined_bids, rolling_sell_flow_hive, BidBookMatch, LadderPlan,
-    STRATEGY_BID_ID_BASE,
+    blend_fair_with_market_candles, build_market_ladder_with_context,
+    compute_hp_adaptive_fair_price_with_vests, compute_twap_buyback_split,
+    compute_twap_slice_hive_raw, limit_bid_unit_price_hive, parse_decimal_to_raw,
+    quote_combined_bids, rolling_sell_flow_hive, BidBookMatch, LadderPlan, STRATEGY_BID_ID_BASE,
 };
 
 const MAX_HEALTH_PROBE_BYTES: usize = 4 * 1024;
@@ -2657,11 +2657,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
         let mut next_ladders = BTreeMap::new();
 
         for cfg in &market_list {
-            let token_rec_opt = if cfg.hp_adaptive_floor {
-                fetch_token_record(st, &cfg.symbol).await.ok()
-            } else {
-                None
-            };
+            let token_rec_opt = fetch_token_record(st, &cfg.symbol).await.ok();
             let prec = if let Some(ref tr) = token_rec_opt {
                 tr.precision
             } else {
@@ -2679,7 +2675,13 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 .recent_flows
                 .retain(|f| f.ts_unix >= now.saturating_sub(3_600));
 
-            // Block-by-block HP Launch adaptive fair price with 7-day rolling-min VESTS anti-flash-delegation guard
+            let rem_budget = eff_cfg
+                .hive_budget_raw
+                .saturating_sub(tok_st.net_hive_spent_raw);
+            let circ_supply_raw = token_rec_opt.as_ref().map(|tr| tr.supply).unwrap_or(0);
+
+            // Block-by-block HP Launch adaptive floor (acts as a floor, never overwrites upward market discovery)
+            let mut price_floor = eff_cfg.min_price_hive;
             if eff_cfg.hp_adaptive_floor {
                 if let Some(ref tr) = token_rec_opt {
                     if let Some(ref hp) = tr.hp_launch {
@@ -2704,10 +2706,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                             .unwrap_or(hp.total_delegated_vests)
                             .min(hp.total_delegated_vests);
                         let hpm = get_cached_hive_per_mvests(st, now).await;
-                        let rem_budget = eff_cfg
-                            .hive_budget_raw
-                            .saturating_sub(tok_st.net_hive_spent_raw);
-                        tok_st.fair_price_hive = compute_hp_adaptive_fair_price_with_vests(
+                        let hp_floor = compute_hp_adaptive_fair_price_with_vests(
                             &eff_cfg,
                             hp,
                             rolling_min_vests,
@@ -2716,11 +2715,12 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                             rem_budget,
                             hpm,
                         );
+                        price_floor = price_floor.max(hp_floor);
                     }
                 }
             }
 
-            // Fetch recent 5m OHLCV candles for realized volatility & market price anchoring
+            // Fetch recent 5m candles (short-term volatility) and 1h candles (24h volume-gated VWAP anchor)
             let candle_closes: Vec<f64> = match st
                 .rpc_client
                 .get(format!(
@@ -2737,13 +2737,44 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                     .unwrap_or_default(),
                 _ => vec![],
             };
+            let hourly_candles: Vec<CandleRecord> = match st
+                .rpc_client
+                .get(format!(
+                    "{}/v1/markets/{}/candles?interval=1h&limit=24",
+                    st.hivedex_rpc_url, cfg.symbol
+                ))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r
+                    .json::<CandlesResp>()
+                    .await
+                    .map(|cr| cr.candles)
+                    .unwrap_or_default(),
+                _ => vec![],
+            };
+
+            let prev_fair = tok_st.fair_price_hive;
+            let next_fair = blend_fair_with_market_candles(
+                prev_fair,
+                price_floor,
+                &hourly_candles,
+                rem_budget,
+                circ_supply_raw,
+                prec,
+                eff_cfg.max_price_hive,
+            );
+            tok_st.fair_price_hive = next_fair;
+            if prev_fair > 0.0 && ((next_fair - prev_fair).abs() / prev_fair) >= 0.005 {
+                let _ = st.ledger.save_token_state(&eff_cfg.symbol, &tok_st);
+            }
 
             let liquid_raw: u128 = bal_map
                 .get(&cfg.symbol)
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
 
-            // Fetch open sell orders for this token to include our locked ask inventory in valuation
+            // Fetch open sell orders for this token to include our locked ask inventory & check external best ask
             let orders_resp: OrdersResp = match st
                 .rpc_client
                 .get(format!(
@@ -2762,6 +2793,15 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                     active_claims: vec![],
                 },
             };
+            let tok_scale = 10f64.powi(prec as i32);
+            let best_external_ask_hive = orders_resp
+                .orders
+                .iter()
+                .filter(|o| o.seller != st.account && o.sell_available > 0 && o.sell_total > 0 && o.want_hive > 0)
+                .map(|o| ((o.want_hive as f64) / 1_000.0) / ((o.sell_total as f64) / tok_scale))
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .fold(None::<f64>, |acc, p| Some(acc.map_or(p, |m| m.min(p))));
+
             let my_orders: Vec<OrderRecord> = orders_resp
                 .orders
                 .into_iter()
@@ -2775,7 +2815,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             } else {
                 DEFAULT_MIN_FILL_HIVE
             };
-            let plan = build_market_ladder_with_min_ask(
+            let plan = build_market_ladder_with_context(
                 &eff_cfg,
                 &tok_st,
                 prec,
@@ -2783,6 +2823,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 &candle_closes,
                 now,
                 min_ask_hive_raw,
+                best_external_ask_hive,
             );
             next_ladders.insert(eff_cfg.symbol.clone(), plan.clone());
 

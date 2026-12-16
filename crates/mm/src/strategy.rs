@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use hivedex_engine::state::HpLaunchState;
+use hivedex_engine::state::{CandleRecord, HpLaunchState};
 use hivedex_protocol::constants::{MIN_INTENT_HIVE_RAW, MIN_ORDER_HIVE_V2_RAW};
 use hivedex_protocol::math::compute_hp_launch_emission_delta;
 use ruint::aliases::U256;
@@ -61,28 +61,98 @@ pub struct BidBookMatch {
     pub used_strategy_ladder: bool,
 }
 
-/// Compute realized return volatility (in bps) from recent 5m candle closes.
+/// Compute robust realized volatility (in bps) from recent 5m candle closes using median absolute
+/// return, so a single sparse thin-market trade jump does not blow out spreads to 20%.
 pub fn compute_realized_vol_bps(candle_closes: &[f64]) -> f64 {
-    if candle_closes.len() < 2 {
+    if candle_closes.len() < 3 {
         return 0.0;
     }
-    let mut returns = Vec::with_capacity(candle_closes.len() - 1);
+    let mut abs_returns = Vec::with_capacity(candle_closes.len() - 1);
     for w in candle_closes.windows(2) {
         if w[0] > 0.0 && w[1] > 0.0 {
-            let r = (w[1] - w[0]) / w[0];
-            returns.push(r);
+            abs_returns.push(((w[1] - w[0]) / w[0]).abs());
         }
     }
-    if returns.is_empty() {
+    if abs_returns.len() < 2 {
         return 0.0;
     }
-    let mean = returns.iter().sum::<f64>() / (returns.len() as f64);
-    let var = returns
-        .iter()
-        .map(|r| (r - mean).powi(2))
-        .sum::<f64>()
-        / (returns.len() as f64);
-    (var.sqrt() * 10_000.0).min(5_000.0)
+    abs_returns.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    let med = if abs_returns.len() % 2 == 1 {
+        abs_returns[abs_returns.len() / 2]
+    } else {
+        let hi = abs_returns.len() / 2;
+        0.5 * (abs_returns[hi - 1] + abs_returns[hi])
+    };
+    (med * 10_000.0).min(5_000.0)
+}
+
+/// Manipulation-resistant market price anchor for thin/nascent tokens.
+///
+/// - Requires at least `0.500 HIVE` cumulative volume and `>= 2` trades across recent candles
+///   (cold-start markets with 0 trades remain safely anchored at `current_fair.max(floor_price)`).
+/// - Clamps VWAP to `[0.5x, 1.5x]` of the median traded candle close to resist single-candle spikes.
+/// - Rate-limits each adjustment to `±5%` and enforces both `floor_price` and a hard solvency
+///   ceiling (`remaining_hive_budget / circulating_supply`) so wash-trading cannot drain the bot.
+pub fn blend_fair_with_market_candles(
+    current_fair: f64,
+    floor_price: f64,
+    candles: &[CandleRecord],
+    remaining_hive_budget_raw: u128,
+    circulating_supply_raw: u128,
+    token_precision: u8,
+    max_price_hive: f64,
+) -> f64 {
+    const MIN_ANCHOR_VOLUME_HIVE_RAW: u128 = 500; // 0.500 HIVE
+    const MIN_ANCHOR_TRADES: u64 = 2;
+
+    let floor = floor_price.max(1e-9);
+    let base = current_fair.max(floor);
+
+    let mut total_vol: u128 = 0;
+    let mut total_trades: u64 = 0;
+    let mut weighted_sum: f64 = 0.0;
+    let mut closes: Vec<f64> = Vec::new();
+
+    for c in candles {
+        if c.close.is_finite() && c.close > 0.0 && c.volume_hive > 0 && c.trades > 0 {
+            total_vol = total_vol.saturating_add(c.volume_hive);
+            total_trades = total_trades.saturating_add(c.trades);
+            weighted_sum += c.close * (c.volume_hive as f64);
+            closes.push(c.close);
+        }
+    }
+
+    if total_vol < MIN_ANCHOR_VOLUME_HIVE_RAW || total_trades < MIN_ANCHOR_TRADES || closes.is_empty() {
+        return if max_price_hive > 0.0 {
+            base.min(max_price_hive).max(floor)
+        } else {
+            base
+        };
+    }
+
+    let vwap = weighted_sum / (total_vol as f64);
+    closes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    let median = closes[closes.len() / 2];
+    let anchor = vwap.clamp(median * 0.5, median * 1.5);
+
+    let alpha = if anchor > base { 0.15 } else { 0.08 };
+    let blended = base * (1.0 - alpha) + anchor * alpha;
+    let mut next = blended.clamp(base * 0.95, base * 1.05).max(floor);
+
+    // Hard solvency ceiling: never bid higher than remaining HIVE budget divided by circulating supply.
+    if circulating_supply_raw > 0 && remaining_hive_budget_raw > 0 {
+        let tok_scale = 10f64.powi(token_precision as i32);
+        let circ_whole = (circulating_supply_raw as f64) / tok_scale;
+        let rem_hive = (remaining_hive_budget_raw as f64) / 1_000.0;
+        if circ_whole > 0.0 && rem_hive > 0.0 {
+            let solvency_cap = (rem_hive / circ_whole).max(floor);
+            next = next.min(solvency_cap);
+        }
+    }
+    if max_price_hive > 0.0 {
+        next = next.min(max_price_hive).max(floor);
+    }
+    next
 }
 
 /// Sum rolling net sell flow into the bot over the last `window_secs`.
@@ -155,6 +225,7 @@ pub fn build_market_ladder(
 }
 
 /// Build the 10-level Bid & Ask Ladder with an explicit minimum ask-order HIVE size.
+#[cfg(test)]
 pub fn build_market_ladder_with_min_ask(
     cfg: &ResolvedMarketConfig,
     st: &TokenMarketState,
@@ -163,6 +234,31 @@ pub fn build_market_ladder_with_min_ask(
     candle_closes: &[f64],
     now_unix: u64,
     min_ask_hive_raw: u128,
+) -> LadderPlan {
+    build_market_ladder_with_context(
+        cfg,
+        st,
+        token_precision,
+        liquid_tokens_raw,
+        candle_closes,
+        now_unix,
+        min_ask_hive_raw,
+        None,
+    )
+}
+
+/// Build the 10-level Bid & Ask Ladder with an optional external best-ask ceiling so bids never
+/// cross above live asks while preserving Avellaneda-Stoikov positive skew on thin markets.
+#[allow(clippy::too_many_arguments)]
+pub fn build_market_ladder_with_context(
+    cfg: &ResolvedMarketConfig,
+    st: &TokenMarketState,
+    token_precision: u8,
+    liquid_tokens_raw: u128,
+    candle_closes: &[f64],
+    now_unix: u64,
+    min_ask_hive_raw: u128,
+    best_external_ask_hive: Option<f64>,
 ) -> LadderPlan {
     let mut fair = st.fair_price_hive.max(cfg.min_price_hive).max(1e-9);
     if cfg.max_price_hive > 0.0 {
@@ -224,9 +320,15 @@ pub fn build_market_ladder_with_min_ask(
             if off_bps >= 9_500 {
                 continue;
             }
-            let max_safe_bid = fair * (1.0 - (effective_min_spread_bps as f64) / 10_000.0);
+            // Preserve positive inventory skew (up to +5% over fair) while staying strictly below
+            // any external best ask so bids tighten naturally when inventory is empty without crossing.
+            let max_bid_vs_fair = fair * 1.05;
             let mut bid_price =
-                (reservation_price_hive * (1.0 - (off_bps as f64) / 10_000.0)).min(max_safe_bid);
+                (reservation_price_hive * (1.0 - (off_bps as f64) / 10_000.0)).min(max_bid_vs_fair);
+            if let Some(ext_ask) = best_external_ask_hive.filter(|p| p.is_finite() && *p > 0.0) {
+                let ask_cap = ext_ask * (1.0 - (cfg.min_spread_bps as f64) / 10_000.0);
+                bid_price = bid_price.min(ask_cap);
+            }
             if cfg.max_price_hive > 0.0 {
                 bid_price = bid_price.min(cfg.max_price_hive);
             }
@@ -856,5 +958,85 @@ mod tests {
         hp.total_emitted = 1_575_000_000_000_000; // 15.75M SWAP
         let p2 = compute_hp_adaptive_fair_price(&cfg, &hp, hp.total_emitted, 8, 500_000, 600.0);
         assert!(p2 < p1 && p2 <= 500.0 / 15_750_000.0 + 1e-9);
+    }
+
+    #[test]
+    fn thin_market_vwap_anchor_and_mad_volatility_adapt_safely() {
+        // Single sparse spike candle among calm closes must NOT blow up median volatility.
+        assert_eq!(compute_realized_vol_bps(&[0.0002, 0.00028]), 0.0);
+        assert!(compute_realized_vol_bps(&[0.0002, 0.0002, 0.0003, 0.0003]) < 50.0);
+
+        let mk = |close: f64, volume_hive: u128, trades: u64| CandleRecord {
+            bucket_block: 1,
+            timestamp: String::new(),
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume_token: 1,
+            volume_hive,
+            trades,
+        };
+        // Cold start (< 0.5 HIVE volume) keeps fair at floor.
+        let p_cold = blend_fair_with_market_candles(
+            0.0002,
+            0.0002,
+            &[mk(0.001, 100, 1)],
+            500_000,
+            2_700_000_000_000,
+            8,
+            0.0,
+        );
+        assert!((p_cold - 0.0002).abs() < 1e-9);
+
+        // Real volume (>= 0.5 HIVE, >= 2 trades) pulls fair upward gently (+5% cap per tick).
+        let p_rally = blend_fair_with_market_candles(
+            0.0002,
+            0.0002,
+            &[mk(0.00026, 800, 5), mk(0.00028, 800, 6)],
+            1_000_000,
+            2_700_000_000_000,
+            8,
+            0.0,
+        );
+        assert!(p_rally > 0.0002 && p_rally <= 0.0002 * 1.05 + 1e-12);
+
+        // Solvency cap protects budget when circulating supply is large (10M supply vs 1000 HIVE => max 0.0001).
+        let p_capped = blend_fair_with_market_candles(
+            0.00005,
+            0.00005,
+            &[mk(0.01, 5_000, 10), mk(0.01, 5_000, 10)],
+            1_000_000,            // 1,000 HIVE
+            1_000_000_000_000_000, // 10,000,000 tokens
+            8,
+            0.0,
+        );
+        assert!(p_capped <= 0.0001 + 1e-12);
+
+        // Zero-inventory bids stay strictly below external ask and do not collapse onto a single rung.
+        let cfg = test_cfg();
+        let empty_inv = TokenMarketState {
+            fair_price_hive: 0.00025,
+            net_hive_spent_raw: 0,
+            extra_hive_budget_raw: 0,
+            circuit_breaker_until_unix: 0,
+            recent_flows: vec![],
+            hp_vests_samples: vec![],
+        };
+        let plan = build_market_ladder_with_context(
+            &cfg,
+            &empty_inv,
+            8,
+            0,
+            &[0.00025, 0.00025, 0.00025],
+            1000,
+            100,
+            Some(0.00027),
+        );
+        assert!(plan.bid_rungs.len() >= 5);
+        let top_bid = (plan.bid_rungs[0].remaining_hive_raw as f64 / 1000.0)
+            / (plan.bid_rungs[0].remaining_tokens_raw as f64 / 1e8);
+        assert!(top_bid < 0.00027);
+        assert!(top_bid > 0.00024);
     }
 }
