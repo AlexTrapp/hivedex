@@ -100,8 +100,8 @@ struct Args {
 
     /// Optional path to a `0400`/`0600` file containing the Hive Active WIF private key.
     /// Takes precedence over `MM_ACTIVE_KEY`.
-    #[arg(long, env = "MM_ACTIVE_KEY_FILE")]
-    active_key_file: Option<PathBuf>,
+    #[arg(long, env = "MM_ACTIVE_KEY_FILE", default_value = "")]
+    active_key_file: String,
 
     /// Enable operator Active-key signed custom Limit Buys via `POST /bids` (default false; keep disabled on buyback bots)
     #[arg(long, env = "MM_LIMIT_BIDS_ENABLED", default_value_t = false)]
@@ -3261,10 +3261,12 @@ async fn main() -> Result<()> {
         }
     }
 
+    let active_key_file = (!args.active_key_file.trim().is_empty())
+        .then(|| PathBuf::from(args.active_key_file.trim()));
     let active_key = if args.dry_run {
         None
     } else {
-        Some(load_active_key(args.active_key_file.as_deref(), &args.active_key)?)
+        Some(load_active_key(active_key_file.as_deref(), &args.active_key)?)
     };
 
     let nodes: Vec<String> = args

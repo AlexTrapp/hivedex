@@ -100,8 +100,8 @@ struct Cli {
 
     /// Optional path to a `0400`/`0600` file containing the operator's Hive **Posting** WIF key
     /// for automatic `node.heartbeat` broadcasts. Active and Owner keys are rejected at startup.
-    #[arg(long, env = "HIVEDEX_POSTING_KEY_FILE")]
-    posting_key_file: Option<PathBuf>,
+    #[arg(long, env = "HIVEDEX_POSTING_KEY_FILE", default_value = "")]
+    posting_key_file: String,
 
     /// Optional Hive **Posting** WIF key via env var (prefer `HIVEDEX_POSTING_KEY_FILE`).
     /// Active and Owner keys are rejected at startup.
@@ -157,8 +157,10 @@ async fn main() -> Result<()> {
         },
     };
     validate_node_urls(&cli.hive_rpc, cli.allow_insecure_rpc)?;
+    let posting_key_file = (!cli.posting_key_file.trim().is_empty())
+        .then(|| PathBuf::from(cli.posting_key_file.trim()));
     let heartbeat_broadcaster = match heartbeat::load_optional_posting_key(
-        cli.posting_key_file.as_deref(),
+        posting_key_file.as_deref(),
         &cli.posting_key,
     )? {
         Some(pk) => {
