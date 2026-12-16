@@ -1035,7 +1035,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hivedex-api"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "axum",
  "hex",
@@ -1053,7 +1053,7 @@ dependencies = [
 
 [[package]]
 name = "hivedex-engine"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "blake3",
  "hex",
@@ -1069,7 +1069,7 @@ dependencies = [
 
 [[package]]
 name = "hivedex-hive-rpc"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "axum",
  "hivedex-protocol",
@@ -1083,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "hivedex-mm"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -1111,17 +1111,23 @@ dependencies = [
 
 [[package]]
 name = "hivedex-node"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "axum",
+ "bs58",
  "clap",
+ "hex",
  "hivedex-api",
  "hivedex-engine",
  "hivedex-hive-rpc",
  "hivedex-protocol",
+ "reqwest",
+ "ripemd",
+ "secp256k1",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1129,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "hivedex-protocol"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "blake3",
  "hex",

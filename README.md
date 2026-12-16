@@ -42,6 +42,8 @@ Set `HIVEDEX_OPERATOR_ACCOUNT` (or `--operator-account`) to the Hive account tha
 HIVEDEX_OPERATOR_ACCOUNT=youraccount docker compose up -d
 ```
 
+To automate the 24h `node.heartbeat` directly inside `hivedexd` (opt-in; keyless by default), put your account's **Posting-only** WIF key in a `0400` file under `./secrets/posting_key` and set `HIVEDEX_POSTING_KEY_FILE=/run/secrets/posting_key`. At startup, `hivedexd` checks Hive L1 `get_accounts` and refuses to start if the key has Active or Owner authority; when synced, it broadcasts `node.heartbeat` automatically every 7,200 blocks (~6h).
+
 The reward bot sends each announced node a proof-of-indexing challenge: `GET /v1/challenge?operator=<account>&nonce=<64 hex>&block=<checkpoint>`. The answer is a hash of the operator, a fresh random nonce, the checkpoint block and a private digest that a node only has if it computed that checkpoint from the full state itself; the digest is never served. Your public port answers only for your own `HIVEDEX_OPERATOR_ACCOUNT` (403 otherwise), so a proxy cannot borrow another node's answers. `GET /v1/challenge/checkpoints` lists the checkpoints (every 1,000 blocks, last 3 kept) your node can answer for; after restarting from an older database it has none until the next checkpoint. A bot that checks nodes must point `HIVEDEX_RPC_URL` at its own node's internal listener (`HIVEDEX_INTERNAL_BIND`), which answers for any operator, and automatically pauses node rewards if a quorum of staked peers disagrees with the local node's `state_root`.
 
 ### Operational security & upgrades

@@ -23,8 +23,14 @@ services:
       # Hive account that broadcasts `node.announce` for this node; required for node rewards
       # (the public /v1/challenge answers only for this account).
       HIVEDEX_OPERATOR_ACCOUNT: ${HIVEDEX_OPERATOR_ACCOUNT:-}
+      # Optional: Posting-only WIF key file (0400 under ./secrets/) for automatic 6h `node.heartbeat`.
+      # Active and Owner keys are rejected at startup; leave empty for a 100% keyless node.
+      HIVEDEX_POSTING_KEY_FILE: ${HIVEDEX_POSTING_KEY_FILE:-}
+      HIVEDEX_POSTING_KEY: ${HIVEDEX_POSTING_KEY:-}
+      HIVEDEX_HEARTBEAT_INTERVAL_BLOCKS: ${HIVEDEX_HEARTBEAT_INTERVAL_BLOCKS:-7200}
     volumes:
       - hivedex_data:/data
+      - ./secrets:/run/secrets:ro
     ports:
       - "127.0.0.1:8080:8080"
     mem_limit: 512m

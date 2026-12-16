@@ -1,3 +1,5 @@
+mod heartbeat;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -95,6 +97,25 @@ struct Cli {
     /// answers only for this account; node rewards require it. Empty = unset.
     #[arg(long, env = "HIVEDEX_OPERATOR_ACCOUNT")]
     operator_account: Option<String>,
+
+    /// Optional path to a `0400`/`0600` file containing the operator's Hive **Posting** WIF key
+    /// for automatic `node.heartbeat` broadcasts. Active and Owner keys are rejected at startup.
+    #[arg(long, env = "HIVEDEX_POSTING_KEY_FILE")]
+    posting_key_file: Option<PathBuf>,
+
+    /// Optional Hive **Posting** WIF key via env var (prefer `HIVEDEX_POSTING_KEY_FILE`).
+    /// Active and Owner keys are rejected at startup.
+    #[arg(long, env = "HIVEDEX_POSTING_KEY", default_value = "", hide_env_values = true)]
+    posting_key: String,
+
+    /// Blocks between automatic `node.heartbeat` broadcasts when a posting key is configured
+    /// (default: 7200 ≈ 6h; clamped to 100..=24000).
+    #[arg(
+        long,
+        env = "HIVEDEX_HEARTBEAT_INTERVAL_BLOCKS",
+        default_value_t = heartbeat::DEFAULT_HEARTBEAT_INTERVAL_BLOCKS
+    )]
+    heartbeat_interval_blocks: u64,
 }
 
 async fn wait_for_shutdown_signal() {
@@ -136,6 +157,23 @@ async fn main() -> Result<()> {
         },
     };
     validate_node_urls(&cli.hive_rpc, cli.allow_insecure_rpc)?;
+    let heartbeat_broadcaster = match heartbeat::load_optional_posting_key(
+        cli.posting_key_file.as_deref(),
+        &cli.posting_key,
+    )? {
+        Some(pk) => {
+            let Some(acct) = operator_account.clone() else {
+                anyhow::bail!(
+                    "HIVEDEX_OPERATOR_ACCOUNT is required when HIVEDEX_POSTING_KEY_FILE / HIVEDEX_POSTING_KEY is set"
+                );
+            };
+            let bc = heartbeat::HeartbeatBroadcaster::new(cli.hive_rpc.clone(), acct, pk)?;
+            bc.verify_posting_only_on_chain().await?;
+            info!("verified posting-only authority on Hive L1 for automatic node.heartbeat");
+            Some(bc)
+        }
+        None => None,
+    };
     let rpc = Arc::new(HiveRpcClient::with_quorum(cli.hive_rpc.clone(), cli.rpc_quorum)?);
     if rpc.quorum() < 2 {
         warn!(
@@ -377,6 +415,16 @@ async fn main() -> Result<()> {
         .with_sync_health(Arc::clone(&sync_health))
         .with_operator_account(operator_account);
 
+    let heartbeat_handle = heartbeat_broadcaster.map(|bc| {
+        let eng = Arc::clone(&engine);
+        let lib = Arc::clone(&chain_lib);
+        let stop = shutdown_tx.subscribe();
+        let interval = cli.heartbeat_interval_blocks;
+        tokio::spawn(async move {
+            heartbeat::run_heartbeat_loop(bc, eng, lib, interval, stop).await;
+        })
+    });
+
     let internal_handle = match &cli.internal_bind {
         Some(addr) => {
             let listener = TcpListener::bind(addr).await?;
@@ -429,6 +477,9 @@ async fn main() -> Result<()> {
     .await?;
 
     let _ = sync_handle.await;
+    if let Some(h) = heartbeat_handle {
+        let _ = h.await;
+    }
     if let Some(h) = internal_handle {
         let _ = h.await;
     }
