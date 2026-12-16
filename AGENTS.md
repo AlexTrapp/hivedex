@@ -71,10 +71,7 @@ regenerate the cross-check: `cd sdk-ts && npm run build && node test/emit-golden
 
 ## Releases
 
-Pushing to `main` deploys nothing. Releases are SemVer tags `vX.Y.Z` that match `version` in the
-root `Cargo.toml`; a minor bump (while `0.x`) for consensus changes. The Release workflow tests the
-tag and publishes a GitHub Release, which servers running `deploy/hivedex-update.sh` pick up. See
-CONTRIBUTING.md, "Releases & Deployment".
+Pushing to `main` deploys nothing. Releases are **SSH-signed** SemVer tags (`git tag -s vX.Y.Z -m "vX.Y.Z"`) that match `version` in the root `Cargo.toml`; a minor bump (while `0.x`) for consensus changes (with at least 72h / ~86,400 blocks activation notice for planned upgrades). The Release workflow verifies the SSH tag signature against `deploy/allowed_signers`, tests the tag, and publishes a GitHub Release. Servers running `deploy/hivedex-update.sh` verify the signed tag against an out-of-repo `~/hivedex-deploy/allowed_signers` and auto-update `hivedexd` only (bots require a manual `--include-bots` run). See CONTRIBUTING.md, "Releases & Deployment".
 
 ## Security
 
