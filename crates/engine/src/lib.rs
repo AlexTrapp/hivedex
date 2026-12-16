@@ -836,5 +836,68 @@ mod tests {
         );
         // Reading leaderboard never alters consensus state_root.
         assert_eq!(e.status().unwrap().state_root, root_after_fill);
+
+        // Fee-paying HBD -> HIVE L1 swaps are also credited in HIVE-equivalent volume (bounded by fee).
+        e.apply_block(&mk_block(
+            b0 + 2,
+            vec![HiveTransaction {
+                tx_id: "hbd_l1_swap".into(),
+                operations: vec![
+                    HiveOperation::Transfer(L1TransferOp {
+                        from: "dave".into(),
+                        to: CLAIM_FEE_ACCOUNT.into(),
+                        asset: L1Asset::Hbd,
+                        amount_raw: 10, // 0.010 HBD fee (0.10% of 10.000 HBD)
+                        memo: "hiveswap:l1_fee".into(),
+                    }),
+                    HiveOperation::LimitOrderCreate(L1LimitOrderCreateOp {
+                        owner: "dave".into(),
+                        orderid: 0x4853_0001,
+                        amount_to_sell_raw: 10_000, // 10.000 HBD
+                        sell_asset: L1Asset::Hbd,
+                        min_to_receive_raw: 300_000, // 300.000 HIVE
+                        receive_asset: L1Asset::Hive,
+                        fill_or_kill: true,
+                    }),
+                ],
+            }],
+        ))
+        .unwrap();
+        let (_from2, _to2, rows2) = e.usage_leaderboard(1_000, 10).unwrap();
+        assert_eq!(
+            rows2[0],
+            UsageLeaderboardRow { account: "dave".into(), hive_volume_raw: 300_000, swaps: 1 }
+        );
+        // Dust-fee HBD -> HIVE swap is proportionally capped (1/10th fee => 1/10th credited volume).
+        e.apply_block(&mk_block(
+            b0 + 3,
+            vec![HiveTransaction {
+                tx_id: "hbd_l1_swap_dust".into(),
+                operations: vec![
+                    HiveOperation::Transfer(L1TransferOp {
+                        from: "erin".into(),
+                        to: CLAIM_FEE_ACCOUNT.into(),
+                        asset: L1Asset::Hbd,
+                        amount_raw: 1, // 0.001 HBD fee on 10.000 HBD
+                        memo: "hiveswap:l1_fee".into(),
+                    }),
+                    HiveOperation::LimitOrderCreate(L1LimitOrderCreateOp {
+                        owner: "erin".into(),
+                        orderid: 0x4853_0002,
+                        amount_to_sell_raw: 10_000,
+                        sell_asset: L1Asset::Hbd,
+                        min_to_receive_raw: 300_000,
+                        receive_asset: L1Asset::Hive,
+                        fill_or_kill: true,
+                    }),
+                ],
+            }],
+        ))
+        .unwrap();
+        let root_after_l1 = e.status().unwrap().state_root;
+        let (_from3, _to3, rows3) = e.usage_leaderboard(1_000, 10).unwrap();
+        let erin = rows3.iter().find(|r| r.account == "erin").unwrap();
+        assert_eq!(erin.hive_volume_raw, 30_000);
+        assert_eq!(e.status().unwrap().state_root, root_after_l1);
     }
 }

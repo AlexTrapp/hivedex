@@ -1282,11 +1282,39 @@ impl Engine {
                         .and_then(|v| v.as_str())
                         .and_then(|s| s.parse::<u128>().ok())
                         .unwrap_or(0);
-                    if !is_excluded(acct) && fee_amt > 0 && sell_asset == "HIVE" && fee_asset == "HIVE"
-                    {
-                        let verified = sell_amt
-                            .min(fee_amt.saturating_mul(1_000))
-                            .min(MAX_SINGLE_EVENT_HIVE_RAW);
+                    let recv_asset = rec
+                        .details
+                        .get("min_receive_asset")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let recv_amt = rec
+                        .details
+                        .get("min_receive_amount")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u128>().ok())
+                        .unwrap_or(0);
+                    if !is_excluded(acct) && fee_amt > 0 {
+                        let verified = if sell_asset == "HIVE" && fee_asset == "HIVE" {
+                            sell_amt
+                                .min(fee_amt.saturating_mul(1_000))
+                                .min(MAX_SINGLE_EVENT_HIVE_RAW)
+                        } else if sell_asset == "HBD" && recv_asset == "HIVE" && sell_amt > 0 && recv_amt > 0 {
+                            let backed = if fee_asset == "HBD" {
+                                let fee_cap_hbd = fee_amt.saturating_mul(1_000);
+                                if fee_cap_hbd >= sell_amt {
+                                    recv_amt
+                                } else {
+                                    recv_amt.saturating_mul(fee_cap_hbd) / sell_amt
+                                }
+                            } else if fee_asset == "HIVE" {
+                                recv_amt.min(fee_amt.saturating_mul(1_000))
+                            } else {
+                                0
+                            };
+                            backed.min(MAX_SINGLE_EVENT_HIVE_RAW)
+                        } else {
+                            0
+                        };
                         if verified > 0 {
                             Some((acct, verified))
                         } else {
