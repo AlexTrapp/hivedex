@@ -15,6 +15,7 @@ const META_U64: TableDefinition<&str, u64> = TableDefinition::new("meta_u64");
 const USED_NONCES: TableDefinition<&str, u64> = TableDefinition::new("used_nonces");
 const FUNDED_TRANSFERS: TableDefinition<&str, u128> = TableDefinition::new("funded_transfers");
 const PROCESSED_ASK_FILLS: TableDefinition<u64, u128> = TableDefinition::new("processed_ask_fills");
+const REFUNDED_FILLS: TableDefinition<u64, &str> = TableDefinition::new("refunded_fills");
 
 const KEY_NEXT_BID_ID: &str = "next_bid_id";
 const KEY_LAST_BUYBACK_UNIX: &str = "last_buyback_unix";
@@ -98,6 +99,7 @@ impl MmLedger {
             let _ = w.open_table(USED_NONCES)?;
             let _ = w.open_table(FUNDED_TRANSFERS)?;
             let _ = w.open_table(PROCESSED_ASK_FILLS)?;
+            let _ = w.open_table(REFUNDED_FILLS)?;
         }
         w.commit()?;
         Ok(Self { db })
@@ -107,6 +109,34 @@ impl MmLedger {
         let r = self.db.begin_read()?;
         let t = r.open_table(PAID_INTENTS)?;
         Ok(t.get(intent_id)?.is_some())
+    }
+
+    pub fn is_fill_refunded(&self, event_id: u64) -> Result<bool> {
+        let r = self.db.begin_read()?;
+        let t = r.open_table(REFUNDED_FILLS)?;
+        Ok(t.get(event_id)?.is_some())
+    }
+
+    /// Pre-commit an unmatched fill refund as pending BEFORE broadcasting L1 HIVE (prevents double-refund on crash).
+    pub fn mark_fill_refund_pending(&self, event_id: u64, now_unix: u64) -> Result<()> {
+        let w = self.db.begin_write()?;
+        {
+            let mut t = w.open_table(REFUNDED_FILLS)?;
+            let val = format!("pending:{now_unix}");
+            t.insert(event_id, val.as_str())?;
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    pub fn mark_fill_refund_sent(&self, event_id: u64, tx_id: &str) -> Result<()> {
+        let w = self.db.begin_write()?;
+        {
+            let mut t = w.open_table(REFUNDED_FILLS)?;
+            t.insert(event_id, tx_id)?;
+        }
+        w.commit()?;
+        Ok(())
     }
 
     /// Pre-commit an intent as pending BEFORE broadcasting native L1 HIVE (prevents double-pay on timeout/crash).

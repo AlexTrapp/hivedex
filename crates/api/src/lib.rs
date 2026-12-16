@@ -426,6 +426,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/solvers", get(list_solvers))
         .route("/v1/events", get(list_events))
+        .route("/v1/leaderboard/usage", get(usage_leaderboard))
         .route("/v1/txs", get(list_txs))
         .route("/v1/tx/{tx_id}", get(get_tx))
         .layer(ConcurrencyLimitLayer::new(64))
@@ -1169,6 +1170,55 @@ async fn list_events(State(st): State<AppState>, Query(q): Query<EventsQuery>) -
     .await
     {
         Ok(events) => Json(json!({ "ok": true, "events": events })).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+#[derive(Deserialize)]
+struct LeaderboardQuery {
+    #[serde(default)]
+    window_blocks: Option<u64>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn usage_leaderboard(
+    State(st): State<AppState>,
+    Query(q): Query<LeaderboardQuery>,
+) -> Response {
+    let window = q
+        .window_blocks
+        .unwrap_or(hivedex_protocol::HISTORY_RETENTION_BLOCKS)
+        .clamp(1, hivedex_protocol::HISTORY_RETENTION_BLOCKS);
+    let limit = q.limit.unwrap_or(25).clamp(1, 100);
+    match run_engine("usage_leaderboard", &st, move |e| {
+        e.usage_leaderboard(window, limit)
+    })
+    .await
+    {
+        Ok((from_block, to_block, rows)) => {
+            let formatted: Vec<serde_json::Value> = rows
+                .into_iter()
+                .enumerate()
+                .map(|(idx, r)| {
+                    json!({
+                        "rank": idx + 1,
+                        "username": r.account,
+                        "totalPoints": (r.hive_volume_raw as f64) / 1000.0,
+                        "hive_volume_raw": r.hive_volume_raw.to_string(),
+                        "swaps": r.swaps,
+                    })
+                })
+                .collect();
+            Json(json!({
+                "ok": true,
+                "from_block": from_block,
+                "to_block": to_block,
+                "window_blocks": window,
+                "rows": formatted,
+            }))
+            .into_response()
+        }
         Err(resp) => resp,
     }
 }

@@ -780,4 +780,61 @@ mod tests {
         let mkt = e.list_markets().unwrap().into_iter().find(|m| m.symbol == "MICRO").unwrap();
         assert_eq!(mkt.volume_24h_hive, 144);
     }
+
+    #[test]
+    fn usage_leaderboard_scores_real_trades_and_excludes_self_and_system() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open(dir.path().join("state.redb"), UNIFIED_MIN_TRADE_ACTIVATION_BLOCK).unwrap();
+        let b0 = UNIFIED_MIN_TRADE_ACTIVATION_BLOCK;
+        e.apply_block(&mk_block(
+            b0,
+            vec![HiveTransaction {
+                tx_id: "setup".into(),
+                operations: vec![
+                    l1_hive("alice", TOKEN_CREATE_FEE_ACCOUNT, 50_000, "hivedex:reserve:SWAP"),
+                    cj("alice", serde_json::json!({
+                        "op": "token.create", "symbol": "SWAP", "precision": 3,
+                        "max_supply": "100000000", "initial_supply": "100000000", "mintable": false
+                    })),
+                    cj("alice", serde_json::json!({
+                        "op": "order.create", "token": "SWAP",
+                        "sell_amount": "50000", "want_hive": "50000", "expiry_block": b0 + 500
+                    })),
+                    // Self-trade order by alice, and real trades by bob & carol
+                    l1_hive("bob", CLAIM_FEE_ACCOUNT, 10, "hivedex:claim:1:10000"),
+                    l1_hive("carol", CLAIM_FEE_ACCOUNT, 20, "hivedex:claim:1:20000"),
+                    l1_hive("alice", CLAIM_FEE_ACCOUNT, 10, "hivedex:claim:1:10000"),
+                ],
+            }],
+        ))
+        .unwrap();
+        let root_before = e.status().unwrap().state_root;
+        e.apply_block(&mk_block(
+            b0 + 1,
+            vec![HiveTransaction {
+                tx_id: "fills".into(),
+                operations: vec![
+                    l1_hive("bob", "alice", 10_000, "hivedex:fill:1"),
+                    l1_hive("carol", "alice", 20_000, "hivedex:fill:2"),
+                    l1_hive("alice", "alice", 10_000, "hivedex:fill:3"),
+                ],
+            }],
+        ))
+        .unwrap();
+
+        let root_after_fill = e.status().unwrap().state_root;
+        assert_ne!(root_before, root_after_fill);
+        let (_from, to, rows) = e.usage_leaderboard(1_000, 10).unwrap();
+        assert_eq!(to, b0 + 1);
+        // Self-trade by alice is excluded; carol (20 HIVE) ranks above bob (10 HIVE).
+        assert_eq!(
+            rows,
+            vec![
+                UsageLeaderboardRow { account: "carol".into(), hive_volume_raw: 20_000, swaps: 1 },
+                UsageLeaderboardRow { account: "bob".into(), hive_volume_raw: 10_000, swaps: 1 },
+            ]
+        );
+        // Reading leaderboard never alters consensus state_root.
+        assert_eq!(e.status().unwrap().state_root, root_after_fill);
+    }
 }

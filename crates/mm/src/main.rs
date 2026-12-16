@@ -93,9 +93,15 @@ struct Args {
     account: String,
 
     /// Operator's Hive Active private key (WIF). Not required if `--dry-run` is set.
-    /// Pass it only via the `MM_ACTIVE_KEY` env var (never on the command line, where `ps` can read it).
+    /// Prefer `MM_ACTIVE_KEY_FILE` (a `0400`/`0600` read-only file) over `MM_ACTIVE_KEY` so the
+    /// secret never appears in process environments or `docker inspect`.
     #[arg(long, env = "MM_ACTIVE_KEY", default_value = "", hide_env_values = true)]
     active_key: String,
+
+    /// Optional path to a `0400`/`0600` file containing the Hive Active WIF private key.
+    /// Takes precedence over `MM_ACTIVE_KEY`.
+    #[arg(long, env = "MM_ACTIVE_KEY_FILE")]
+    active_key_file: Option<PathBuf>,
 
     /// Enable operator Active-key signed custom Limit Buys via `POST /bids` (default false; keep disabled on buyback bots)
     #[arg(long, env = "MM_LIMIT_BIDS_ENABLED", default_value_t = false)]
@@ -248,6 +254,11 @@ struct Args {
     /// Public HTTPS solver URL used when auto-updating `solver.announce` for newly listed tokens
     #[arg(long, env = "MM_SOLVER_URL", default_value = "")]
     solver_url: String,
+
+    /// Automatically refund buyers who send an unmatched `hivedex:fill:<claim_id>` HIVE transfer
+    /// to this MM account (e.g. after a claim expired or was already filled).
+    #[arg(long, env = "MM_AUTO_REFUND_FAILED_FILLS", default_value_t = true, action = clap::ArgAction::Set)]
+    auto_refund_failed_fills: bool,
 }
 
 struct CachedAuthKeys {
@@ -286,6 +297,7 @@ struct SharedState {
     dry_run: bool,
     auto_list_new_tokens: bool,
     auto_seed_hive_raw: u128,
+    auto_refund_failed_fills: bool,
     solver_url: String,
     global_max_single_buy_hive_raw: u128,
     global_daily_cap_hive_raw: u128,
@@ -296,6 +308,7 @@ struct SharedState {
     /// Cached `(hive_per_mvests, fetched_unix)` from Hive L1 dynamic global properties.
     hive_per_mvests_cache: RwLock<Option<(f64, u64)>>,
     last_fund_scan_unix: RwLock<u64>,
+    last_refund_scan_unix: RwLock<u64>,
     last_token_sync_unix: RwLock<u64>,
     last_dist_attempt_unix: RwLock<u64>,
     last_announce_tokens: RwLock<Vec<String>>,
@@ -337,6 +350,8 @@ struct EventsListResp {
 #[derive(Deserialize)]
 struct EventApiItem {
     event_id: u64,
+    #[serde(default)]
+    block_num: u64,
     #[serde(default)]
     details: serde_json::Value,
 }
@@ -387,12 +402,16 @@ struct PointsLeaderboardRow {
     username: String,
     #[serde(rename = "totalPoints", default)]
     total_points: f64,
+    #[serde(default)]
+    hive_volume_raw: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct NodeHealthProbe {
     #[serde(default)]
     ok: bool,
+    #[serde(default)]
+    synced_block: u64,
     #[serde(default)]
     blocks_behind: u64,
     #[serde(default)]
@@ -1386,6 +1405,199 @@ async fn sync_market_funding_and_fills(st: &Arc<SharedState>, now: u64) {
     }
 }
 
+/// Dust floor (`0.010 HIVE`) and single-tx safety cap (`500.000 HIVE`) for automatic unmatched-fill refunds.
+const MIN_AUTO_REFUND_HIVE_RAW: u128 = 10;
+const MAX_AUTO_REFUND_HIVE_RAW: u128 = 500_000;
+const AUTO_REFUND_MAX_AGE_BLOCKS: u64 = 28_800;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RefundCandidate {
+    event_id: u64,
+    claim_id: u64,
+    buyer: String,
+    amount_raw: u128,
+}
+
+fn parse_refundable_unmatched_fill(
+    ev: &EventApiItem,
+    our_account: &str,
+    synced_block: u64,
+) -> Option<RefundCandidate> {
+    if ev.block_num == 0 || synced_block.saturating_sub(ev.block_num) > AUTO_REFUND_MAX_AGE_BLOCKS {
+        return None;
+    }
+    if ev.details.get("asset").and_then(|v| v.as_str()) != Some("HIVE") {
+        return None;
+    }
+    if ev.details.get("to").and_then(|v| v.as_str()) != Some(our_account) {
+        return None;
+    }
+    let claim_id = ev.details.get("claim_id").and_then(|v| v.as_u64())?;
+    let buyer = ev
+        .details
+        .get("from")
+        .and_then(|v| v.as_str())?
+        .trim()
+        .to_ascii_lowercase();
+    if buyer.is_empty() || buyer == our_account || AccountName::parse(&buyer).is_err() {
+        return None;
+    }
+    let amount_raw = ev
+        .details
+        .get("amount")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<u128>().ok())?;
+    if !(MIN_AUTO_REFUND_HIVE_RAW..=MAX_AUTO_REFUND_HIVE_RAW).contains(&amount_raw) {
+        return None;
+    }
+    Some(RefundCandidate {
+        event_id: ev.event_id,
+        claim_id,
+        buyer,
+        amount_raw,
+    })
+}
+
+/// Automatically refund buyers whose irreversible `hivedex:fill:<claim_id>` HIVE transfer to this
+/// MM account was rejected by consensus (e.g. expired or already-filled claim). Uses two-layer
+/// idempotency: write-ahead `redb` ledger (`REFUNDED_FILLS`) + Hive L1 `get_account_history` memo check.
+async fn refund_unmatched_fills(st: &Arc<SharedState>, status: &StatusResp, now: u64) {
+    if !st.auto_refund_failed_fills || !st.curve_enabled {
+        return;
+    }
+    {
+        let last = *st.last_refund_scan_unix.read().await;
+        if now < last.saturating_add(30) {
+            return;
+        }
+    }
+    *st.last_refund_scan_unix.write().await = now;
+
+    let Ok(resp) = st
+        .rpc_client
+        .get(format!(
+            "{}/v1/events?kind=fill.unmatched&limit=50",
+            st.hivedex_rpc_url
+        ))
+        .send()
+        .await
+    else {
+        return;
+    };
+    if !resp.status().is_success() {
+        return;
+    }
+    let Ok(ev_list) = resp.json::<EventsListResp>().await else {
+        return;
+    };
+
+    let candidates: Vec<RefundCandidate> = ev_list
+        .events
+        .iter()
+        .filter_map(|ev| parse_refundable_unmatched_fill(ev, &st.account, status.synced_block))
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+
+    let mut liquid_hive_raw = match st.hive.get_account_l1_balances(&st.account).await {
+        Ok((h, _)) => h,
+        Err(e) => {
+            warn!(error = %e, "skipping unmatched-fill refund scan: failed to read liquid HIVE balance");
+            return;
+        }
+    };
+
+    let mut sent_this_tick = 0usize;
+    for cand in candidates {
+        if sent_this_tick >= 5 {
+            break;
+        }
+        match st.ledger.is_fill_refunded(cand.event_id) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                warn!(event_id = cand.event_id, error = %e, "failed to read refund ledger");
+                continue;
+            }
+        }
+        let memo = format!("hivedex:refund:fill:{}:ev:{}", cand.claim_id, cand.event_id);
+        match st
+            .hive
+            .find_sent_transfer_by_memo(&st.account, &cand.buyer, &memo, 100)
+            .await
+        {
+            Ok(Some(existing_tx)) => {
+                let _ = st.ledger.mark_fill_refund_sent(cand.event_id, &existing_tx);
+                continue;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(event_id = cand.event_id, error = %e, "skipping refund: failed on-chain duplicate check");
+                continue;
+            }
+        }
+        if cand.amount_raw > liquid_hive_raw {
+            warn!(
+                event_id = cand.event_id,
+                claim_id = cand.claim_id,
+                buyer = %cand.buyer,
+                amount = %format_hive_l1(cand.amount_raw),
+                "insufficient liquid HIVE for automatic unmatched-fill refund"
+            );
+            continue;
+        }
+        if st.dry_run {
+            info!(
+                event_id = cand.event_id,
+                claim_id = cand.claim_id,
+                buyer = %cand.buyer,
+                amount = %format_hive_l1(cand.amount_raw),
+                "DRY_RUN: would refund unmatched hivedex:fill transfer"
+            );
+            sent_this_tick += 1;
+            continue;
+        }
+        let Some(key) = st.active_key.as_ref() else {
+            return;
+        };
+        if let Err(e) = st.ledger.mark_fill_refund_pending(cand.event_id, now) {
+            warn!(event_id = cand.event_id, error = %e, "failed to pre-commit refund pending state");
+            continue;
+        }
+        let op = HiveOperation::Transfer {
+            from: st.account.clone(),
+            to: cand.buyer.clone(),
+            amount_hive_raw: cand.amount_raw,
+            memo,
+        };
+        match st.hive.broadcast_ops(&[op], key).await {
+            Ok(tx_id) => {
+                let _ = st.ledger.mark_fill_refund_sent(cand.event_id, &tx_id);
+                liquid_hive_raw = liquid_hive_raw.saturating_sub(cand.amount_raw);
+                sent_this_tick += 1;
+                info!(
+                    event_id = cand.event_id,
+                    claim_id = cand.claim_id,
+                    buyer = %cand.buyer,
+                    amount = %format_hive_l1(cand.amount_raw),
+                    tx_id = %tx_id,
+                    "auto-refunded unmatched hivedex:fill transfer"
+                );
+            }
+            Err(e) => {
+                warn!(
+                    event_id = cand.event_id,
+                    claim_id = cand.claim_id,
+                    buyer = %cand.buyer,
+                    error = %e,
+                    "unmatched-fill refund broadcast error (left pending in ledger to prevent double-refund)"
+                );
+            }
+        }
+    }
+}
+
 fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -1442,6 +1654,19 @@ async fn resolve_safe_https_host(url_str: &str) -> Option<(String, IpAddr)> {
         }
     }
     first_ip.map(|ip| (host, ip))
+}
+
+/// Returns `Some((root, count))` if at least 2 distinct staked peers at our exact `synced_block`
+/// agree on a different `state_root` AND outnumber peers matching our own node's `state_root`.
+fn has_peer_consensus_divergence(
+    matching_peers: usize,
+    divergent_roots: &BTreeMap<String, usize>,
+) -> Option<(String, usize)> {
+    divergent_roots
+        .iter()
+        .filter(|(_, &cnt)| cnt >= 2 && cnt > matching_peers)
+        .max_by_key(|(_, &cnt)| cnt)
+        .map(|(root, &cnt)| (root.clone(), cnt))
 }
 
 /// Accept a candidate's `/v1/challenge` answer only if it is for the on-chain announcer `operator`,
@@ -1872,6 +2097,8 @@ async fn run_buyback_tick(
                 let mut seen_accts = BTreeSet::new();
                 let mut seen_hosts = BTreeSet::new();
                 let mut seen_ips = BTreeSet::new();
+                let mut matching_peers = 0usize;
+                let mut divergent_roots: BTreeMap<String, usize> = BTreeMap::new();
                 let mut probe_budget = 0usize;
                 for node in nodes {
                     if probe_budget >= 32 {
@@ -1903,7 +2130,7 @@ async fn run_buyback_tick(
                     }
                     probe_budget += 1;
                     let health_url = format!("{base_url}/health");
-                    let live_ok = match st
+                    let probe = match st
                         .probe_client
                         .get(&health_url)
                         .timeout(Duration::from_secs(3))
@@ -1911,14 +2138,21 @@ async fn run_buyback_tick(
                         .await
                     {
                         Ok(resp) if resp.status().is_success() => {
-                            read_bounded_json::<NodeHealthProbe>(resp, MAX_HEALTH_PROBE_BYTES)
-                                .await
-                                .map(|p| {
-                                    p.ok && p.blocks_behind <= 20
-                                        && !status.state_root.is_empty()
-                                        && p.state_root == status.state_root
-                                })
-                                .unwrap_or(false)
+                            read_bounded_json::<NodeHealthProbe>(resp, MAX_HEALTH_PROBE_BYTES).await
+                        }
+                        _ => None,
+                    };
+                    let live_ok = match probe {
+                        Some(p) if p.ok && p.blocks_behind <= 20 && !status.state_root.is_empty() => {
+                            if p.state_root == status.state_root {
+                                matching_peers += 1;
+                                true
+                            } else {
+                                if p.synced_block == status.synced_block && !p.state_root.is_empty() {
+                                    *divergent_roots.entry(p.state_root).or_insert(0) += 1;
+                                }
+                                false
+                            }
                         }
                         _ => false,
                     };
@@ -1937,17 +2171,38 @@ async fn run_buyback_tick(
                         }
                     }
                 }
+                if let Some((peer_root, peer_cnt)) =
+                    has_peer_consensus_divergence(matching_peers, &divergent_roots)
+                {
+                    error!(
+                        own_root = %status.state_root,
+                        peer_root = %peer_root,
+                        divergent_peers = peer_cnt,
+                        matching_peers,
+                        "peer consensus divergence detected at synced_block; pausing node rewards this round"
+                    );
+                    active_node_weights.clear();
+                }
             }
 
             let mut usage_weights: Vec<(String, u128)> = Vec::new();
-            if bb.usage_bps > 0 && bb.points_url.starts_with("https://") {
-                if let Ok(resp) = st
-                    .probe_client
-                    .get(&bb.points_url)
-                    .timeout(Duration::from_secs(4))
-                    .send()
-                    .await
-                {
+            if bb.usage_bps > 0 {
+                // Default to hivedexd's deterministic on-chain `/v1/leaderboard/usage` endpoint;
+                // only call an external HTTPS URL if the operator explicitly configured `MM_BUYBACK_POINTS_URL`.
+                let resp_res = if bb.points_url.starts_with("https://") {
+                    st.probe_client
+                        .get(&bb.points_url)
+                        .timeout(Duration::from_secs(4))
+                        .send()
+                        .await
+                } else {
+                    st.rpc_client
+                        .get(format!("{}/v1/leaderboard/usage?limit=25", st.hivedex_rpc_url))
+                        .timeout(Duration::from_secs(4))
+                        .send()
+                        .await
+                };
+                if let Ok(resp) = resp_res {
                     if resp.status().is_success() {
                         if let Some(env) =
                             read_bounded_json::<PointsLeaderboardEnvelope>(resp, MAX_POINTS_RESP_BYTES)
@@ -1969,11 +2224,18 @@ async fn run_buyback_tick(
                                     {
                                         continue;
                                     }
-                                    // Bound points to a finite sane ceiling to prevent f64 -> u128 saturation overflow.
-                                    if r.total_points.is_finite()
+                                    if let Some(raw_w) = r
+                                        .hive_volume_raw
+                                        .as_deref()
+                                        .and_then(|s| s.parse::<u128>().ok())
+                                        .filter(|&w| w > 0)
+                                    {
+                                        usage_weights.push((acct, raw_w));
+                                    } else if r.total_points.is_finite()
                                         && r.total_points > 0.0
                                         && r.total_points <= 1e12
                                     {
+                                        // Bound points to a finite sane ceiling to prevent f64 -> u128 saturation overflow.
                                         let w = (r.total_points * 100.0).round() as u128;
                                         if w > 0 {
                                             usage_weights.push((acct, w));
@@ -2362,6 +2624,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
 
     sync_auto_listed_markets(st, now).await;
     sync_market_funding_and_fills(st, now).await;
+    refund_unmatched_fills(st, &status, now).await;
 
     // Fetch live Hive L1 `head_block_number` (CRITICAL: LIB trails head by ~15-21 blocks!).
     let head_block = match st.hive.get_dynamic_global_properties().await {
@@ -2828,6 +3091,40 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
     Ok(())
 }
 
+/// Load the operator's Hive Active WIF private key from `MM_ACTIVE_KEY_FILE` (preferred, enforced
+/// `0400`/`0600` on Unix) or fall back to `MM_ACTIVE_KEY`.
+fn load_active_key(key_file: Option<&std::path::Path>, key_env: &str) -> Result<HivePrivateKey> {
+    if let Some(path) = key_file.filter(|p| !p.as_os_str().is_empty()) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(path)
+                .with_context(|| format!("cannot stat MM_ACTIVE_KEY_FILE {}", path.display()))?;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                bail!(
+                    "MM_ACTIVE_KEY_FILE {} has overly broad permissions ({:04o}); run `chmod 0400` or `0600`",
+                    path.display(),
+                    mode
+                );
+            }
+        }
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read MM_ACTIVE_KEY_FILE {}", path.display()))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("MM_ACTIVE_KEY_FILE {} is empty", path.display());
+        }
+        return HivePrivateKey::from_wif(trimmed)
+            .with_context(|| format!("invalid WIF in MM_ACTIVE_KEY_FILE {}", path.display()));
+    }
+    if key_env.trim().is_empty() {
+        bail!("MM_ACTIVE_KEY_FILE or MM_ACTIVE_KEY is required unless MM_DRY_RUN=true");
+    }
+    warn!("loading active key from MM_ACTIVE_KEY env var; prefer MM_ACTIVE_KEY_FILE (0400 secret file)");
+    HivePrivateKey::from_wif(key_env).context("invalid MM_ACTIVE_KEY")
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -2967,10 +3264,7 @@ async fn main() -> Result<()> {
     let active_key = if args.dry_run {
         None
     } else {
-        if args.active_key.trim().is_empty() {
-            bail!("MM_ACTIVE_KEY is required unless MM_DRY_RUN=true");
-        }
-        Some(HivePrivateKey::from_wif(&args.active_key).context("invalid MM_ACTIVE_KEY")?)
+        Some(load_active_key(args.active_key_file.as_deref(), &args.active_key)?)
     };
 
     let nodes: Vec<String> = args
@@ -3005,6 +3299,7 @@ async fn main() -> Result<()> {
         dry_run: args.dry_run,
         auto_list_new_tokens: args.auto_list_new_tokens,
         auto_seed_hive_raw,
+        auto_refund_failed_fills: args.auto_refund_failed_fills,
         solver_url: args.solver_url.trim().trim_end_matches('/').to_string(),
         global_max_single_buy_hive_raw: global_max_single_raw,
         global_daily_cap_hive_raw: global_daily_cap_raw,
@@ -3012,6 +3307,7 @@ async fn main() -> Result<()> {
         token_precisions: RwLock::new(BTreeMap::new()),
         hive_per_mvests_cache: RwLock::new(None),
         last_fund_scan_unix: RwLock::new(0),
+        last_refund_scan_unix: RwLock::new(0),
         last_token_sync_unix: RwLock::new(0),
         last_dist_attempt_unix: RwLock::new(0),
         last_announce_tokens: RwLock::new(Vec::new()),
@@ -3222,5 +3518,133 @@ mod tests {
         assert_eq!(eff.max_single_buy_hive_raw, 40_000);
         assert_eq!(eff.daily_buy_cap_hive_raw, 100_000);
         assert_eq!(eff.circuit_breaker_15m_hive_raw, 60_000);
+    }
+
+    #[test]
+    fn active_key_file_enforces_permissions_and_overrides_env() {
+        use std::os::unix::fs::PermissionsExt;
+        // Build a valid test WIF (version 0x80 + 32-byte secret + 4-byte double-SHA256 checksum).
+        use sha2::{Digest, Sha256};
+        let mut payload = Vec::with_capacity(33);
+        payload.push(0x80);
+        payload.extend_from_slice(&[0x42u8; 32]);
+        let csum = Sha256::digest(Sha256::digest(&payload));
+        payload.extend_from_slice(&csum[..4]);
+        let valid_wif = bs58::encode(&payload).into_string();
+
+        let dir = std::env::temp_dir().join(format!(
+            "hivedex-mm-keyfile-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let key_path = dir.join("active.key");
+        std::fs::write(&key_path, format!("  {valid_wif}\n")).unwrap();
+
+        // Overly broad permissions (0644) must fail closed.
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_active_key(Some(&key_path), "").is_err());
+
+        // Strict 0600 succeeds and overrides invalid env value.
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load_active_key(Some(&key_path), "not-a-wif").is_ok());
+
+        // Missing both fails.
+        assert!(load_active_key(None, "").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unmatched_fill_refund_filter_enforces_bounds_and_ownership() {
+        let mk = |block_num: u64, details: serde_json::Value| EventApiItem {
+            event_id: 77,
+            block_num,
+            details,
+        };
+        let valid = mk(
+            112_560_000,
+            json!({
+                "asset": "HIVE",
+                "from": "alice",
+                "to": "mm-bot",
+                "amount": "2500",
+                "claim_id": 42
+            }),
+        );
+        assert_eq!(
+            parse_refundable_unmatched_fill(&valid, "mm-bot", 112_560_100),
+            Some(RefundCandidate {
+                event_id: 77,
+                claim_id: 42,
+                buyer: "alice".into(),
+                amount_raw: 2_500,
+            })
+        );
+        // Dust (< 0.010 HIVE), huge (> 500 HIVE), HBD, foreign recipient, self, stale, or fill_intent -> None
+        assert_eq!(
+            parse_refundable_unmatched_fill(
+                &mk(112_560_000, json!({"asset":"HIVE","from":"alice","to":"mm-bot","amount":"9","claim_id":42})),
+                "mm-bot",
+                112_560_100
+            ),
+            None
+        );
+        assert_eq!(
+            parse_refundable_unmatched_fill(
+                &mk(112_560_000, json!({"asset":"HIVE","from":"alice","to":"mm-bot","amount":"500001","claim_id":42})),
+                "mm-bot",
+                112_560_100
+            ),
+            None
+        );
+        assert_eq!(
+            parse_refundable_unmatched_fill(
+                &mk(112_560_000, json!({"asset":"HBD","from":"alice","to":"mm-bot","amount":"2500","claim_id":42})),
+                "mm-bot",
+                112_560_100
+            ),
+            None
+        );
+        assert_eq!(
+            parse_refundable_unmatched_fill(
+                &mk(112_560_000, json!({"asset":"HIVE","from":"alice","to":"someone-else","amount":"2500","claim_id":42})),
+                "mm-bot",
+                112_560_100
+            ),
+            None
+        );
+        assert_eq!(
+            parse_refundable_unmatched_fill(
+                &mk(112_560_000, json!({"asset":"HIVE","from":"mm-bot","to":"mm-bot","amount":"2500","claim_id":42})),
+                "mm-bot",
+                112_560_100
+            ),
+            None
+        );
+        assert_eq!(
+            parse_refundable_unmatched_fill(
+                &mk(112_560_000, json!({"asset":"HIVE","from":"alice","to":"mm-bot","amount":"2500","intent_id":9})),
+                "mm-bot",
+                112_560_100
+            ),
+            None
+        );
+        assert_eq!(
+            parse_refundable_unmatched_fill(&valid, "mm-bot", 112_560_000 + AUTO_REFUND_MAX_AGE_BLOCKS + 1),
+            None
+        );
+    }
+
+    #[test]
+    fn peer_consensus_divergence_triggers_only_on_quorum_disagreement() {
+        let mut div = BTreeMap::new();
+        // Single disagreeing peer does not halt rewards.
+        div.insert("aaaa".to_string(), 1);
+        assert_eq!(has_peer_consensus_divergence(1, &div), None);
+        // Two peers agreeing on a different root outnumber our single local match -> halt!
+        div.insert("aaaa".to_string(), 2);
+        assert_eq!(has_peer_consensus_divergence(1, &div), Some(("aaaa".to_string(), 2)));
+        // If we match 3 peers and 2 disagree, our root still holds majority -> no halt.
+        assert_eq!(has_peer_consensus_divergence(3, &div), None);
     }
 }

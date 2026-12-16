@@ -80,6 +80,7 @@ services:
       HIVE_API_NODES: ${HIVE_API_NODES:-https://api.hive.blog,https://api.deathwing.me,https://api.openhive.network}
       MM_ACCOUNT: ${MM_ACCOUNT:-}
       MM_ACTIVE_KEY: ${MM_ACTIVE_KEY:-}
+      MM_ACTIVE_KEY_FILE: ${MM_ACTIVE_KEY_FILE:-}
       MM_CONFIG: ${MM_CONFIG:-}
       MM_TOKEN: ${MM_TOKEN:-}
       MM_TOKENS: ${MM_TOKENS:-}
@@ -112,6 +113,7 @@ services:
       MM_AUTO_LIST_NEW_TOKENS: ${MM_AUTO_LIST_NEW_TOKENS:-false}
       MM_AUTO_SEED_HIVE: ${MM_AUTO_SEED_HIVE:-50.000}
       MM_SOLVER_URL: ${MM_SOLVER_URL:-}
+      MM_AUTO_REFUND_FAILED_FILLS: ${MM_AUTO_REFUND_FAILED_FILLS:-true}
       MM_DRY_RUN: ${MM_DRY_RUN:-false}
       MM_PORT: 8090
       MM_STATE_DIR: /mm-state
@@ -120,6 +122,7 @@ services:
     volumes:
       - mm_bot_state:/mm-state
       - ./mm-config:/mm-config:ro
+      - ./secrets:/run/secrets:ro
     depends_on:
       - hivedexd
     healthcheck:
@@ -153,6 +156,7 @@ services:
       HIVE_API_NODES: ${HIVE_API_NODES:-https://api.hive.blog,https://api.deathwing.me,https://api.openhive.network}
       MM_ACCOUNT: ${BUYBACK_ACCOUNT:-hive-swap-fees}
       MM_ACTIVE_KEY: ${BUYBACK_ACTIVE_KEY:-}
+      MM_ACTIVE_KEY_FILE: ${BUYBACK_ACTIVE_KEY_FILE:-}
       MM_CURVE_ENABLED: "false"
       MM_BUYBACK_TOKEN: ${MM_BUYBACK_TOKEN:-SWAP}
       MM_BUYBACK_INTERVAL_SECS: ${MM_BUYBACK_INTERVAL_SECS:-900}
@@ -165,7 +169,8 @@ services:
       MM_BUYBACK_STAKER_BPS: ${MM_BUYBACK_STAKER_BPS:-1000}
       MM_BUYBACK_NODE_BPS: ${MM_BUYBACK_NODE_BPS:-1000}
       MM_BUYBACK_USAGE_BPS: ${MM_BUYBACK_USAGE_BPS:-500}
-      MM_BUYBACK_POINTS_URL: ${MM_BUYBACK_POINTS_URL:-https://www.hive-swap.com/api/v2/points?limit=25}
+      # Leave empty to use hivedexd's deterministic on-chain `/v1/leaderboard/usage` endpoint.
+      MM_BUYBACK_POINTS_URL: ${MM_BUYBACK_POINTS_URL:-}
       MM_BUYBACK_DIST_INTERVAL_SECS: ${MM_BUYBACK_DIST_INTERVAL_SECS:-14400}
       MM_BUYBACK_MIN_DIST_TOKENS: ${MM_BUYBACK_MIN_DIST_TOKENS:-1.0}
       MM_DRY_RUN: ${BUYBACK_DRY_RUN:-false}
@@ -175,6 +180,7 @@ services:
       - "127.0.0.1:8091:8091"
     volumes:
       - buyback_bot_state:/mm-state
+      - ./secrets:/run/secrets:ro
     depends_on:
       - hivedexd
     healthcheck:

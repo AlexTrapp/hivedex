@@ -55,6 +55,12 @@ Consensus changes take effect at a fixed Hive block. Every node must run a relea
 
 New activation constants live in `crates/protocol/src/constants.rs` and must come with a test that replays ops on both sides of the height.
 
+#### Upgrade Notice Policy
+
+- **Planned consensus upgrades:** Minimum **72 hours (~86,400 Hive blocks)** between the signed release tag and the activation height so every independent operator has time to review, verify, and upgrade.
+- **Emergency security fixes:** Only for active exploitation or imminent loss of user funds, with the shortest lead time required to protect users and a full post-mortem once deployed.
+- **Peer consensus verification:** `buyback-bot` cross-checks announced staked peers at `synced_block` and automatically pauses node-reward payouts if a quorum of peers disagrees with the local node's `state_root`.
+
 ---
 
 ## Releases & Deployment
@@ -62,20 +68,29 @@ New activation constants live in `crates/protocol/src/constants.rs` and must com
 Releases follow [SemVer](https://semver.org) (`0.x`: a minor bump for consensus upgrades or other breaking changes, a patch bump otherwise).
 
 1. Bump `version` under `[workspace.package]` in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and merge to `main`.
-2. Tag that commit and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
-3. The **Release** workflow checks that the tag matches `Cargo.toml` and is on `main`, runs clippy and the tests, and publishes a GitHub Release.
+2. Create an **SSH-signed annotated tag** (`git tag -s v0.5.0 -m "v0.5.0"`) using a key listed in `deploy/allowed_signers`, and push the tag (`git push origin v0.5.0`).
+3. The **Release** workflow verifies the SSH tag signature against `deploy/allowed_signers`, checks that the tag matches `Cargo.toml` and is on `main`, runs clippy, tests, and a compose smoke test, and publishes a GitHub Release.
 
-Pushing to `main` deploys nothing. Servers opt in to automatic deployment of the latest **non-prerelease** release with `deploy/hivedex-update.sh`, which runs every 10 minutes from a systemd user timer. It builds the release next to the running stack, restarts it, waits until every container is healthy and rolls back on failure. A failed release is not retried until `~/hivedex-deploy/failed-<tag>` is deleted. To install (from `~/hivedex`, with `.env`, `Caddyfile` and `mm-config/` in place):
+Pushing to `main` deploys nothing. Servers may opt in to automatic deployment of signed releases for **`hivedexd` only** (which holds zero private keys) with `deploy/hivedex-update.sh`, running every 10 minutes from a systemd user timer.
+
+- **Signed-tag verification (fail-closed):** `hivedex-update.sh` fetches the git tag and runs `git verify-tag` against `~/hivedex-deploy/allowed_signers` (which MUST live outside `~/hivedex` so a compromised repo can never overwrite the trusted public key). Unsigned or wrongly-signed tags are rejected before checkout or build.
+- **Hot-key bot isolation:** Unattended timer runs update `hivedexd` only and leave running `mm-bot` / `buyback-bot` containers untouched. After reviewing a release, update bots intentionally with `~/hivedex/deploy/hivedex-update.sh --include-bots`.
+- **Key hygiene for bot operators:** Prefer `MM_ACTIVE_KEY_FILE` / `BUYBACK_ACTIVE_KEY_FILE` (`0400`/`0600` read-only mounted files) over `.env` variables, keep account `owner` keys strictly offline/cold, and consider Hive's native weighted `active` multisig with a policy co-signer for treasury accounts.
+- **Deterministic on-chain rewards:** Leave `MM_BUYBACK_POINTS_URL` unset so `buyback-bot` reads the 5% usage split directly from `hivedexd`'s deterministic `GET /v1/leaderboard/usage` endpoint rather than an external API.
+
+To install the `hivedexd` auto-updater (from `~/hivedex`, with `.env`, `Caddyfile` and `mm-config/` in place):
 
 ```bash
-mkdir -p ~/hivedex-deploy && echo 'HIVEDEX_COMPOSE_PROFILES=mm,buyback' > ~/hivedex-deploy/env  # profiles this server runs
+mkdir -p ~/hivedex-deploy && chmod 700 ~/hivedex-deploy
+cp deploy/allowed_signers ~/hivedex-deploy/allowed_signers   # verify key fingerprint out-of-band!
+echo 'HIVEDEX_COMPOSE_PROFILES=mm,buyback' > ~/hivedex-deploy/env  # used only with --include-bots
 sudo loginctl enable-linger "$USER"
 mkdir -p ~/.config/systemd/user && cp deploy/hivedex-update.{service,timer} ~/.config/systemd/user/
 systemctl --user daemon-reload && systemctl --user enable --now hivedex-update.timer
 cat ~/hivedex-deploy/status; journalctl --user -u hivedex-update
 ```
 
-Consensus releases must be published well before their activation block so every operator upgrades in time.
+Consensus releases must be published at least 72 hours (~86,400 blocks) before their activation block so every operator upgrades in time.
 
 ---
 

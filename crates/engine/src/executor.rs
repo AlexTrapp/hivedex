@@ -1173,6 +1173,157 @@ impl Engine {
         Ok(out)
     }
 
+    /// Compute a deterministic, non-consensus usage leaderboard over recent fee-backed swap events
+    /// (`order.filled`, `intent.filled` on `SWAP`, and `l1.swap`). Every `hivedexd` node retaining
+    /// the window computes identical rankings without any external database or price oracle.
+    pub fn usage_leaderboard(
+        &self,
+        window_blocks: u64,
+        limit: usize,
+    ) -> Result<(u64, u64, Vec<UsageLeaderboardRow>), EngineError> {
+        const MAX_LEADERBOARD_EVENTS_SCAN: usize = 20_000;
+        const MAX_SINGLE_EVENT_HIVE_RAW: u128 = 250_000_000; // 250,000.000 HIVE cap per trade
+
+        let r = self.begin_read()?;
+        let meta = r.open_table(META)?;
+        let synced_block = read_u64_meta(&meta, "synced_block")?;
+        let window = window_blocks.clamp(1, HISTORY_RETENTION_BLOCKS);
+        let from_block = synced_block.saturating_sub(window);
+        let cap = limit.clamp(1, 100);
+
+        let idx = r.open_table(EVENTS_BY_BLOCK)?;
+        let events_tbl = r.open_table(EVENTS)?;
+
+        let is_excluded = |acct: &str| -> bool {
+            acct.is_empty()
+                || acct == CLAIM_FEE_ACCOUNT
+                || acct == TOKEN_CREATE_FEE_ACCOUNT
+                || acct == NULL_ACCOUNT
+        };
+
+        let mut totals: BTreeMap<String, (u128, u64)> = BTreeMap::new();
+        let mut scanned = 0usize;
+
+        for entry in idx.range((from_block, 0)..=(synced_block, u64::MAX))?.rev() {
+            scanned += 1;
+            if scanned > MAX_LEADERBOARD_EVENTS_SCAN {
+                break;
+            }
+            let (k, _) = entry?;
+            let (_, ev_id) = k.value();
+            let Some(v) = events_tbl.get(ev_id)? else {
+                continue;
+            };
+            let rec: EventRecord =
+                serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
+
+            let scored: Option<(&str, u128)> = match rec.kind.as_str() {
+                "order.filled" => {
+                    let buyer = rec.actor.as_str();
+                    let seller = rec.details.get("seller").and_then(|v| v.as_str()).unwrap_or("");
+                    let proto_fee = rec
+                        .details
+                        .get("protocol_fee")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u128>().ok())
+                        .unwrap_or(0);
+                    let hive_amt = rec
+                        .details
+                        .get("hive_amount")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u128>().ok())
+                        .unwrap_or(0);
+                    if !is_excluded(buyer) && buyer != seller && proto_fee > 0 && hive_amt > 0 {
+                        Some((buyer, hive_amt.min(MAX_SINGLE_EVENT_HIVE_RAW)))
+                    } else {
+                        None
+                    }
+                }
+                "intent.filled" => {
+                    let solver = rec.actor.as_str();
+                    let seller = rec.details.get("seller").and_then(|v| v.as_str()).unwrap_or("");
+                    let token = rec.details.get("token").and_then(|v| v.as_str()).unwrap_or("");
+                    let proto_fee = rec
+                        .details
+                        .get("protocol_fee")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u128>().ok())
+                        .unwrap_or(0);
+                    let hive_amt = rec
+                        .details
+                        .get("hive_amount")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u128>().ok())
+                        .unwrap_or(0);
+                    if !is_excluded(seller)
+                        && seller != solver
+                        && token == "SWAP"
+                        && proto_fee > 0
+                        && hive_amt > 0
+                    {
+                        Some((seller, hive_amt.min(MAX_SINGLE_EVENT_HIVE_RAW)))
+                    } else {
+                        None
+                    }
+                }
+                "l1.swap" => {
+                    let acct = rec.actor.as_str();
+                    let fee_amt = rec
+                        .details
+                        .get("fee_amount")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u128>().ok())
+                        .unwrap_or(0);
+                    let fee_asset = rec.details.get("fee_asset").and_then(|v| v.as_str()).unwrap_or("");
+                    let sell_asset = rec.details.get("sell_asset").and_then(|v| v.as_str()).unwrap_or("");
+                    let sell_amt = rec
+                        .details
+                        .get("sell_amount")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u128>().ok())
+                        .unwrap_or(0);
+                    if !is_excluded(acct) && fee_amt > 0 && sell_asset == "HIVE" && fee_asset == "HIVE"
+                    {
+                        let verified = sell_amt
+                            .min(fee_amt.saturating_mul(1_000))
+                            .min(MAX_SINGLE_EVENT_HIVE_RAW);
+                        if verified > 0 {
+                            Some((acct, verified))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+
+            if let Some((acct, vol_raw)) = scored {
+                let entry = totals.entry(acct.to_string()).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(vol_raw);
+                entry.1 = entry.1.saturating_add(1);
+            }
+        }
+
+        let mut rows: Vec<UsageLeaderboardRow> = totals
+            .into_iter()
+            .map(|(account, (hive_volume_raw, swaps))| UsageLeaderboardRow {
+                account,
+                hive_volume_raw,
+                swaps,
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            b.hive_volume_raw
+                .cmp(&a.hive_volume_raw)
+                .then_with(|| b.swaps.cmp(&a.swaps))
+                .then_with(|| a.account.cmp(&b.account))
+        });
+        rows.truncate(cap);
+        Ok((from_block, synced_block, rows))
+    }
+
     pub fn list_recent_txs(
         &self,
         block_num: Option<u64>,

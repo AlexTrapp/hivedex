@@ -328,6 +328,15 @@ pub struct NodeStatusSnapshot {
     pub op_count: u64,
 }
 
+/// Deterministic on-chain trader usage aggregate derived from fee-backed swap events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageLeaderboardRow {
+    pub account: String,
+    /// Total fee-backed HIVE volume in raw milli-HIVE (`1_000` = `1.000 HIVE`).
+    pub hive_volume_raw: u128,
+    pub swaps: u64,
+}
+
 /// Non-consensus local node storage configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineConfig {
