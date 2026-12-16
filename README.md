@@ -28,23 +28,50 @@
 
 ```bash
 git clone https://github.com/CryptoGnome/hivedex.git && cd hivedex
-cp Caddyfile.example Caddyfile
-HIVEDEX_GENESIS_BLOCK=112549930 docker compose up -d --build
+cp Caddyfile.example Caddyfile   # replace :80 with your HTTPS domain (e.g. rpc.yourdomain.com)
+
+# Persist your node settings in .env so restarts/updates keep them
+cat <<'EOF' > .env
+HIVEDEX_GENESIS_BLOCK=112549930
+HIVEDEX_OPERATOR_ACCOUNT=youraccount   # required for node rewards (/v1/challenge)
+EOF
+
+docker compose up -d --build
 ```
 
 `112549930` (mainnet genesis) is also the default for `docker compose` and `hivedexd`; `HIVEDEX_GENESIS_BLOCK=0` is for local development only (it starts at the current LIB and will not match mainnet state).
 
-### Node operators: node rewards
+### Node operators: heartbeats & node rewards
 
-Set `HIVEDEX_OPERATOR_ACCOUNT` (or `--operator-account`) to the Hive account that broadcasts `node.announce` for your node, or the node will not earn node rewards:
+To qualify for the **10% verified-node reward share** (auto-deposited to your liquid `SWAP` wallet every ~4h), a node needs:
+1. **`HIVEDEX_OPERATOR_ACCOUNT=youraccount` in `.env`** (matching the Hive account that broadcasts `node.announce` on [hive-swap.com/nodes](https://www.hive-swap.com/nodes)). Without it, `/v1/challenge` returns `NO_OPERATOR` and the node cannot earn rewards.
+2. **At least `100 SWAP` staked** (`effective_stake >= 100 SWAP`; rewards are weighted by staked `SWAP`).
+3. **A verified `node.heartbeat` at least once every 24h** — choose either **automatic** (recommended) or **manual**:
+
+**Option A — Automatic 6-hour heartbeats inside `hivedexd` (v0.4.6+, recommended):**
+`hivedexd` runs keyless by default. To enable hands-free heartbeats, store your account's **Posting-only** WIF private key in a `0400` file and point `.env` at it (Active and Owner keys are automatically rejected at startup):
 
 ```bash
-HIVEDEX_OPERATOR_ACCOUNT=youraccount docker compose up -d
+mkdir -p secrets && chmod 700 secrets
+printf '%s\n' 'YOUR_POSTING_ONLY_WIF' > secrets/posting_key && chmod 400 secrets/posting_key
+echo 'HIVEDEX_POSTING_KEY_FILE=/run/secrets/posting_key' >> .env
+docker compose up -d --build hivedexd
+docker logs --tail 25 hivedexd   # look for "verified posting-only authority" + "broadcasted automatic node.heartbeat"
 ```
 
-To automate the 24h `node.heartbeat` directly inside `hivedexd` (opt-in; keyless by default), put your account's **Posting-only** WIF key in a `0400` file under `./secrets/posting_key` and set `HIVEDEX_POSTING_KEY_FILE=/run/secrets/posting_key`. At startup, `hivedexd` checks Hive L1 `get_accounts` and refuses to start if the key has Active or Owner authority; when synced, it broadcasts `node.heartbeat` automatically every 7,200 blocks (~6h).
+**Option B — 100% keyless node (manual heartbeat):**
+Leave `HIVEDEX_POSTING_KEY_FILE` unset and click **Send Heartbeat** on [hive-swap.com/nodes](https://www.hive-swap.com/nodes) once every 24h using Keychain (Posting key).
 
-The reward bot sends each announced node a proof-of-indexing challenge: `GET /v1/challenge?operator=<account>&nonce=<64 hex>&block=<checkpoint>`. The answer is a hash of the operator, a fresh random nonce, the checkpoint block and a private digest that a node only has if it computed that checkpoint from the full state itself; the digest is never served. Your public port answers only for your own `HIVEDEX_OPERATOR_ACCOUNT` (403 otherwise), so a proxy cannot borrow another node's answers. `GET /v1/challenge/checkpoints` lists the checkpoints (every 1,000 blocks, last 3 kept) your node can answer for; after restarting from an older database it has none until the next checkpoint. A bot that checks nodes must point `HIVEDEX_RPC_URL` at its own node's internal listener (`HIVEDEX_INTERNAL_BIND`), which answers for any operator, and automatically pauses node rewards if a quorum of staked peers disagrees with the local node's `state_root`.
+**Verify your node is reward-ready** (check live status at [hive-swap.com/nodes/rewards](https://www.hive-swap.com/nodes/rewards)):
+
+```bash
+curl -s https://rpc.yourdomain.com/health
+curl -s "https://rpc.yourdomain.com/v1/challenge/checkpoints"
+# Replace BLOCK with one of the checkpoints above — should return "ok":true (not NO_OPERATOR):
+curl -s "https://rpc.yourdomain.com/v1/challenge?operator=youraccount&nonce=0000000000000000000000000000000000000000000000000000000000000000&block=BLOCK"
+```
+
+How proof-of-indexing works: each reward round the buyback bot sends a fresh random nonce to `GET /v1/challenge?operator=<account>&nonce=<64 hex>&block=<checkpoint>`. The answer hashes the operator, nonce, checkpoint block, and a private full-state digest that is never served. Your public port answers only for your own `HIVEDEX_OPERATOR_ACCOUNT` (403 otherwise), so a proxy cannot borrow another node's answers. A bot that checks nodes must point `HIVEDEX_RPC_URL` at its own node's internal listener (`HIVEDEX_INTERNAL_BIND`), which answers for any operator, and automatically pauses node rewards if a quorum of staked peers disagrees with the local node's `state_root`.
 
 ### Operational security & upgrades
 
