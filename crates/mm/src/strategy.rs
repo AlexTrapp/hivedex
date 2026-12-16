@@ -86,17 +86,22 @@ pub fn compute_realized_vol_bps(candle_closes: &[f64]) -> f64 {
     (med * 10_000.0).min(5_000.0)
 }
 
-/// Manipulation-resistant market price anchor for thin/nascent tokens.
+/// Manipulation-resistant, recency-weighted market price anchor for thin/nascent tokens.
 ///
 /// - Requires at least `0.500 HIVE` cumulative volume and `>= 2` trades across recent candles
 ///   (cold-start markets with 0 trades remain safely anchored at `current_fair.max(floor_price)`).
-/// - Clamps VWAP to `[0.5x, 1.5x]` of the median traded candle close to resist single-candle spikes.
+/// - Applies a 4-hour exponential time-decay half-life (4,800 Hive blocks) so fresh sustained
+///   price discovery outweighs 20-hour-old prints while quiet markets keep their relative weights.
+/// - Clamps the time-decayed VWAP to `[0.5x, 1.5x]` of the time-decayed candle median (each hour
+///   gets at most 1 time-weight regardless of wash volume), blocking single-candle spoof prints.
 /// - Rate-limits each adjustment to `±5%` and enforces both `floor_price` and a hard solvency
 ///   ceiling (`remaining_hive_budget / circulating_supply`) so wash-trading cannot drain the bot.
+#[allow(clippy::too_many_arguments)]
 pub fn blend_fair_with_market_candles(
     current_fair: f64,
     floor_price: f64,
     candles: &[CandleRecord],
+    ref_block: u64,
     remaining_hive_budget_raw: u128,
     circulating_supply_raw: u128,
     token_precision: u8,
@@ -104,25 +109,47 @@ pub fn blend_fair_with_market_candles(
 ) -> f64 {
     const MIN_ANCHOR_VOLUME_HIVE_RAW: u128 = 500; // 0.500 HIVE
     const MIN_ANCHOR_TRADES: u64 = 2;
+    const HALF_LIFE_BLOCKS: f64 = 4_800.0; // 4 hours at 3s/block
 
     let floor = floor_price.max(1e-9);
     let base = current_fair.max(floor);
 
+    let max_candle_block = candles
+        .iter()
+        .filter(|c| c.close.is_finite() && c.close > 0.0 && c.volume_hive > 0 && c.trades > 0)
+        .map(|c| c.bucket_block)
+        .max()
+        .unwrap_or(0);
+    let anchor_ref_block = ref_block.max(max_candle_block);
+
     let mut total_vol: u128 = 0;
     let mut total_trades: u64 = 0;
+    let mut total_vol_w: f64 = 0.0;
     let mut weighted_sum: f64 = 0.0;
-    let mut closes: Vec<f64> = Vec::new();
+    let mut total_time_w: f64 = 0.0;
+    let mut time_weighted_closes: Vec<(f64, f64)> = Vec::new();
 
     for c in candles {
         if c.close.is_finite() && c.close > 0.0 && c.volume_hive > 0 && c.trades > 0 {
+            let age_blocks = anchor_ref_block.saturating_sub(c.bucket_block) as f64;
+            let time_decay = 0.5_f64.powf(age_blocks / HALF_LIFE_BLOCKS).max(1e-4);
+            let vol_w = (c.volume_hive as f64) * time_decay;
+
             total_vol = total_vol.saturating_add(c.volume_hive);
             total_trades = total_trades.saturating_add(c.trades);
-            weighted_sum += c.close * (c.volume_hive as f64);
-            closes.push(c.close);
+            total_vol_w += vol_w;
+            weighted_sum += c.close * vol_w;
+            total_time_w += time_decay;
+            time_weighted_closes.push((c.close, time_decay));
         }
     }
 
-    if total_vol < MIN_ANCHOR_VOLUME_HIVE_RAW || total_trades < MIN_ANCHOR_TRADES || closes.is_empty() {
+    if total_vol < MIN_ANCHOR_VOLUME_HIVE_RAW
+        || total_trades < MIN_ANCHOR_TRADES
+        || total_vol_w <= 0.0
+        || total_time_w <= 0.0
+        || time_weighted_closes.is_empty()
+    {
         return if max_price_hive > 0.0 {
             base.min(max_price_hive).max(floor)
         } else {
@@ -130,9 +157,18 @@ pub fn blend_fair_with_market_candles(
         };
     }
 
-    let vwap = weighted_sum / (total_vol as f64);
-    closes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    let median = closes[closes.len() / 2];
+    let vwap = weighted_sum / total_vol_w;
+    time_weighted_closes.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+    let half_time_w = total_time_w * 0.5;
+    let mut acc_time_w = 0.0;
+    let mut median = time_weighted_closes[time_weighted_closes.len() / 2].0;
+    for &(price, tw) in &time_weighted_closes {
+        acc_time_w += tw;
+        if acc_time_w >= half_time_w {
+            median = price;
+            break;
+        }
+    }
     let anchor = vwap.clamp(median * 0.5, median * 1.5);
 
     let alpha = if anchor > base { 0.15 } else { 0.08 };
@@ -966,8 +1002,8 @@ mod tests {
         assert_eq!(compute_realized_vol_bps(&[0.0002, 0.00028]), 0.0);
         assert!(compute_realized_vol_bps(&[0.0002, 0.0002, 0.0003, 0.0003]) < 50.0);
 
-        let mk = |close: f64, volume_hive: u128, trades: u64| CandleRecord {
-            bucket_block: 1,
+        let mk_at = |bucket_block: u64, close: f64, volume_hive: u128, trades: u64| CandleRecord {
+            bucket_block,
             timestamp: String::new(),
             open: close,
             high: close,
@@ -977,11 +1013,13 @@ mod tests {
             volume_hive,
             trades,
         };
+        let mk = |close: f64, volume_hive: u128, trades: u64| mk_at(100_000, close, volume_hive, trades);
         // Cold start (< 0.5 HIVE volume) keeps fair at floor.
         let p_cold = blend_fair_with_market_candles(
             0.0002,
             0.0002,
             &[mk(0.001, 100, 1)],
+            100_000,
             500_000,
             2_700_000_000_000,
             8,
@@ -994,6 +1032,7 @@ mod tests {
             0.0002,
             0.0002,
             &[mk(0.00026, 800, 5), mk(0.00028, 800, 6)],
+            100_000,
             1_000_000,
             2_700_000_000_000,
             8,
@@ -1001,12 +1040,56 @@ mod tests {
         );
         assert!(p_rally > 0.0002 && p_rally <= 0.0002 * 1.05 + 1e-12);
 
+        // Time-decay: recent hours outweigh 20h-old volume so genuine repricing tracks faster,
+        // while a single huge 100x spoof candle is still clamped by the multi-hour time median.
+        let ref_blk = 112_582_300_u64;
+        let recent_rally = vec![
+            mk_at(ref_blk - 24_000, 0.00020, 1_000, 5), // 20h ago (decayed ~0.03x)
+            mk_at(ref_blk - 3_600, 0.00030, 300, 2),    // 3h ago
+            mk_at(ref_blk - 1_200, 0.00036, 300, 2),    // 1h ago
+            mk_at(ref_blk - 100, 0.00042, 300, 2),      // fresh
+        ];
+        let mut fair_decayed = 0.00020;
+        for _ in 0..40 {
+            fair_decayed = blend_fair_with_market_candles(
+                fair_decayed,
+                0.00019,
+                &recent_rally,
+                ref_blk,
+                1_000_000,
+                2_700_000_000_000,
+                8,
+                0.0,
+            );
+        }
+        assert!(fair_decayed > 0.00033 && fair_decayed < 0.00043);
+
+        // Single-candle 100x wash trade (50 HIVE in 1h) cannot hijack the time-decayed median.
+        let mut spoofed = recent_rally.clone();
+        spoofed.push(mk_at(ref_blk, 0.025, 50_000, 2));
+        let mut fair_spoofed = 0.00030;
+        for _ in 0..40 {
+            fair_spoofed = blend_fair_with_market_candles(
+                fair_spoofed,
+                0.00019,
+                &spoofed,
+                ref_blk,
+                1_000_000,
+                2_700_000_000_000,
+                8,
+                0.0,
+            );
+        }
+        // Must stay clamped to <= 1.5x the multi-hour median (~0.00042 * 1.5 = 0.00063), nowhere near 0.025.
+        assert!(fair_spoofed <= 0.00065);
+
         // Solvency cap protects budget when circulating supply is large (10M supply vs 1000 HIVE => max 0.0001).
         let p_capped = blend_fair_with_market_candles(
             0.00005,
             0.00005,
             &[mk(0.01, 5_000, 10), mk(0.01, 5_000, 10)],
-            1_000_000,            // 1,000 HIVE
+            100_000,
+            1_000_000,             // 1,000 HIVE
             1_000_000_000_000_000, // 10,000,000 tokens
             8,
             0.0,

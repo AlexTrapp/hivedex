@@ -1794,7 +1794,7 @@ async fn reconcile_ask_ladder(
     head_block: u64,
     my_open_orders: &[OrderRecord],
 ) -> Result<()> {
-    if !cfg.post_ask_ladder || st.dry_run || plan.ask_rungs.is_empty() {
+    if !cfg.post_ask_ladder || st.dry_run || (plan.ask_rungs.is_empty() && my_open_orders.is_empty()) {
         return Ok(());
     }
     let Some(key) = st.active_key.as_ref() else {
@@ -2759,6 +2759,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 prev_fair,
                 price_floor,
                 &hourly_candles,
+                status.synced_block,
                 rem_budget,
                 circ_supply_raw,
                 prec,
