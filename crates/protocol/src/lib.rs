@@ -261,4 +261,100 @@ mod tests {
             assert!(parse_custom_json(&cj).unwrap().is_some());
         }
     }
+
+    #[test]
+    fn batch_token_ops_parsing_and_limits() {
+        let active = |json: String| CustomJsonOp {
+            id: PROTOCOL_ID.into(),
+            required_auths: vec!["alice".into()],
+            required_posting_auths: vec![],
+            json,
+        };
+
+        // Valid transfer_many and issue_many with duplicate recipients + memo.
+        let parsed = parse_custom_json(&active(
+            r#"{"op":"token.transfer_many","symbol":"PIZZA","recipients":[["bob","100"],["carol","250"],["bob","50"]],"memo":"daily rewards"}"#.into(),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            parsed.op,
+            ProtocolOp::TokenTransferMany {
+                symbol: Symbol::parse("PIZZA").unwrap(),
+                recipients: vec![
+                    BatchRecipient { to: AccountName::parse("bob").unwrap(), amount: 100 },
+                    BatchRecipient { to: AccountName::parse("carol").unwrap(), amount: 250 },
+                    BatchRecipient { to: AccountName::parse("bob").unwrap(), amount: 50 },
+                ],
+                memo: Some("daily rewards".into()),
+            }
+        );
+
+        let issued = parse_custom_json(&active(
+            r#"{"op":"token.issue_many","symbol":"PIZZA","recipients":[["bob","500"]]}"#.into(),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            issued.op,
+            ProtocolOp::TokenIssueMany {
+                symbol: Symbol::parse("PIZZA").unwrap(),
+                recipients: vec![BatchRecipient { to: AccountName::parse("bob").unwrap(), amount: 500 }],
+                memo: None,
+            }
+        );
+
+        // Posting auth must be rejected for both batch ops.
+        for op in ["token.transfer_many", "token.issue_many"] {
+            let cj = CustomJsonOp {
+                id: PROTOCOL_ID.into(),
+                required_auths: vec![],
+                required_posting_auths: vec!["alice".into()],
+                json: format!(r#"{{"op":"{op}","symbol":"PIZZA","recipients":[["bob","10"]]}}"#),
+            };
+            assert!(parse_custom_json(&cj).is_err(), "{op} must reject posting auth");
+        }
+
+        // Empty list, non-canonical amount, numeric amount, bad account, and oversized memo rejected.
+        for bad in [
+            r#"{"op":"token.transfer_many","symbol":"PIZZA","recipients":[]}"#.to_string(),
+            r#"{"op":"token.issue_many","symbol":"PIZZA","recipients":[]}"#.to_string(),
+            r#"{"op":"token.transfer_many","symbol":"PIZZA","recipients":[["bob","010"]]}"#.to_string(),
+            r#"{"op":"token.transfer_many","symbol":"PIZZA","recipients":[["bob","+10"]]}"#.to_string(),
+            r#"{"op":"token.transfer_many","symbol":"PIZZA","recipients":[["bob",10]]}"#.to_string(),
+            r#"{"op":"token.transfer_many","symbol":"PIZZA","recipients":[["BadAcct","10"]]}"#.to_string(),
+            r#"{"op":"token.transfer_many","symbol":"PIZZA","recipients":[["bob","10","extra"]]}"#.to_string(),
+            format!(
+                r#"{{"op":"token.transfer_many","symbol":"PIZZA","recipients":[["bob","10"]],"memo":"{}"}}"#,
+                "x".repeat(MAX_MEMO_BYTES + 1)
+            ),
+        ] {
+            assert!(parse_custom_json(&active(bad.clone())).is_err(), "expected err for {bad}");
+        }
+
+        // Exactly MAX_BATCH_RECIPIENTS (200) parses cleanly and stays under 8,192 bytes.
+        let mk_list = |n: usize| {
+            let entries: Vec<String> = (0..n)
+                .map(|i| format!(r#"["user{i:03}","1000"]"#))
+                .collect();
+            format!(
+                r#"{{"op":"token.transfer_many","symbol":"PIZZA","recipients":[{}]}}"#,
+                entries.join(",")
+            )
+        };
+        let max_json = mk_list(MAX_BATCH_RECIPIENTS);
+        assert!(max_json.len() <= MAX_PAYLOAD_BYTES, "200 recipients should fit in 8192 bytes");
+        let ok_200 = parse_custom_json(&active(max_json)).unwrap().unwrap();
+        match ok_200.op {
+            ProtocolOp::TokenTransferMany { recipients, .. } => {
+                assert_eq!(recipients.len(), MAX_BATCH_RECIPIENTS);
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
+
+        // MAX_BATCH_RECIPIENTS + 1 (201) is rejected even though it fits under 8,192 bytes.
+        let over_cap = mk_list(MAX_BATCH_RECIPIENTS + 1);
+        assert!(over_cap.len() <= MAX_PAYLOAD_BYTES);
+        assert!(parse_custom_json(&active(over_cap)).is_err());
+    }
 }

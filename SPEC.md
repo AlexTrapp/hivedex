@@ -28,7 +28,7 @@ This document describes what `crates/protocol` and `crates/engine` implement. If
 - **Hive L1 assets:** `HIVE` has precision `3` (`1.000 HIVE` = `1_000` raw units).
 - **Hive account names:** 3–16 lowercase chars (`a-z`, `0-9`, `-`, `.`, no `--`) matching Hive L1 account rules.
 - **Token metadata:** `name <= 64B`, `description <= 280B` (neither may contain control characters or Unicode bidi overrides), `icon_url <= 256B` (`https://` or `ipfs://`), `website <= 256B` (`https://`), `metadata_uri <= 256B` (`https://` or `ipfs://`). From block `112,553,450`, `token.create` and `token.set_meta` also reject a `name` containing an invisible format character (Unicode category `Cf`, e.g. `U+200B..U+200F`, `U+2060..U+2064`, `U+FEFF`, plus the Hangul filler letters) or made only of combining marks (and whitespace).
-- **Optional L2 memos** (`token.issue`, `token.transfer`, `token.burn`, `token.distribute_stakers`): `<= 256B`, no control or bidi characters.
+- **Optional L2 memos** (`token.issue`, `token.issue_many`, `token.transfer`, `token.transfer_many`, `token.burn`, `token.distribute_stakers`): `<= 256B`, no control or bidi characters.
 
 ## 3. Operations & Native L1 Triggers
 
@@ -36,9 +36,11 @@ This document describes what `crates/protocol` and `crates/engine` implement. If
 - **Symbol Reservation (L1 `transfer`):** Send `>= 50.000 HIVE` (`50_000` raw) to `@hive-swap.com` with memo `hivedex:reserve:<SYMBOL>`. Reserves `<SYMBOL>` for `from` for `1_000` blocks. Rejected while the symbol exists or another reservation is still active. Reservation and `token.create` can be batched in one atomic Hive L1 transaction.
 - **`token.create`:** Consumes the sender's active reservation. Immutable fields: `precision`, `max_supply`, `mintable`, optional `initial_supply` (minted to the creator; must be `> 0` if `!mintable` and there is no `hp_launch`), optional `unstake_cooldown_blocks` (`0` = staking disabled, or `1_200..=806_400`), optional `metadata`, optional `hp_launch` (§3.2).
 - **`token.issue`:** Issuer mints `amount > 0` to `to != @null` while `mintable` and `supply + amount <= max_supply`.
+- **`token.issue_many`:** (Active from `BATCH_TOKEN_OPS_ACTIVATION_BLOCK`.) Issuer atomically mints `1..=200` compact `[to, amount]` recipient entries (`amount > 0`, `to != @null`) while `mintable` and `supply + total <= max_supply`. Duplicate recipients are allowed and summed; emits one summary `token.issued_many` event (`symbol`, `total_amount`, `count`, `recipients`, `memo`).
 - **`token.renounce_mint`:** Issuer irreversibly sets `mintable = false`.
 - **`token.transfer_issuer`:** Issuer hands the role to `new_issuer`; `@null` also sets `mintable = false` and freezes metadata.
 - **`token.transfer`:** Moves `amount > 0` from `sender` to `to` (`to != sender`, `to != @null`).
+- **`token.transfer_many`:** (Active from `BATCH_TOKEN_OPS_ACTIVATION_BLOCK`.) Atomically moves `1..=200` compact `[to, amount]` recipient entries (`amount > 0`, `to != sender`, `to != @null`) from `sender` when balance `>= total`. Duplicate recipients are allowed and summed; emits one summary `token.transferred_many` event (`symbol`, `total_amount`, `count`, `recipients`, `memo`).
 - **`token.burn`:** Burns `amount > 0` from `sender` and reduces `supply`.
 - **`token.set_meta`:** Issuer replaces `metadata`, at most once per `100` blocks.
 - **Staking & delegation** (only when `unstake_cooldown_blocks > 0`, zero protocol inflation):
@@ -96,3 +98,4 @@ This document describes what `crates/protocol` and `crates/engine` implement. If
 | `112,550,500` | `HP_DELEGATEE_SELF_ENFORCE_BLOCK` | HP launch `delegatee` must be the token creator. |
 | `112,553,450` | `SECURITY_V2_ACTIVATION_BLOCK` | Inclusive claim/intent fill expiry; overpaid and late order fills; canonical memo numbers; invisible/combining-only token names rejected; finished HP launches pruned from the delegatee index; checkpoint covers id counters and index tables. |
 | `112,554,200` | `UNIFIED_MIN_TRADE_ACTIVATION_BLOCK` | Standing sell orders (`order.create` `want_hive` and default/min `min_fill_hive`) lowered from `1.000 HIVE` to `0.100 HIVE` (matching `intent.sell`); minimum claim-lock fee floor lowered from `0.010 HIVE` to `0.001 HIVE` (keeping `0.10%` unchanged for >= 10 HIVE claims). |
+| `TBD (999,999,999)` | `BATCH_TOKEN_OPS_ACTIVATION_BLOCK` | Atomic batch ops `token.transfer_many` and `token.issue_many` (`1..=200` compact `[to, amount]` recipients per `custom_json`, duplicate recipients summed, single expandable summary event). Set to LIB + >= 86,400 blocks before tagging `v0.5.0`. |

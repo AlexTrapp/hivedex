@@ -135,6 +135,18 @@ fn sdk_ts_golden_ops_parse_with_intended_meaning() {
                 memo: Some("welcome".into()),
             },
         ),
+        (
+            "token_issue_many",
+            "alice",
+            ProtocolOp::TokenIssueMany {
+                symbol: sym("PIZZA"),
+                recipients: vec![
+                    BatchRecipient { to: acct("bob"), amount: 1_000 },
+                    BatchRecipient { to: acct("carol"), amount: 2_500 },
+                ],
+                memo: Some("airdrop".into()),
+            },
+        ),
         ("token_renounce_mint", "alice", ProtocolOp::TokenRenounceMint { symbol: sym("PIZZA") }),
         (
             "token_transfer_issuer",
@@ -180,6 +192,18 @@ fn sdk_ts_golden_ops_parse_with_intended_meaning() {
                 to: acct("bob"),
                 amount: 500,
                 memo: Some("gift".into()),
+            },
+        ),
+        (
+            "token_transfer_many",
+            "alice",
+            ProtocolOp::TokenTransferMany {
+                symbol: sym("PIZZA"),
+                recipients: vec![
+                    BatchRecipient { to: acct("bob"), amount: 500 },
+                    BatchRecipient { to: acct("carol"), amount: 750 },
+                ],
+                memo: Some("rewards".into()),
             },
         ),
         (
