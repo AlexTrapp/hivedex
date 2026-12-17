@@ -1761,6 +1761,7 @@ impl Engine {
                                     parsed.op,
                                     ProtocolOp::TokenIssueMany { .. }
                                         | ProtocolOp::TokenTransferMany { .. }
+                                        | ProtocolOp::TokenStakeMany { .. }
                                 )
                             {
                                 continue;
@@ -1815,7 +1816,8 @@ impl Engine {
                                     }
                                     match &parsed.op {
                                         ProtocolOp::TokenIssueMany { recipients, .. }
-                                        | ProtocolOp::TokenTransferMany { recipients, .. } => {
+                                        | ProtocolOp::TokenTransferMany { recipients, .. }
+                                        | ProtocolOp::TokenStakeMany { recipients, .. } => {
                                             for r in recipients {
                                                 block_accounts.insert(r.to.as_str().to_string());
                                             }
@@ -3357,6 +3359,74 @@ fn execute_protocol_op(
                     "symbol": symbol.as_str(),
                     "to": target,
                     "amount": amount.to_string(),
+                }),
+            ));
+        }
+
+        ProtocolOp::TokenStakeMany {
+            symbol,
+            recipients,
+            memo,
+        } => {
+            if block_num < BATCH_TOKEN_OPS_ACTIVATION_BLOCK {
+                return Err(EngineError::Rejected(
+                    "batch token ops not active yet".into(),
+                ));
+            }
+            if recipients.is_empty() || recipients.len() > MAX_BATCH_RECIPIENTS {
+                return Err(EngineError::Rejected(
+                    "recipients must contain 1..=200 entries".into(),
+                ));
+            }
+            let mut tok = read_token_w(w, symbol.as_str())?
+                .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
+            if tok.unstake_cooldown_blocks == 0 {
+                return Err(EngineError::Rejected("staking is disabled for this token".into()));
+            }
+            let mut total: u128 = 0;
+            for entry in recipients {
+                if entry.amount == 0 {
+                    return Err(EngineError::Rejected("amount must be > 0".into()));
+                }
+                if entry.to.as_str() == NULL_ACCOUNT {
+                    return Err(EngineError::Rejected("cannot stake to @null".into()));
+                }
+                total = total
+                    .checked_add(entry.amount)
+                    .ok_or(ProtocolError::Overflow)?;
+            }
+            let bal = staged_balance(w, &m, sender, symbol.as_str())?;
+            if bal < total {
+                return Err(EngineError::Rejected("insufficient liquid balance".into()));
+            }
+            m.balances
+                .insert(balance_key(sender, symbol.as_str()), bal - total);
+            let mut ev_recipients = Vec::with_capacity(recipients.len());
+            for entry in recipients {
+                let target = entry.to.as_str();
+                adjust_owned_stake_for_rewards(w, &mut m, &mut tok, target, entry.amount, 0)?;
+                let cur_stk = staged_staked(w, &m, target, symbol.as_str())?;
+                let new_stk = cur_stk
+                    .checked_add(entry.amount)
+                    .ok_or(ProtocolError::Overflow)?;
+                m.staked_balances
+                    .insert(balance_key(target, symbol.as_str()), new_stk);
+                sync_staker_index(w, &mut m, target, symbol.as_str())?;
+                ev_recipients.push(serde_json::json!([
+                    target,
+                    entry.amount.to_string(),
+                ]));
+            }
+            m.tokens.insert(symbol.as_str().to_string(), tok);
+            m.events.push((
+                "token.staked_many".into(),
+                sender.to_string(),
+                serde_json::json!({
+                    "symbol": symbol.as_str(),
+                    "total_amount": total.to_string(),
+                    "count": recipients.len(),
+                    "recipients": ev_recipients,
+                    "memo": memo,
                 }),
             ));
         }
@@ -5265,6 +5335,7 @@ fn op_kind_name(op: &ProtocolOp) -> &'static str {
         ProtocolOp::TokenBurn { .. } => "token.burn",
         ProtocolOp::TokenSetMeta { .. } => "token.set_meta",
         ProtocolOp::TokenStake { .. } => "token.stake",
+        ProtocolOp::TokenStakeMany { .. } => "token.stake_many",
         ProtocolOp::TokenUnstake { .. } => "token.unstake",
         ProtocolOp::TokenCancelUnstake { .. } => "token.cancel_unstake",
         ProtocolOp::TokenDelegate { .. } => "token.delegate",

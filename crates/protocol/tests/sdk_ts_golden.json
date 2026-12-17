@@ -151,6 +151,17 @@
       "json": "{\"op\":\"token.transfer_many\",\"symbol\":\"PIZZA\",\"recipients\":[[\"bob\",\"500\"],[\"carol\",\"750\"]],\"memo\":\"rewards\"}"
     }
   ],
+  "token_stake_many": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "alice"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"token.stake_many\",\"symbol\":\"PIZZA\",\"recipients\":[[\"bob\",\"500\"],[\"carol\",\"750\"]],\"memo\":\"migration stake\"}"
+    }
+  ],
   "token_burn": [
     "custom_json",
     {

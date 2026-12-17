@@ -304,8 +304,25 @@ mod tests {
             }
         );
 
-        // Posting auth must be rejected for both batch ops.
-        for op in ["token.transfer_many", "token.issue_many"] {
+        let staked_many = parse_custom_json(&active(
+            r#"{"op":"token.stake_many","symbol":"PIZZA","recipients":[["bob","300"],["alice","100"]],"memo":"mig stake"}"#.into(),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            staked_many.op,
+            ProtocolOp::TokenStakeMany {
+                symbol: Symbol::parse("PIZZA").unwrap(),
+                recipients: vec![
+                    BatchRecipient { to: AccountName::parse("bob").unwrap(), amount: 300 },
+                    BatchRecipient { to: AccountName::parse("alice").unwrap(), amount: 100 },
+                ],
+                memo: Some("mig stake".into()),
+            }
+        );
+
+        // Posting auth must be rejected for all three batch ops.
+        for op in ["token.transfer_many", "token.issue_many", "token.stake_many"] {
             let cj = CustomJsonOp {
                 id: PROTOCOL_ID.into(),
                 required_auths: vec![],
@@ -319,6 +336,7 @@ mod tests {
         for bad in [
             r#"{"op":"token.transfer_many","symbol":"PIZZA","recipients":[]}"#.to_string(),
             r#"{"op":"token.issue_many","symbol":"PIZZA","recipients":[]}"#.to_string(),
+            r#"{"op":"token.stake_many","symbol":"PIZZA","recipients":[]}"#.to_string(),
             r#"{"op":"token.transfer_many","symbol":"PIZZA","recipients":[["bob","010"]]}"#.to_string(),
             r#"{"op":"token.transfer_many","symbol":"PIZZA","recipients":[["bob","+10"]]}"#.to_string(),
             r#"{"op":"token.transfer_many","symbol":"PIZZA","recipients":[["bob",10]]}"#.to_string(),

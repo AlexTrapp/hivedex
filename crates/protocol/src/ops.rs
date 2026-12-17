@@ -170,6 +170,15 @@ pub enum ProtocolOp {
         #[serde(default)]
         to: Option<AccountName>,
     },
+    /// Batch-stake liquid tokens to `1..=MAX_BATCH_RECIPIENTS` recipients atomically (Active authority only;
+    /// active from `BATCH_TOKEN_OPS_ACTIVATION_BLOCK`). Duplicate recipients are allowed and summed.
+    #[serde(rename = "token.stake_many")]
+    TokenStakeMany {
+        symbol: Symbol,
+        recipients: Vec<BatchRecipient>,
+        #[serde(default)]
+        memo: Option<String>,
+    },
     /// Begin cooldown unstaking from owned staked balance back to liquid balance.
     #[serde(rename = "token.unstake")]
     TokenUnstake {
@@ -329,6 +338,9 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
             recipients, memo, ..
         }
         | ProtocolOp::TokenTransferMany {
+            recipients, memo, ..
+        }
+        | ProtocolOp::TokenStakeMany {
             recipients, memo, ..
         } => {
             if recipients.is_empty() || recipients.len() > MAX_BATCH_RECIPIENTS {

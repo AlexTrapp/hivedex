@@ -26,10 +26,10 @@ pub const UNIFIED_MIN_TRADE_ACTIVATION_BLOCK: u64 = 112_554_200;
 /// metadata URLs/descriptions reject invisible Unicode format (`Cf`) characters.
 pub const SECURITY_V3_ACTIVATION_BLOCK: u64 = 112_604_500;
 
-/// BATCH_TOKEN_OPS consensus upgrade height. Blocks below this ignore `token.transfer_many` and
-/// `token.issue_many` identically to prior releases; from this block on, both batch ops execute
-/// atomically for up to `MAX_BATCH_RECIPIENTS` recipients per `custom_json`.
-pub const BATCH_TOKEN_OPS_ACTIVATION_BLOCK: u64 = 112_680_000;
+/// BATCH_TOKEN_OPS consensus upgrade height. Blocks below this ignore `token.transfer_many`,
+/// `token.issue_many`, and `token.stake_many` identically to prior releases; from this block on,
+/// all three batch ops execute atomically for up to `MAX_BATCH_RECIPIENTS` recipients per `custom_json`.
+pub const BATCH_TOKEN_OPS_ACTIVATION_BLOCK: u64 = 112_606_500;
 
 /// Hive's native burn account.
 pub const NULL_ACCOUNT: &str = "null";

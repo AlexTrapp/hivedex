@@ -917,7 +917,8 @@ mod tests {
                     l1_hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:DROP"),
                     cj("alice", serde_json::json!({
                         "op": "token.create", "symbol": "DROP", "precision": 3,
-                        "max_supply": "1000000", "initial_supply": "10000", "mintable": true
+                        "max_supply": "1000000", "initial_supply": "10000", "mintable": true,
+                        "unstake_cooldown_blocks": 1200
                     })),
                 ],
             }],
@@ -937,7 +938,8 @@ mod tests {
                         l1_hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:DROP"),
                         cj("alice", serde_json::json!({
                             "op": "token.create", "symbol": "DROP", "precision": 3,
-                            "max_supply": "1000000", "initial_supply": "10000", "mintable": true
+                            "max_supply": "1000000", "initial_supply": "10000", "mintable": true,
+                            "unstake_cooldown_blocks": 1200
                         })),
                     ],
                 }],
@@ -955,6 +957,10 @@ mod tests {
                         })),
                         cj("alice", serde_json::json!({
                             "op": "token.transfer_many", "symbol": "DROP",
+                            "recipients": [["bob", "100"], ["carol", "200"]]
+                        })),
+                        cj("alice", serde_json::json!({
+                            "op": "token.stake_many", "symbol": "DROP",
                             "recipients": [["bob", "100"], ["carol", "200"]]
                         })),
                     ],
@@ -987,21 +993,30 @@ mod tests {
                             "recipients": [["dave", "1000"], ["erin", "2500"], ["dave", "500"]],
                             "memo": "payout 1"
                         })),
+                        cj("alice", serde_json::json!({
+                            "op": "token.stake_many", "symbol": "DROP",
+                            "recipients": [["bob", "300"], ["frank", "400"], ["bob", "200"], ["alice", "100"]],
+                            "memo": "mig stake 1"
+                        })),
                     ],
                 }],
             ))
             .unwrap();
-        assert_eq!(act_summary.ops_applied, 2);
-        for acct in ["alice", "bob", "carol", "dave", "erin"] {
+        assert_eq!(act_summary.ops_applied, 3);
+        for acct in ["alice", "bob", "carol", "dave", "erin", "frank"] {
             assert!(act_summary.accounts.contains(&acct.to_string()), "missing {acct} in summary.accounts");
         }
         let tok = e.get_token("DROP").unwrap().unwrap();
         assert_eq!(tok.supply, 11_000);
-        assert_eq!(e.get_balance("alice", "DROP").unwrap(), 6_000);
+        assert_eq!(tok.stake_rewards.total_owned_stake, 1_000);
+        assert_eq!(e.get_balance("alice", "DROP").unwrap(), 5_000);
         assert_eq!(e.get_balance("bob", "DROP").unwrap(), 700);
         assert_eq!(e.get_balance("carol", "DROP").unwrap(), 300);
         assert_eq!(e.get_balance("dave", "DROP").unwrap(), 1_500);
         assert_eq!(e.get_balance("erin", "DROP").unwrap(), 2_500);
+        assert_eq!(e.list_account_staked("bob").unwrap().get("DROP").copied().unwrap_or(0), 500);
+        assert_eq!(e.list_account_staked("frank").unwrap().get("DROP").copied().unwrap_or(0), 400);
+        assert_eq!(e.list_account_staked("alice").unwrap().get("DROP").copied().unwrap_or(0), 100);
 
         // Compact summary events contain total_amount, count, recipients, memo.
         let evs = e.list_events_filtered(Some("alice"), Some(BATCH_TOKEN_OPS_ACTIVATION_BLOCK), None, None, 20).unwrap();
@@ -1018,6 +1033,13 @@ mod tests {
         assert_eq!(xfer_ev.details["count"], 3);
         assert_eq!(xfer_ev.details["memo"], "payout 1");
         assert_eq!(xfer_ev.details["recipients"].as_array().unwrap().len(), 3);
+
+        let stake_ev = evs.iter().find(|ev| ev.kind == "token.staked_many").unwrap();
+        assert_eq!(stake_ev.details["symbol"], "DROP");
+        assert_eq!(stake_ev.details["total_amount"], "1000");
+        assert_eq!(stake_ev.details["count"], 4);
+        assert_eq!(stake_ev.details["memo"], "mig stake 1");
+        assert_eq!(stake_ev.details["recipients"].as_array().unwrap().len(), 4);
 
         // Atomic failure cases: none of these may partially mutate balances or supply.
         let fail_summary = e
@@ -1055,10 +1077,20 @@ mod tests {
                             "op": "token.transfer_many", "symbol": "DROP",
                             "recipients": [["bob", "10"], ["null", "10"]]
                         })),
-                        // Insufficient balance (alice has 6,000; 5,000 + 1,001 = 6,001).
+                        // Insufficient balance (alice has 5,000; 4,000 + 1,001 = 5,001).
                         cj("alice", serde_json::json!({
                             "op": "token.transfer_many", "symbol": "DROP",
-                            "recipients": [["bob", "5000"], ["carol", "1001"]]
+                            "recipients": [["bob", "4000"], ["carol", "1001"]]
+                        })),
+                        // Stake to @null rejects whole batch.
+                        cj("alice", serde_json::json!({
+                            "op": "token.stake_many", "symbol": "DROP",
+                            "recipients": [["bob", "10"], ["null", "10"]]
+                        })),
+                        // Stake insufficient balance (alice has 5,000; 4,000 + 1,001 = 5,001).
+                        cj("alice", serde_json::json!({
+                            "op": "token.stake_many", "symbol": "DROP",
+                            "recipients": [["bob", "4000"], ["carol", "1001"]]
                         })),
                     ],
                 }],
@@ -1066,11 +1098,12 @@ mod tests {
             .unwrap();
         assert_eq!(fail_summary.ops_applied, 0);
         let fail_results = e.get_tx_results("fail-batches").unwrap().unwrap();
-        assert_eq!(fail_results.len(), 7);
+        assert_eq!(fail_results.len(), 9);
         assert!(fail_results.iter().all(|r| !r.ok));
         assert_eq!(e.get_token("DROP").unwrap().unwrap().supply, 11_000);
-        assert_eq!(e.get_balance("alice", "DROP").unwrap(), 6_000);
+        assert_eq!(e.get_balance("alice", "DROP").unwrap(), 5_000);
         assert_eq!(e.get_balance("bob", "DROP").unwrap(), 700);
+        assert_eq!(e.list_account_staked("bob").unwrap().get("DROP").copied().unwrap_or(0), 500);
 
         // Full 200-recipient batch transfer succeeds in a single custom_json op.
         let batch_200: Vec<serde_json::Value> = (0..MAX_BATCH_RECIPIENTS)
@@ -1089,7 +1122,7 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(big_summary.ops_applied, 1);
-        assert_eq!(e.get_balance("alice", "DROP").unwrap(), 4_000);
+        assert_eq!(e.get_balance("alice", "DROP").unwrap(), 3_000);
         assert_eq!(e.get_balance("rcpt000", "DROP").unwrap(), 10);
         assert_eq!(e.get_balance("rcpt199", "DROP").unwrap(), 10);
     }

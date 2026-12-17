@@ -207,6 +207,18 @@ fn sdk_ts_golden_ops_parse_with_intended_meaning() {
             },
         ),
         (
+            "token_stake_many",
+            "alice",
+            ProtocolOp::TokenStakeMany {
+                symbol: sym("PIZZA"),
+                recipients: vec![
+                    BatchRecipient { to: acct("bob"), amount: 500 },
+                    BatchRecipient { to: acct("carol"), amount: 750 },
+                ],
+                memo: Some("migration stake".into()),
+            },
+        ),
+        (
             "token_burn",
             "bob",
             ProtocolOp::TokenBurn { symbol: sym("PIZZA"), amount: 1_000, memo: None },
