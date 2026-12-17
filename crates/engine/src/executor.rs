@@ -293,6 +293,107 @@ impl Engine {
         Ok(res)
     }
 
+    /// Inspect an existing database before opening to determine whether it must replay from
+    /// genesis because its local state diverged at a canonical mainnet checkpoint or crossed a
+    /// consensus activation height under different rules.
+    ///
+    /// Returns `Ok(None)` when the database does not exist, has a different genesis (so the
+    /// normal `GenesisMismatch` guard runs instead), or is verified consistent with this binary.
+    pub fn check_resync_needed<P: AsRef<Path>>(
+        path: P,
+        cli_genesis: u64,
+    ) -> Result<Option<String>, EngineError> {
+        Self::check_resync_needed_with(
+            path,
+            cli_genesis,
+            CONSENSUS_ACTIVATIONS,
+            MAINNET_CHECKPOINTS,
+        )
+    }
+
+    /// Testable core of [`Engine::check_resync_needed`] with injectable activation & checkpoint tables.
+    pub fn check_resync_needed_with<P: AsRef<Path>>(
+        path: P,
+        cli_genesis: u64,
+        compiled_activations: &[(&str, u64)],
+        mainnet_checkpoints: &[(u64, &str)],
+    ) -> Result<Option<String>, EngineError> {
+        if !path.as_ref().exists() {
+            return Ok(None);
+        }
+        let db = Database::open(path)?;
+        let r = db.begin_read()?;
+        let Ok(meta) = r.open_table(META) else {
+            return Ok(None);
+        };
+        let Some(db_genesis) = meta
+            .get("genesis_block")?
+            .map(|existing| -> Result<u64, EngineError> {
+                let bytes: [u8; 8] = existing
+                    .value()
+                    .try_into()
+                    .map_err(|_| EngineError::Storage("corrupt genesis_block".into()))?;
+                Ok(u64::from_be_bytes(bytes))
+            })
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        if cli_genesis != 0 && cli_genesis != db_genesis {
+            return Ok(None);
+        }
+        let synced_block = read_u64_meta(&meta, "synced_block")?;
+
+        // 1. Canonical mainnet checkpoint verification (for mainnet DBs only).
+        let mut verified_post_batch_checkpoint = false;
+        if db_genesis == MAINNET_GENESIS_BLOCK {
+            if let Ok(roots) = r.open_table(STATE_ROOTS) {
+                for &(cp_block, expected_hex) in mainnet_checkpoints {
+                    if synced_block < cp_block {
+                        continue;
+                    }
+                    if let Some(raw_root) = roots.get(cp_block)? {
+                        let actual_hex = hex::encode(raw_root.value());
+                        if actual_hex != expected_hex {
+                            return Ok(Some(format!(
+                                "state_root mismatch at mainnet checkpoint block {cp_block} \
+                                 (got {}, expected {})",
+                                &actual_hex[..actual_hex.len().min(16)],
+                                &expected_hex[..expected_hex.len().min(16)],
+                            )));
+                        }
+                        if cp_block >= BATCH_TOKEN_OPS_ACTIVATION_BLOCK {
+                            verified_post_batch_checkpoint = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Consensus activation-height comparison against what this DB ran with.
+        if let Some(raw_acts) = meta.get("consensus_activations")? {
+            let recorded: BTreeMap<String, u64> = serde_json::from_slice(raw_acts.value())
+                .map_err(|e| EngineError::Storage(format!("corrupt consensus_activations: {e}")))?;
+            if let Some(reason) =
+                find_activation_mismatch(&recorded, compiled_activations, synced_block)
+            {
+                return Ok(Some(reason));
+            }
+        } else if db_genesis == MAINNET_GENESIS_BLOCK
+            && synced_block >= BATCH_TOKEN_OPS_ACTIVATION_BLOCK
+            && !verified_post_batch_checkpoint
+        {
+            // Legacy pre-v0.5.2 mainnet DB synced past BATCH_TOKEN_OPS whose post-activation
+            // checkpoint root is unavailable (either stopped before the checkpoint or pruned).
+            return Ok(Some(format!(
+                "legacy mainnet database at block {synced_block} has no verifiable post-activation \
+                 checkpoint for BATCH_TOKEN_OPS ({BATCH_TOKEN_OPS_ACTIVATION_BLOCK})"
+            )));
+        }
+
+        Ok(None)
+    }
+
     pub fn synced_block(&self) -> Result<u64, EngineError> {
         let r = self.begin_read()?;
         let meta = r.open_table(META)?;
@@ -2133,8 +2234,20 @@ impl Engine {
                 let prune_before = block.block_num - 10_000;
                 let stale: Vec<u64> = roots
                     .range(..prune_before)?
+                    .filter_map(|e| match e {
+                        Ok((k, _)) => {
+                            let b = k.value();
+                            if self.genesis_block == MAINNET_GENESIS_BLOCK
+                                && MAINNET_CHECKPOINTS.iter().any(|(cp_blk, _)| *cp_blk == b)
+                            {
+                                None
+                            } else {
+                                Some(Ok(b))
+                            }
+                        }
+                        Err(err) => Some(Err(err)),
+                    })
                     .take(64)
-                    .map(|e| e.map(|(k, _)| k.value()))
                     .collect::<Result<_, _>>()?;
                 for b in stale {
                     roots.remove(b)?;
@@ -2233,6 +2346,8 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
                     cli_genesis,
                 });
             }
+            let acts_bytes = encode_consensus_activations(CONSENSUS_ACTIVATIONS)?;
+            meta.insert("consensus_activations", acts_bytes.as_slice())?;
             db_genesis
         } else {
             if cli_genesis == 0 {
@@ -2250,11 +2365,57 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
             meta.insert("next_intent_id", 1u64.to_be_bytes().as_slice())?;
             meta.insert("next_unstake_id", 1u64.to_be_bytes().as_slice())?;
             meta.insert("next_event_id", 1u64.to_be_bytes().as_slice())?;
+            let acts_bytes = encode_consensus_activations(CONSENSUS_ACTIVATIONS)?;
+            meta.insert("consensus_activations", acts_bytes.as_slice())?;
             cli_genesis
         }
     };
     w.commit()?;
     Ok(persisted_genesis)
+}
+
+fn encode_consensus_activations(activations: &[(&str, u64)]) -> Result<Vec<u8>, EngineError> {
+    let map: BTreeMap<&str, u64> = activations.iter().copied().collect();
+    serde_json::to_vec(&map).map_err(|e| EngineError::Storage(e.to_string()))
+}
+
+/// Compare recorded `(name -> activation_block)` entries stored in a DB against the binary's
+/// compiled `CONSENSUS_ACTIVATIONS`. Returns `Some(reason)` whenever `synced_block` has already
+/// reached or passed an activation height that was added, removed, or moved.
+pub fn find_activation_mismatch(
+    recorded: &BTreeMap<String, u64>,
+    compiled: &[(&str, u64)],
+    synced_block: u64,
+) -> Option<String> {
+    let compiled_map: BTreeMap<&str, u64> = compiled.iter().copied().collect();
+    for (&name, &compiled_blk) in &compiled_map {
+        match recorded.get(name) {
+            None => {
+                if synced_block >= compiled_blk {
+                    return Some(format!(
+                        "missed activation {name} at block {compiled_blk} (db already at {synced_block})"
+                    ));
+                }
+            }
+            Some(&rec_blk) if rec_blk != compiled_blk => {
+                let earliest = rec_blk.min(compiled_blk);
+                if synced_block >= earliest {
+                    return Some(format!(
+                        "activation {name} changed ({rec_blk} -> {compiled_blk}) behind synced_block {synced_block}"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    for (name, &rec_blk) in recorded {
+        if !compiled_map.contains_key(name.as_str()) && synced_block >= rec_blk {
+            return Some(format!(
+                "db includes unknown activation {name} at block {rec_blk} (synced_block {synced_block})"
+            ));
+        }
+    }
+    None
 }
 
 fn run_block_hooks(w: &WriteTransaction, block_num: u64) -> Result<OpMutations, EngineError> {

@@ -31,6 +31,30 @@ pub const SECURITY_V3_ACTIVATION_BLOCK: u64 = 112_604_500;
 /// all three batch ops execute atomically for up to `MAX_BATCH_RECIPIENTS` recipients per `custom_json`.
 pub const BATCH_TOKEN_OPS_ACTIVATION_BLOCK: u64 = 112_606_500;
 
+/// Ordered list of consensus upgrade `(name, activation_block)` pairs compiled into this binary.
+/// Stored in each node's non-consensus `META` table so `hivedexd` detects on startup whenever a
+/// newly deployed binary added, removed, or moved an activation height behind `synced_block` and
+/// automatically replays cleanly from genesis.
+pub const CONSENSUS_ACTIVATIONS: &[(&str, u64)] = &[
+    ("SECURITY_V2", SECURITY_V2_ACTIVATION_BLOCK),
+    ("UNIFIED_MIN_TRADE", UNIFIED_MIN_TRADE_ACTIVATION_BLOCK),
+    ("SECURITY_V3", SECURITY_V3_ACTIVATION_BLOCK),
+    ("BATCH_TOKEN_OPS", BATCH_TOKEN_OPS_ACTIVATION_BLOCK),
+];
+
+/// Canonical mainnet `(block_num, state_root_hex)` checkpoints verified across independent nodes.
+/// Checked strictly at startup when `genesis_block == MAINNET_GENESIS_BLOCK` (non-consensus:
+/// never alters block execution or roots). A mismatch triggers automatic replay from genesis so
+/// nodes that crossed a past activation on an older binary self-heal on upgrade.
+pub const MAINNET_CHECKPOINTS: &[(u64, &str)] = &[
+    // Block 112,611,000 (post BATCH_TOKEN_OPS activation & initial batch ops; independently
+    // verified across rpc.hive-swap.com, hiveswap.hashscore.fun, and hsrpc.filoz.info)
+    (
+        112_611_000,
+        "dd477b8b6652387cc2ab5a10ff05de7cdfdebc4c6f3edbf4d5edb52e9eaf275f",
+    ),
+];
+
 /// Hive's native burn account.
 pub const NULL_ACCOUNT: &str = "null";
 

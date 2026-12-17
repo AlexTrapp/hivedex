@@ -116,6 +116,11 @@ struct Cli {
         default_value_t = heartbeat::DEFAULT_HEARTBEAT_INTERVAL_BLOCKS
     )]
     heartbeat_interval_blocks: u64,
+
+    /// Automatically wipe and replay `hivedex.redb` from genesis on startup when a local
+    /// checkpoint mismatch or missed consensus activation height is detected (default: true).
+    #[arg(long, env = "HIVEDEX_AUTO_RESYNC", default_value_t = true, action = clap::ArgAction::Set)]
+    auto_resync: bool,
 }
 
 async fn wait_for_shutdown_signal() {
@@ -224,6 +229,24 @@ async fn main() -> Result<()> {
             g => g,
         },
     };
+
+    if let Some(reason) = Engine::check_resync_needed(&db_path, genesis)? {
+        if cli.auto_resync {
+            warn!(
+                reason = %reason,
+                db_path = %db_path.display(),
+                genesis_block = genesis,
+                "consensus divergence or missed activation detected; removing local database to replay cleanly from genesis"
+            );
+            std::fs::remove_file(&db_path)?;
+        } else {
+            anyhow::bail!(
+                "database at {} requires replay from genesis ({reason}); \
+                 re-run with --auto-resync=true or delete hivedex.redb manually",
+                db_path.display()
+            );
+        }
+    }
 
     let engine = Arc::new(Engine::open_with_config(
         &db_path,

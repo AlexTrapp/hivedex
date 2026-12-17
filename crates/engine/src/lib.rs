@@ -1142,4 +1142,141 @@ mod tests {
         assert_eq!(e.get_balance("rcpt000", "DROP").unwrap(), 10);
         assert_eq!(e.get_balance("rcpt199", "DROP").unwrap(), 10);
     }
+
+    #[test]
+    fn auto_resync_detects_missed_activations_and_checkpoint_mismatches() {
+        use std::collections::BTreeMap;
+
+        // 1. Pure activation-guard logic:
+        let rec: BTreeMap<String, u64> = [
+            ("SECURITY_V2".to_string(), 100),
+            ("BATCH_TOKEN_OPS".to_string(), 500),
+        ]
+        .into_iter()
+        .collect();
+        // Identical activations -> clean
+        assert!(find_activation_mismatch(&rec, &[("SECURITY_V2", 100), ("BATCH_TOKEN_OPS", 500)], 600).is_none());
+        // New future activation (> synced_block) -> clean (no unnecessary resync!)
+        assert!(
+            find_activation_mismatch(
+                &rec,
+                &[("SECURITY_V2", 100), ("BATCH_TOKEN_OPS", 500), ("FUTURE_V4", 700)],
+                600,
+            )
+            .is_none()
+        );
+        // New activation already behind synced_block -> must resync
+        assert!(
+            find_activation_mismatch(
+                &rec,
+                &[("SECURITY_V2", 100), ("BATCH_TOKEN_OPS", 500), ("MISSED_V4", 550)],
+                600,
+            )
+            .is_some()
+        );
+        // Activation moved earlier behind synced_block -> must resync
+        assert!(
+            find_activation_mismatch(&rec, &[("SECURITY_V2", 100), ("BATCH_TOKEN_OPS", 450)], 460)
+                .is_some()
+        );
+        // Activation moved when synced_block is still before both -> clean
+        assert!(
+            find_activation_mismatch(&rec, &[("SECURITY_V2", 100), ("BATCH_TOKEN_OPS", 450)], 400)
+                .is_none()
+        );
+        // Downgrade (unknown activation in DB behind synced_block) -> must resync
+        assert!(find_activation_mismatch(&rec, &[("SECURITY_V2", 100)], 500).is_some());
+
+        // 2. End-to-end DB checks: healthy DB, missed activation, checkpoint match/mismatch, legacy DB
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("hivedex.redb");
+        let e = Engine::open(&db_path, MAINNET_GENESIS_BLOCK).unwrap();
+        let sum = e.apply_block(&mk_block(MAINNET_GENESIS_BLOCK, vec![])).unwrap();
+        let root_at_genesis = sum.state_root.clone();
+        drop(e);
+
+        // Healthy DB matching compiled activations + matching checkpoint -> None
+        assert!(
+            Engine::check_resync_needed_with(
+                &db_path,
+                MAINNET_GENESIS_BLOCK,
+                CONSENSUS_ACTIVATIONS,
+                &[(MAINNET_GENESIS_BLOCK, root_at_genesis.as_str())],
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Diverged checkpoint root at synced block -> Some(reason)
+        let bad_reason = Engine::check_resync_needed_with(
+            &db_path,
+            MAINNET_GENESIS_BLOCK,
+            CONSENSUS_ACTIVATIONS,
+            &[(MAINNET_GENESIS_BLOCK, "0000000000000000000000000000000000000000000000000000000000000000")],
+        )
+        .unwrap();
+        assert!(
+            bad_reason.as_deref().is_some_and(|s| s.contains("checkpoint")),
+            "expected checkpoint mismatch reason, got {bad_reason:?}"
+        );
+
+        // Missed new activation behind synced_block -> Some(reason)
+        let missed = Engine::check_resync_needed_with(
+            &db_path,
+            MAINNET_GENESIS_BLOCK,
+            &[
+                ("SECURITY_V2", SECURITY_V2_ACTIVATION_BLOCK),
+                ("UNIFIED_MIN_TRADE", UNIFIED_MIN_TRADE_ACTIVATION_BLOCK),
+                ("SECURITY_V3", SECURITY_V3_ACTIVATION_BLOCK),
+                ("BATCH_TOKEN_OPS", BATCH_TOKEN_OPS_ACTIVATION_BLOCK),
+                ("LATE_RULE", MAINNET_GENESIS_BLOCK),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert!(
+            missed.as_deref().is_some_and(|s| s.contains("LATE_RULE")),
+            "expected missed activation reason, got {missed:?}"
+        );
+
+        // Legacy pre-v0.5.2 mainnet DB (no `consensus_activations` key in META) synced past
+        // BATCH_TOKEN_OPS: verified checkpoint -> None; missing checkpoint -> Some(reason).
+        {
+            let db = redb::Database::open(&db_path).unwrap();
+            let w = db.begin_write().unwrap();
+            {
+                let mut meta = w.open_table(crate::store::META).unwrap();
+                meta.remove("consensus_activations").unwrap();
+                meta.insert("synced_block", 112_611_000u64.to_be_bytes().as_slice())
+                    .unwrap();
+                let mut roots = w.open_table(crate::store::STATE_ROOTS).unwrap();
+                let cp_bytes = hex::decode(MAINNET_CHECKPOINTS[0].1).unwrap();
+                roots.insert(112_611_000u64, cp_bytes.as_slice()).unwrap();
+            }
+            w.commit().unwrap();
+        }
+        // Matching checkpoint on legacy DB -> healthy v0.5.1 node, NO resync needed!
+        assert!(
+            Engine::check_resync_needed(&db_path, MAINNET_GENESIS_BLOCK)
+                .unwrap()
+                .is_none()
+        );
+        // Removing that checkpoint (simulating pruned legacy DB) -> triggers clean one-time resync
+        {
+            let db = redb::Database::open(&db_path).unwrap();
+            let w = db.begin_write().unwrap();
+            {
+                let mut roots = w.open_table(crate::store::STATE_ROOTS).unwrap();
+                roots.remove(112_611_000u64).unwrap();
+            }
+            w.commit().unwrap();
+        }
+        let legacy_unverified = Engine::check_resync_needed(&db_path, MAINNET_GENESIS_BLOCK).unwrap();
+        assert!(
+            legacy_unverified
+                .as_deref()
+                .is_some_and(|s| s.contains("legacy mainnet database")),
+            "expected legacy unverified resync reason, got {legacy_unverified:?}"
+        );
+    }
 }
