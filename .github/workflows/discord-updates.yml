@@ -1,0 +1,85 @@
+name: Discord GitHub Updates
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Post push summary to Discord
+        if: ${{ secrets.DISCORD_GITHUB_WEBHOOK_URL != '' }}
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_GITHUB_WEBHOOK_URL }}
+          REPO_LABEL: HiveDEX Core
+          EMBED_COLOR: "3718648" # #38BDF8
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+
+          webhook = os.environ["DISCORD_WEBHOOK_URL"].strip()
+          if not webhook:
+              raise SystemExit(0)
+
+          with open(os.environ["GITHUB_EVENT_PATH"], "r", encoding="utf-8") as fh:
+              ev = json.load(fh)
+
+          repo = ev.get("repository", {}).get("full_name", os.environ.get("GITHUB_REPOSITORY", ""))
+          branch = ev.get("ref", "").replace("refs/heads/", "") or "main"
+          pusher = ev.get("pusher", {}).get("name") or os.environ.get("GITHUB_ACTOR", "unknown")
+          compare_url = ev.get("compare") or f"https://github.com/{repo}/commits/{branch}"
+          commits = ev.get("commits") or []
+          if not commits:
+              raise SystemExit(0)
+
+          lines = []
+          for c in commits[:15]:
+              sha = str(c.get("id", ""))[:7]
+              url = c.get("url") or f"https://github.com/{repo}/commit/{sha}"
+              msg = str(c.get("message", "")).splitlines()[0].strip()
+              if len(msg) > 120:
+                  msg = msg[:117] + "…"
+              lines.append(f"- [`{sha}`]({url}) {msg}")
+          if len(commits) > 15:
+              lines.append(f"- …and {len(commits) - 15} more commit(s)")
+
+          desc = "\n".join(lines)
+          if len(desc) > 3500:
+              desc = desc[:3490] + "\n…"
+
+          label = os.environ["REPO_LABEL"]
+          n = len(commits)
+          payload = {
+              "username": "HiveSwap GitHub",
+              "embeds": [
+                  {
+                      "title": f"{label} · {n} new {'commit' if n == 1 else 'commits'} on {branch}",
+                      "url": compare_url,
+                      "description": desc,
+                      "color": int(os.environ["EMBED_COLOR"]),
+                      "footer": {
+                          "text": f"{repo} · pushed by {pusher}"
+                      },
+                  }
+              ],
+          }
+
+          req = urllib.request.Request(
+              webhook,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Content-Type": "application/json",
+                  "User-Agent": "hiveswap-github-updates/1.0",
+              },
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  print(f"Discord notified: HTTP {resp.status}")
+          except Exception as exc:
+              print(f"::warning::Discord webhook failed (non-fatal): {exc}")
+          PY
