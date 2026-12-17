@@ -315,6 +315,7 @@ struct SharedState {
     last_token_sync_unix: RwLock<u64>,
     last_dist_attempt_unix: RwLock<u64>,
     last_announce_tokens: RwLock<Vec<String>>,
+    last_announce_attempt_unix: RwLock<u64>,
     last_poll_unix: AtomicU64,
     ledger: Arc<MmLedger>,
     rpc_client: Client,
@@ -1280,6 +1281,14 @@ async fn sync_auto_listed_markets(st: &Arc<SharedState>, now: u64) {
         *st.last_announce_tokens.write().await = desired_tokens;
         return;
     }
+    // Respect HiveDEX's 20-block (~60s) DIR_UPDATE_COOLDOWN_BLOCKS between solver.announce updates,
+    // and only cache `last_announce_tokens` once `/v1/solvers` actually confirms the new list.
+    {
+        let last_attempt = *st.last_announce_attempt_unix.read().await;
+        if now < last_attempt.saturating_add(75) {
+            return;
+        }
+    }
     let Some(key) = st.active_key.as_ref() else {
         return;
     };
@@ -1296,10 +1305,10 @@ async fn sync_auto_listed_markets(st: &Arc<SharedState>, now: u64) {
         id: PROTOCOL_ID.to_string(),
         json: payload.to_string(),
     };
+    *st.last_announce_attempt_unix.write().await = now;
     match st.hive.broadcast_ops(&[op], key).await {
         Ok(tx_id) => {
-            *st.last_announce_tokens.write().await = desired_tokens.clone();
-            info!(tokens = ?desired_tokens, tx_id = %tx_id, "updated solver.announce with active MM markets");
+            info!(tokens = ?desired_tokens, tx_id = %tx_id, "broadcast updated solver.announce (awaiting on-chain confirmation)");
         }
         Err(e) => warn!(error = %e, "failed to broadcast updated solver.announce"),
     }
@@ -3503,6 +3512,7 @@ async fn main() -> Result<()> {
         last_token_sync_unix: RwLock::new(0),
         last_dist_attempt_unix: RwLock::new(0),
         last_announce_tokens: RwLock::new(Vec::new()),
+        last_announce_attempt_unix: RwLock::new(0),
         last_poll_unix: AtomicU64::new(0),
         ledger,
         rpc_client,
