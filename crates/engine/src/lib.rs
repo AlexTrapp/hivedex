@@ -1041,6 +1041,22 @@ mod tests {
         assert_eq!(stake_ev.details["memo"], "mig stake 1");
         assert_eq!(stake_ev.details["recipients"].as_array().unwrap().len(), 4);
 
+        // Recipient (`?to=`) event filter matches entries inside `*_many` batch events too.
+        let dave_in = e
+            .list_events_filtered_paged(None, Some("dave"), None, Some("token.transferred"), None, None, 20)
+            .unwrap();
+        assert_eq!(dave_in.len(), 1);
+        assert_eq!(dave_in[0].kind, "token.transferred_many");
+        let frank_in = e
+            .list_events_filtered_paged(None, Some("frank"), None, Some("token.staked"), None, None, 20)
+            .unwrap();
+        assert_eq!(frank_in.len(), 1);
+        assert_eq!(frank_in[0].kind, "token.staked_many");
+        let nobody_in = e
+            .list_events_filtered_paged(None, Some("nobody"), None, Some("token.transferred"), None, None, 20)
+            .unwrap();
+        assert!(nobody_in.is_empty());
+
         // Atomic failure cases: none of these may partially mutate balances or supply.
         let fail_summary = e
             .apply_block(&mk_block(

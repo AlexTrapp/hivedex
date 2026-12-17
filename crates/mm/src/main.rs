@@ -22,8 +22,9 @@ use hivedex_engine::state::{
     TokenRecord,
 };
 use hivedex_protocol::constants::{
-    CLAIM_FEE_ACCOUNT, DEFAULT_MIN_FILL_HIVE, MAX_PARTNER_FEE_BPS, MIN_INTENT_HIVE_RAW,
-    MIN_ORDER_HIVE_V2_RAW, PROTOCOL_ID, PROTOCOL_TRADE_FEE_BPS, UNIFIED_MIN_TRADE_ACTIVATION_BLOCK,
+    BATCH_TOKEN_OPS_ACTIVATION_BLOCK, CLAIM_FEE_ACCOUNT, DEFAULT_MIN_FILL_HIVE,
+    MAX_PARTNER_FEE_BPS, MIN_INTENT_HIVE_RAW, MIN_ORDER_HIVE_V2_RAW, PROTOCOL_ID,
+    PROTOCOL_TRADE_FEE_BPS, UNIFIED_MIN_TRADE_ACTIVATION_BLOCK,
 };
 use hivedex_protocol::math::{compute_bps_ceil, required_claim_burn_for_block};
 use hivedex_protocol::types::{AccountName, Symbol};
@@ -46,9 +47,10 @@ use crate::hive_tx::{
 use crate::ledger::{FlowSample, IntentFillCommit, LimitBidRecord, MmLedger, TokenMarketState};
 use crate::strategy::{
     blend_fair_with_market_candles, build_market_ladder_with_context,
-    compute_hp_adaptive_fair_price_with_vests, compute_twap_buyback_split,
-    compute_twap_slice_hive_raw, limit_bid_unit_price_hive, parse_decimal_to_raw,
-    quote_combined_bids, rolling_sell_flow_hive, BidBookMatch, LadderPlan, STRATEGY_BID_ID_BASE,
+    build_payout_transfer_payloads, compute_hp_adaptive_fair_price_with_vests,
+    compute_twap_buyback_split, compute_twap_slice_hive_raw, limit_bid_unit_price_hive,
+    parse_decimal_to_raw, quote_combined_bids, rolling_sell_flow_hive, BidBookMatch, LadderPlan,
+    STRATEGY_BID_ID_BASE,
 };
 
 const MAX_HEALTH_PROBE_BYTES: usize = 4 * 1024;
@@ -2435,34 +2437,32 @@ async fn run_buyback_tick(
                     json: payload.to_string(),
                 });
             }
-            for (acct, amt) in &node_payouts {
-                let payload = json!({
-                    "op": "token.transfer",
-                    "symbol": bb.token,
-                    "to": acct,
-                    "amount": amt.to_string(),
-                    "memo": "HiveSwap verified node reward",
-                });
+            let use_batch_transfers = status.synced_block >= BATCH_TOKEN_OPS_ACTIVATION_BLOCK
+                && head_block >= BATCH_TOKEN_OPS_ACTIVATION_BLOCK;
+            for payload in build_payout_transfer_payloads(
+                &bb.token,
+                &node_payouts,
+                "HiveSwap verified node reward",
+                use_batch_transfers,
+            ) {
                 ops.push(HiveOperation::CustomJson {
                     required_auths: vec![st.account.clone()],
                     required_posting_auths: vec![],
                     id: PROTOCOL_ID.to_string(),
-                    json: payload.to_string(),
+                    json: payload,
                 });
             }
-            for (acct, amt) in &usage_payouts {
-                let payload = json!({
-                    "op": "token.transfer",
-                    "symbol": bb.token,
-                    "to": acct,
-                    "amount": amt.to_string(),
-                    "memo": "HiveSwap points usage reward",
-                });
+            for payload in build_payout_transfer_payloads(
+                &bb.token,
+                &usage_payouts,
+                "HiveSwap points usage reward",
+                use_batch_transfers,
+            ) {
                 ops.push(HiveOperation::CustomJson {
                     required_auths: vec![st.account.clone()],
                     required_posting_auths: vec![],
                     id: PROTOCOL_ID.to_string(),
-                    json: payload.to_string(),
+                    json: payload,
                 });
             }
 

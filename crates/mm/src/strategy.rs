@@ -1,10 +1,13 @@
 use std::cmp::Ordering;
 
 use hivedex_engine::state::{CandleRecord, HpLaunchState};
-use hivedex_protocol::constants::{MIN_INTENT_HIVE_RAW, MIN_ORDER_HIVE_V2_RAW};
+use hivedex_protocol::constants::{
+    MAX_BATCH_RECIPIENTS, MAX_PAYLOAD_BYTES, MIN_INTENT_HIVE_RAW, MIN_ORDER_HIVE_V2_RAW,
+};
 use hivedex_protocol::math::compute_hp_launch_emission_delta;
 use ruint::aliases::U256;
 use serde::Serialize;
+use serde_json::json;
 
 use crate::config::ResolvedMarketConfig;
 use crate::hive_tx::format_hive_l1;
@@ -645,6 +648,101 @@ pub fn compute_twap_buyback_split(
     (burn_u128, staker_u128, node_payouts, usage_payouts)
 }
 
+/// Build HiveDEX `custom_json` payload strings for a list of `(recipient, amount_raw)` token payouts.
+///
+/// When `use_batch` is `true` (block >= `BATCH_TOKEN_OPS_ACTIVATION_BLOCK`) and there are multiple
+/// recipients, entries are packed into `token.transfer_many` payloads respecting both
+/// `MAX_BATCH_RECIPIENTS` (200) and `MAX_PAYLOAD_BYTES` (8,192 B). Single-recipient payouts (and
+/// pre-activation fallbacks) emit standard `token.transfer` payloads.
+pub fn build_payout_transfer_payloads(
+    symbol: &str,
+    payouts: &[(String, u128)],
+    memo: &str,
+    use_batch: bool,
+) -> Vec<String> {
+    let non_zero: Vec<(&str, String)> = payouts
+        .iter()
+        .filter(|(_, amt)| *amt > 0)
+        .map(|(acct, amt)| (acct.as_str(), amt.to_string()))
+        .collect();
+    if non_zero.is_empty() {
+        return Vec::new();
+    }
+
+    let make_single = |acct: &str, amt_str: &str| -> String {
+        json!({
+            "op": "token.transfer",
+            "symbol": symbol,
+            "to": acct,
+            "amount": amt_str,
+            "memo": memo,
+        })
+        .to_string()
+    };
+
+    if !use_batch || non_zero.len() == 1 {
+        return non_zero
+            .into_iter()
+            .map(|(acct, amt_str)| make_single(acct, &amt_str))
+            .collect();
+    }
+
+    let base_len = json!({
+        "op": "token.transfer_many",
+        "symbol": symbol,
+        "recipients": [],
+        "memo": memo,
+    })
+    .to_string()
+    .len();
+
+    let flush_chunk = |out: &mut Vec<String>, chunk: &mut Vec<(&str, String)>| {
+        if chunk.is_empty() {
+            return;
+        }
+        if chunk.len() == 1 {
+            let (acct, amt_str) = chunk.pop().unwrap();
+            out.push(make_single(acct, &amt_str));
+            return;
+        }
+        let recipients: Vec<serde_json::Value> = chunk
+            .drain(..)
+            .map(|(acct, amt_str)| json!([acct, amt_str]))
+            .collect();
+        out.push(
+            json!({
+                "op": "token.transfer_many",
+                "symbol": symbol,
+                "recipients": recipients,
+                "memo": memo,
+            })
+            .to_string(),
+        );
+    };
+
+    let mut out = Vec::new();
+    let mut chunk: Vec<(&str, String)> = Vec::new();
+    let mut chunk_entries_bytes: usize = 0;
+
+    for (acct, amt_str) in non_zero {
+        let entry_len = serde_json::to_string(&(acct, &amt_str))
+            .map(|s| s.len())
+            .unwrap_or(acct.len() + amt_str.len() + 7);
+        let sep = usize::from(!chunk.is_empty());
+        if !chunk.is_empty()
+            && (chunk.len() >= MAX_BATCH_RECIPIENTS
+                || base_len + chunk_entries_bytes + sep + entry_len > MAX_PAYLOAD_BYTES)
+        {
+            flush_chunk(&mut out, &mut chunk);
+            chunk_entries_bytes = 0;
+        }
+        chunk_entries_bytes += usize::from(!chunk.is_empty()) + entry_len;
+        chunk.push((acct, amt_str));
+    }
+    flush_chunk(&mut out, &mut chunk);
+    out
+}
+
 /// Compare two Limit Buy bids by exact HIVE-per-token unit price descending (best bid for seller first).
 fn cmp_bid_price_desc(a: &LimitBidRecord, b: &LimitBidRecord) -> Ordering {
     let lhs = U256::from(a.total_hive_raw) * U256::from(b.total_tokens_raw);
@@ -949,6 +1047,139 @@ mod tests {
         assert_eq!(stakers2, 10_000);
         assert!(payouts2.is_empty());
         assert!(usage2.is_empty());
+    }
+
+    #[test]
+    fn payout_transfer_payloads_batch_and_chunk_within_protocol_limits() {
+        use hivedex_protocol::constants::PROTOCOL_ID;
+        use hivedex_protocol::ops::ProtocolOp;
+        use hivedex_protocol::parse_custom_json;
+        use hivedex_protocol::types::CustomJsonOp;
+
+        let parse_op = |payload: &str| -> ProtocolOp {
+            assert!(
+                payload.len() <= MAX_PAYLOAD_BYTES,
+                "payload {} bytes exceeds MAX_PAYLOAD_BYTES ({})",
+                payload.len(),
+                MAX_PAYLOAD_BYTES
+            );
+            parse_custom_json(&CustomJsonOp {
+                id: PROTOCOL_ID.to_string(),
+                required_auths: vec!["hive-swap-fees".to_string()],
+                required_posting_auths: vec![],
+                json: payload.to_string(),
+            })
+            .expect("payload must parse cleanly")
+            .expect("protocol op expected")
+            .op
+        };
+
+        // Empty payouts -> no ops
+        assert!(build_payout_transfer_payloads("SWAP", &[], "memo", true).is_empty());
+
+        // Single recipient -> single token.transfer (even when batching enabled)
+        let single = build_payout_transfer_payloads(
+            "SWAP",
+            &[("node1".to_string(), 5_000)],
+            "HiveSwap verified node reward",
+            true,
+        );
+        assert_eq!(single.len(), 1);
+        match parse_op(&single[0]) {
+            ProtocolOp::TokenTransfer { symbol, to, amount, memo } => {
+                assert_eq!(symbol.as_str(), "SWAP");
+                assert_eq!(to.as_str(), "node1");
+                assert_eq!(amount, 5_000);
+                assert_eq!(memo.as_deref(), Some("HiveSwap verified node reward"));
+            }
+            other => panic!("expected TokenTransfer, got {other:?}"),
+        }
+
+        // Multiple recipients with batching enabled -> 1 compact token.transfer_many op
+        let multi: Vec<(String, u128)> = (1..=25)
+            .map(|i| (format!("trader{i:02}"), (i as u128) * 1_000))
+            .collect();
+        let batched = build_payout_transfer_payloads(
+            "SWAP",
+            &multi,
+            "HiveSwap points usage reward",
+            true,
+        );
+        assert_eq!(batched.len(), 1);
+        match parse_op(&batched[0]) {
+            ProtocolOp::TokenTransferMany { symbol, recipients, memo } => {
+                assert_eq!(symbol.as_str(), "SWAP");
+                assert_eq!(recipients.len(), 25);
+                assert_eq!(recipients[0].to.as_str(), "trader01");
+                assert_eq!(recipients[0].amount, 1_000);
+                assert_eq!(recipients[24].to.as_str(), "trader25");
+                assert_eq!(recipients[24].amount, 25_000);
+                assert_eq!(memo.as_deref(), Some("HiveSwap points usage reward"));
+            }
+            other => panic!("expected TokenTransferMany, got {other:?}"),
+        }
+
+        // Pre-activation fallback -> individual token.transfer ops
+        let legacy = build_payout_transfer_payloads(
+            "SWAP",
+            &multi[..3],
+            "HiveSwap points usage reward",
+            false,
+        );
+        assert_eq!(legacy.len(), 3);
+        for payload in &legacy {
+            assert!(matches!(parse_op(payload), ProtocolOp::TokenTransfer { .. }));
+        }
+
+        // Over MAX_BATCH_RECIPIENTS (205 recipients) -> chunks cleanly within both recipient & byte limits
+        let large: Vec<(String, u128)> = (0..205)
+            .map(|i| (format!("acct{i:04}node"), 123_456_789_012u128 + i as u128))
+            .collect();
+        let chunked = build_payout_transfer_payloads(
+            "SWAP",
+            &large,
+            "HiveSwap verified node reward",
+            true,
+        );
+        assert!(chunked.len() >= 2);
+        let mut decoded: Vec<(String, u128)> = Vec::new();
+        for payload in &chunked {
+            match parse_op(payload) {
+                ProtocolOp::TokenTransferMany { recipients, .. } => {
+                    assert!(recipients.len() <= MAX_BATCH_RECIPIENTS);
+                    for r in recipients {
+                        decoded.push((r.to.as_str().to_string(), r.amount));
+                    }
+                }
+                ProtocolOp::TokenTransfer { to, amount, .. } => {
+                    decoded.push((to.as_str().to_string(), amount));
+                }
+                other => panic!("unexpected op {other:?}"),
+            }
+        }
+        assert_eq!(decoded, large);
+
+        // Long names + huge amounts -> hits MAX_PAYLOAD_BYTES before 200 recipients, still chunks safely
+        let fat: Vec<(String, u128)> = (0..200)
+            .map(|i| (format!("longaccount{i:05}"), u128::MAX - i as u128))
+            .collect();
+        let fat_chunked = build_payout_transfer_payloads("SWAP", &fat, "fat memo", true);
+        assert!(fat_chunked.len() >= 2);
+        let mut fat_decoded: Vec<(String, u128)> = Vec::new();
+        for payload in &fat_chunked {
+            match parse_op(payload) {
+                ProtocolOp::TokenTransferMany { recipients, .. } => {
+                    for r in recipients {
+                        fat_decoded.push((r.to.as_str().to_string(), r.amount));
+                    }
+                }
+                ProtocolOp::TokenTransfer { to, amount, .. } => {
+                    fat_decoded.push((to.as_str().to_string(), amount));
+                }
+                other => panic!("unexpected op {other:?}"),
+            }
+        }
+        assert_eq!(fat_decoded, fat);
     }
 
     #[test]

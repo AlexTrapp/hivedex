@@ -1281,7 +1281,22 @@ impl Engine {
                 }
             }
             if let Some(recipient) = to {
-                if rec.details.get("to").and_then(|v| v.as_str()) != Some(recipient) {
+                let single_match =
+                    rec.details.get("to").and_then(|v| v.as_str()) == Some(recipient);
+                let batch_match = !single_match
+                    && rec
+                        .details
+                        .get("recipients")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|arr| {
+                            arr.iter().any(|item| {
+                                item.as_array()
+                                    .and_then(|pair| pair.first())
+                                    .and_then(|v| v.as_str())
+                                    == Some(recipient)
+                            })
+                        });
+                if !single_match && !batch_match {
                     return false;
                 }
             }
