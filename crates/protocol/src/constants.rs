@@ -19,6 +19,11 @@ pub const SECURITY_V2_ACTIVATION_BLOCK: u64 = 112_553_450;
 /// proportional fee unchanged for >= 10 HIVE claims).
 pub const UNIFIED_MIN_TRADE_ACTIVATION_BLOCK: u64 = 112_554_200;
 
+/// BATCH_TOKEN_OPS consensus upgrade height. Blocks below this ignore `token.transfer_many` and
+/// `token.issue_many` identically to prior releases; from this block on, both batch ops execute
+/// atomically for up to `MAX_BATCH_RECIPIENTS` recipients per `custom_json`.
+pub const BATCH_TOKEN_OPS_ACTIVATION_BLOCK: u64 = 112_680_000;
+
 /// Hive's native burn account.
 pub const NULL_ACCOUNT: &str = "null";
 
@@ -49,6 +54,11 @@ pub const RESERVED_SYMBOLS: &[&str] = &["HIVE", "HBD", "VESTS", "HP", "STEEM", "
 
 /// Maximum custom_json UTF-8 byte length accepted by the protocol.
 pub const MAX_PAYLOAD_BYTES: usize = 8_192;
+
+/// Maximum recipient entries per `token.transfer_many` / `token.issue_many` op.
+/// Fits comfortably inside `MAX_PAYLOAD_BYTES` (8,192 B) for typical Hive account names and amounts
+/// while bounding per-op execution work.
+pub const MAX_BATCH_RECIPIENTS: usize = 200;
 
 /// Maximum optional memo byte length on L2 ops.
 pub const MAX_MEMO_BYTES: usize = 256;

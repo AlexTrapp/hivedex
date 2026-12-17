@@ -52,6 +52,7 @@ Consensus changes take effect at a fixed Hive block. Every node must run a relea
 | `112,550,500` | `HP_DELEGATEE_SELF_ENFORCE_BLOCK` | HP launch `delegatee` must be the token creator. | None (already active). |
 | `112,553,450` | `SECURITY_V2_ACTIVATION_BLOCK` | Inclusive claim/intent fill expiry, overpaid and late order fills, canonical memo numbers, stricter token names, HP launch index pruning, wider `checkpoint_root`. See [SPEC.md](SPEC.md). | Run v0.3.0 or later. A node that applied blocks from 112,553,450 with older code must resync from genesis (delete its data volume). |
 | `112,554,200` | `UNIFIED_MIN_TRADE_ACTIVATION_BLOCK` | Standing sell orders (`want_hive` / `min_fill_hive`) unified at `0.100 HIVE` (matching `intent.sell`); minimum claim-lock fee floor lowered to `0.001 HIVE` (`0.10%` unchanged for >= 10 HIVE). See [SPEC.md](SPEC.md). | Run v0.4.0 or later. A node that applied blocks from 112,554,200 with older code must resync from genesis (delete its data volume). |
+| `112,680,000` | `BATCH_TOKEN_OPS_ACTIVATION_BLOCK` | Atomic `token.transfer_many` and `token.issue_many` batch ops (`1..=200` recipients per `custom_json`, duplicate recipients summed, single summary event). See [SPEC.md](SPEC.md). | Run v0.5.0 or later. A node that applied blocks from 112,680,000 with older code must resync from genesis (delete its data volume). |
 
 New activation constants live in `crates/protocol/src/constants.rs` and must come with a test that replays ops on both sides of the height.
 

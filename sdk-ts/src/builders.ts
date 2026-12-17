@@ -1,7 +1,11 @@
 import {
+  BatchRecipientInput,
   HIVEDEX_CLAIM_BURN_BPS,
   HIVEDEX_CLAIM_FEE_ACCOUNT,
+  HIVEDEX_MAX_BATCH_RECIPIENTS,
+  HIVEDEX_MAX_MEMO_BYTES,
   HIVEDEX_MAX_PARTNER_FEE_BPS,
+  HIVEDEX_MAX_PAYLOAD_BYTES,
   HIVEDEX_MAX_UNSTAKE_COOLDOWN_BLOCKS,
   HIVEDEX_MIN_CLAIM_BURN_RAW,
   HIVEDEX_MIN_ORDER_HIVE_RAW,
@@ -226,6 +230,64 @@ export function buildTokenIssue(params: {
   });
 }
 
+function encodeBatchRecipients(
+  recipients: readonly BatchRecipientInput[],
+  disallowAccount?: string,
+): [string, string][] {
+  if (recipients.length === 0 || recipients.length > HIVEDEX_MAX_BATCH_RECIPIENTS) {
+    throw new Error(`recipients must contain 1..=${HIVEDEX_MAX_BATCH_RECIPIENTS} entries`);
+  }
+  return recipients.map((entry, idx) => {
+    const to = assertValidHiveAccount(entry.to);
+    if (to === 'null') {
+      throw new Error(`recipients[${idx}].to cannot be @null`);
+    }
+    if (disallowAccount !== undefined && to === disallowAccount) {
+      throw new Error(`recipients[${idx}].to cannot be sender`);
+    }
+    const amt = parseU128(entry.amountRaw, `recipients[${idx}].amountRaw`);
+    if (amt === BigInt(0)) {
+      throw new Error(`recipients[${idx}].amountRaw must be > 0`);
+    }
+    return [to, amt.toString()];
+  });
+}
+
+function assertPayloadFits(op: HiveCustomJsonTuple, memo?: string): HiveCustomJsonTuple {
+  const enc = new TextEncoder();
+  if (memo !== undefined) {
+    const memoBytes = enc.encode(memo).length;
+    if (memoBytes > HIVEDEX_MAX_MEMO_BYTES) {
+      throw new Error(`memo (${memoBytes} bytes) exceeds ${HIVEDEX_MAX_MEMO_BYTES}-byte limit`);
+    }
+  }
+  const bytes = enc.encode(op[1].json).length;
+  if (bytes > HIVEDEX_MAX_PAYLOAD_BYTES) {
+    throw new Error(`custom_json payload (${bytes} bytes) exceeds ${HIVEDEX_MAX_PAYLOAD_BYTES}-byte limit`);
+  }
+  return op;
+}
+
+/** Batch-mint tokens to 1..=200 recipients in one atomic Active-key custom_json op. */
+export function buildTokenIssueMany(params: {
+  issuer: string;
+  symbol: string;
+  recipients: readonly BatchRecipientInput[];
+  memo?: string;
+}): HiveCustomJsonTuple {
+  const issuer = assertValidHiveAccount(params.issuer);
+  const encoded = encodeBatchRecipients(params.recipients);
+  return assertPayloadFits(
+    makeCustomJson(issuer, {
+      op: 'token.issue_many',
+      symbol: assertValidSymbol(params.symbol),
+      recipients: encoded,
+      ...(params.memo ? { memo: params.memo } : {}),
+    }),
+    params.memo,
+  );
+}
+
 export function buildTokenRenounceMint(params: {
   issuer: string;
   symbol: string;
@@ -355,6 +417,26 @@ export function buildTokenTransfer(params: {
     amount: parseU128(params.amountRaw, 'amountRaw').toString(),
     ...(params.memo ? { memo: params.memo } : {}),
   });
+}
+
+/** Batch-transfer tokens to 1..=200 recipients in one atomic Active-key custom_json op. */
+export function buildTokenTransferMany(params: {
+  sender: string;
+  symbol: string;
+  recipients: readonly BatchRecipientInput[];
+  memo?: string;
+}): HiveCustomJsonTuple {
+  const sender = assertValidHiveAccount(params.sender);
+  const encoded = encodeBatchRecipients(params.recipients, sender);
+  return assertPayloadFits(
+    makeCustomJson(sender, {
+      op: 'token.transfer_many',
+      symbol: assertValidSymbol(params.symbol),
+      recipients: encoded,
+      ...(params.memo ? { memo: params.memo } : {}),
+    }),
+    params.memo,
+  );
 }
 
 export function buildTokenBurn(params: {

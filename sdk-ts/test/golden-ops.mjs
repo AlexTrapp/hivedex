@@ -10,12 +10,14 @@ import {
   buildTokenCancelUnstake,
   buildTokenDelegate,
   buildTokenIssue,
+  buildTokenIssueMany,
   buildTokenRenounceMint,
   buildTokenReserveAndCreate,
   buildTokenSetMeta,
   buildTokenStake,
   buildTokenTransfer,
   buildTokenTransferIssuer,
+  buildTokenTransferMany,
   buildTokenUndelegate,
   buildTokenUnstake,
 } from '../dist/index.js';
@@ -43,6 +45,15 @@ export function goldenOps() {
     token_reserve: tokenReserve,
     token_create: tokenCreate,
     token_issue: buildTokenIssue({ issuer: 'alice', symbol: 'PIZZA', to: 'bob', amountRaw: '1000', memo: 'welcome' }),
+    token_issue_many: buildTokenIssueMany({
+      issuer: 'alice',
+      symbol: 'PIZZA',
+      recipients: [
+        { to: 'bob', amountRaw: '1000' },
+        { to: 'carol', amountRaw: '2500' },
+      ],
+      memo: 'airdrop',
+    }),
     token_renounce_mint: buildTokenRenounceMint({ issuer: 'alice', symbol: 'PIZZA' }),
     token_transfer_issuer: buildTokenTransferIssuer({ issuer: 'alice', symbol: 'PIZZA', newIssuer: 'bob' }),
     token_set_meta: buildTokenSetMeta({
@@ -62,6 +73,15 @@ export function goldenOps() {
     token_delegate: buildTokenDelegate({ sender: 'bob', symbol: 'PIZZA', to: 'alice', amountRaw: '1000' }),
     token_undelegate: buildTokenUndelegate({ sender: 'bob', symbol: 'PIZZA', from: 'alice', amountRaw: '1000' }),
     token_transfer: buildTokenTransfer({ sender: 'alice', symbol: 'PIZZA', to: 'bob', amountRaw: '500', memo: 'gift' }),
+    token_transfer_many: buildTokenTransferMany({
+      sender: 'alice',
+      symbol: 'PIZZA',
+      recipients: [
+        { to: 'bob', amountRaw: '500' },
+        { to: 'carol', amountRaw: '750' },
+      ],
+      memo: 'rewards',
+    }),
     token_burn: buildTokenBurn({ sender: 'bob', symbol: 'PIZZA', amountRaw: '1000' }),
     order_create: buildOrderCreate({
       seller: 'alice',

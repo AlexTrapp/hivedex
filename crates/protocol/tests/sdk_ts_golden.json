@@ -30,6 +30,17 @@
       "json": "{\"op\":\"token.issue\",\"symbol\":\"PIZZA\",\"to\":\"bob\",\"amount\":\"1000\",\"memo\":\"welcome\"}"
     }
   ],
+  "token_issue_many": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "alice"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"token.issue_many\",\"symbol\":\"PIZZA\",\"recipients\":[[\"bob\",\"1000\"],[\"carol\",\"2500\"]],\"memo\":\"airdrop\"}"
+    }
+  ],
   "token_renounce_mint": [
     "custom_json",
     {
@@ -127,6 +138,17 @@
       ],
       "required_posting_auths": [],
       "json": "{\"op\":\"token.transfer\",\"symbol\":\"PIZZA\",\"to\":\"bob\",\"amount\":\"500\",\"memo\":\"gift\"}"
+    }
+  ],
+  "token_transfer_many": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "alice"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"token.transfer_many\",\"symbol\":\"PIZZA\",\"recipients\":[[\"bob\",\"500\"],[\"carol\",\"750\"]],\"memo\":\"rewards\"}"
     }
   ],
   "token_burn": [

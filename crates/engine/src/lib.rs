@@ -900,4 +900,196 @@ mod tests {
         assert_eq!(erin.hive_volume_raw, 30_000);
         assert_eq!(e.status().unwrap().state_root, root_after_l1);
     }
+
+    #[test]
+    fn batch_token_ops_activation_duplication_and_atomicity() {
+        let d = tempdir().unwrap();
+        let b_pre = BATCH_TOKEN_OPS_ACTIVATION_BLOCK - 2;
+        let e = Engine::open(d.path().join("batch_ops.redb"), b_pre).unwrap();
+
+        // Setup mintable token before activation.
+        e.apply_block(&mk_block(
+            b_pre,
+            vec![HiveTransaction {
+                tx_id: "setup".into(),
+                operations: vec![
+                    l1_hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:DROP"),
+                    cj("alice", serde_json::json!({
+                        "op": "token.create", "symbol": "DROP", "precision": 3,
+                        "max_supply": "1000000", "initial_supply": "10000", "mintable": true
+                    })),
+                ],
+            }],
+        ))
+        .unwrap();
+
+        // Pre-activation block (BATCH_TOKEN_OPS_ACTIVATION_BLOCK - 1): both batch ops are ignored
+        // identically to prior releases (no state mutation, no tx_results, same state_root as empty).
+        let d_empty = tempdir().unwrap();
+        let e_empty = Engine::open(d_empty.path().join("empty.redb"), b_pre).unwrap();
+        e_empty
+            .apply_block(&mk_block(
+                b_pre,
+                vec![HiveTransaction {
+                    tx_id: "setup".into(),
+                    operations: vec![
+                        l1_hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:DROP"),
+                        cj("alice", serde_json::json!({
+                            "op": "token.create", "symbol": "DROP", "precision": 3,
+                            "max_supply": "1000000", "initial_supply": "10000", "mintable": true
+                        })),
+                    ],
+                }],
+            ))
+            .unwrap();
+        let pre_summary = e
+            .apply_block(&mk_block(
+                BATCH_TOKEN_OPS_ACTIVATION_BLOCK - 1,
+                vec![HiveTransaction {
+                    tx_id: "pre-batch".into(),
+                    operations: vec![
+                        cj("alice", serde_json::json!({
+                            "op": "token.issue_many", "symbol": "DROP",
+                            "recipients": [["bob", "500"], ["carol", "300"]]
+                        })),
+                        cj("alice", serde_json::json!({
+                            "op": "token.transfer_many", "symbol": "DROP",
+                            "recipients": [["bob", "100"], ["carol", "200"]]
+                        })),
+                    ],
+                }],
+            ))
+            .unwrap();
+        let empty_summary = e_empty
+            .apply_block(&mk_block(BATCH_TOKEN_OPS_ACTIVATION_BLOCK - 1, vec![]))
+            .unwrap();
+        assert_eq!(pre_summary.ops_applied, 0);
+        assert_eq!(pre_summary.state_root, empty_summary.state_root);
+        assert!(e.get_tx_results("pre-batch").unwrap().is_none());
+        assert_eq!(e.get_balance("alice", "DROP").unwrap(), 10_000);
+        assert_eq!(e.get_balance("bob", "DROP").unwrap(), 0);
+
+        // At activation block: issue_many + transfer_many with duplicate recipients (allowed & summed).
+        let act_summary = e
+            .apply_block(&mk_block(
+                BATCH_TOKEN_OPS_ACTIVATION_BLOCK,
+                vec![HiveTransaction {
+                    tx_id: "act-batch".into(),
+                    operations: vec![
+                        cj("alice", serde_json::json!({
+                            "op": "token.issue_many", "symbol": "DROP",
+                            "recipients": [["bob", "500"], ["carol", "300"], ["bob", "200"]],
+                            "memo": "airdrop 1"
+                        })),
+                        cj("alice", serde_json::json!({
+                            "op": "token.transfer_many", "symbol": "DROP",
+                            "recipients": [["dave", "1000"], ["erin", "2500"], ["dave", "500"]],
+                            "memo": "payout 1"
+                        })),
+                    ],
+                }],
+            ))
+            .unwrap();
+        assert_eq!(act_summary.ops_applied, 2);
+        for acct in ["alice", "bob", "carol", "dave", "erin"] {
+            assert!(act_summary.accounts.contains(&acct.to_string()), "missing {acct} in summary.accounts");
+        }
+        let tok = e.get_token("DROP").unwrap().unwrap();
+        assert_eq!(tok.supply, 11_000);
+        assert_eq!(e.get_balance("alice", "DROP").unwrap(), 6_000);
+        assert_eq!(e.get_balance("bob", "DROP").unwrap(), 700);
+        assert_eq!(e.get_balance("carol", "DROP").unwrap(), 300);
+        assert_eq!(e.get_balance("dave", "DROP").unwrap(), 1_500);
+        assert_eq!(e.get_balance("erin", "DROP").unwrap(), 2_500);
+
+        // Compact summary events contain total_amount, count, recipients, memo.
+        let evs = e.list_events_filtered(Some("alice"), Some(BATCH_TOKEN_OPS_ACTIVATION_BLOCK), None, None, 20).unwrap();
+        let issued_ev = evs.iter().find(|ev| ev.kind == "token.issued_many").unwrap();
+        assert_eq!(issued_ev.details["symbol"], "DROP");
+        assert_eq!(issued_ev.details["total_amount"], "1000");
+        assert_eq!(issued_ev.details["count"], 3);
+        assert_eq!(issued_ev.details["memo"], "airdrop 1");
+        assert_eq!(issued_ev.details["recipients"].as_array().unwrap().len(), 3);
+
+        let xfer_ev = evs.iter().find(|ev| ev.kind == "token.transferred_many").unwrap();
+        assert_eq!(xfer_ev.details["symbol"], "DROP");
+        assert_eq!(xfer_ev.details["total_amount"], "4000");
+        assert_eq!(xfer_ev.details["count"], 3);
+        assert_eq!(xfer_ev.details["memo"], "payout 1");
+        assert_eq!(xfer_ev.details["recipients"].as_array().unwrap().len(), 3);
+
+        // Atomic failure cases: none of these may partially mutate balances or supply.
+        let fail_summary = e
+            .apply_block(&mk_block(
+                BATCH_TOKEN_OPS_ACTIVATION_BLOCK + 1,
+                vec![HiveTransaction {
+                    tx_id: "fail-batches".into(),
+                    operations: vec![
+                        // Non-issuer cannot issue_many.
+                        cj("bob", serde_json::json!({
+                            "op": "token.issue_many", "symbol": "DROP", "recipients": [["carol", "10"]]
+                        })),
+                        // Exceeds max_supply (1,000,000 - 11,000 = 989,000 remaining).
+                        cj("alice", serde_json::json!({
+                            "op": "token.issue_many", "symbol": "DROP",
+                            "recipients": [["bob", "989000"], ["carol", "1"]]
+                        })),
+                        // Issue to @null rejects whole batch.
+                        cj("alice", serde_json::json!({
+                            "op": "token.issue_many", "symbol": "DROP",
+                            "recipients": [["bob", "10"], ["null", "10"]]
+                        })),
+                        // Zero amount rejects whole batch.
+                        cj("alice", serde_json::json!({
+                            "op": "token.transfer_many", "symbol": "DROP",
+                            "recipients": [["bob", "10"], ["carol", "0"]]
+                        })),
+                        // Self-transfer rejects whole batch.
+                        cj("alice", serde_json::json!({
+                            "op": "token.transfer_many", "symbol": "DROP",
+                            "recipients": [["bob", "10"], ["alice", "10"]]
+                        })),
+                        // Transfer to @null rejects whole batch.
+                        cj("alice", serde_json::json!({
+                            "op": "token.transfer_many", "symbol": "DROP",
+                            "recipients": [["bob", "10"], ["null", "10"]]
+                        })),
+                        // Insufficient balance (alice has 6,000; 5,000 + 1,001 = 6,001).
+                        cj("alice", serde_json::json!({
+                            "op": "token.transfer_many", "symbol": "DROP",
+                            "recipients": [["bob", "5000"], ["carol", "1001"]]
+                        })),
+                    ],
+                }],
+            ))
+            .unwrap();
+        assert_eq!(fail_summary.ops_applied, 0);
+        let fail_results = e.get_tx_results("fail-batches").unwrap().unwrap();
+        assert_eq!(fail_results.len(), 7);
+        assert!(fail_results.iter().all(|r| !r.ok));
+        assert_eq!(e.get_token("DROP").unwrap().unwrap().supply, 11_000);
+        assert_eq!(e.get_balance("alice", "DROP").unwrap(), 6_000);
+        assert_eq!(e.get_balance("bob", "DROP").unwrap(), 700);
+
+        // Full 200-recipient batch transfer succeeds in a single custom_json op.
+        let batch_200: Vec<serde_json::Value> = (0..MAX_BATCH_RECIPIENTS)
+            .map(|i| serde_json::json!([format!("rcpt{i:03}"), "10"]))
+            .collect();
+        let big_summary = e
+            .apply_block(&mk_block(
+                BATCH_TOKEN_OPS_ACTIVATION_BLOCK + 2,
+                vec![HiveTransaction {
+                    tx_id: "batch-200".into(),
+                    operations: vec![cj("alice", serde_json::json!({
+                        "op": "token.transfer_many", "symbol": "DROP",
+                        "recipients": batch_200, "memo": "200-way payout"
+                    }))],
+                }],
+            ))
+            .unwrap();
+        assert_eq!(big_summary.ops_applied, 1);
+        assert_eq!(e.get_balance("alice", "DROP").unwrap(), 4_000);
+        assert_eq!(e.get_balance("rcpt000", "DROP").unwrap(), 10);
+        assert_eq!(e.get_balance("rcpt199", "DROP").unwrap(), 10);
+    }
 }

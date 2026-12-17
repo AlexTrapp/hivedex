@@ -1493,6 +1493,15 @@ impl Engine {
                     HiveOperation::CustomJson(cj) => match parse_custom_json(cj) {
                         Ok(None) | Err(_) => {}
                         Ok(Some(parsed)) => {
+                            if block.block_num < BATCH_TOKEN_OPS_ACTIVATION_BLOCK
+                                && matches!(
+                                    parsed.op,
+                                    ProtocolOp::TokenIssueMany { .. }
+                                        | ProtocolOp::TokenTransferMany { .. }
+                                )
+                            {
+                                continue;
+                            }
                             let kind = op_kind_name(&parsed.op).to_string();
                             block_accounts.insert(parsed.sender.as_str().to_string());
                             if matches!(
@@ -1540,6 +1549,15 @@ impl Engine {
                                     for ev in &muts.events {
                                         block_event_kinds.insert(ev.0.clone());
                                         block_accounts.insert(ev.1.clone());
+                                    }
+                                    match &parsed.op {
+                                        ProtocolOp::TokenIssueMany { recipients, .. }
+                                        | ProtocolOp::TokenTransferMany { recipients, .. } => {
+                                            for r in recipients {
+                                                block_accounts.insert(r.to.as_str().to_string());
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                     let event_ids = apply_mutations(
                                         &w,
@@ -2765,6 +2783,77 @@ fn execute_protocol_op(
             ));
         }
 
+        ProtocolOp::TokenIssueMany {
+            symbol,
+            recipients,
+            memo,
+        } => {
+            if block_num < BATCH_TOKEN_OPS_ACTIVATION_BLOCK {
+                return Err(EngineError::Rejected(
+                    "batch token ops not active yet".into(),
+                ));
+            }
+            if recipients.is_empty() || recipients.len() > MAX_BATCH_RECIPIENTS {
+                return Err(EngineError::Rejected(
+                    "recipients must contain 1..=200 entries".into(),
+                ));
+            }
+            let mut tok = read_token_w(w, symbol.as_str())?
+                .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
+            if tok.issuer != sender {
+                return Err(EngineError::Rejected("only issuer can mint".into()));
+            }
+            if !tok.mintable {
+                return Err(EngineError::Rejected(
+                    "token minting is permanently disabled".into(),
+                ));
+            }
+            let mut total: u128 = 0;
+            for entry in recipients {
+                if entry.amount == 0 {
+                    return Err(EngineError::Rejected("amount must be > 0".into()));
+                }
+                if entry.to.as_str() == NULL_ACCOUNT {
+                    return Err(EngineError::Rejected("cannot issue to @null".into()));
+                }
+                total = total
+                    .checked_add(entry.amount)
+                    .ok_or(ProtocolError::Overflow)?;
+            }
+            let new_supply = tok
+                .supply
+                .checked_add(total)
+                .ok_or(ProtocolError::Overflow)?;
+            if new_supply > tok.max_supply {
+                return Err(EngineError::Rejected("exceeds max_supply".into()));
+            }
+            tok.supply = new_supply;
+            m.tokens.insert(symbol.as_str().to_string(), tok);
+            let mut ev_recipients = Vec::with_capacity(recipients.len());
+            for entry in recipients {
+                let bal = staged_balance(w, &m, entry.to.as_str(), symbol.as_str())?
+                    .checked_add(entry.amount)
+                    .ok_or(ProtocolError::Overflow)?;
+                m.balances
+                    .insert(balance_key(entry.to.as_str(), symbol.as_str()), bal);
+                ev_recipients.push(serde_json::json!([
+                    entry.to.as_str(),
+                    entry.amount.to_string(),
+                ]));
+            }
+            m.events.push((
+                "token.issued_many".into(),
+                sender.to_string(),
+                serde_json::json!({
+                    "symbol": symbol.as_str(),
+                    "total_amount": total.to_string(),
+                    "count": recipients.len(),
+                    "recipients": ev_recipients,
+                    "memo": memo,
+                }),
+            ));
+        }
+
         ProtocolOp::TokenRenounceMint { symbol } => {
             let mut tok = read_token_w(w, symbol.as_str())?
                 .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
@@ -2834,6 +2923,72 @@ fn execute_protocol_op(
                     "symbol": symbol.as_str(),
                     "to": to.as_str(),
                     "amount": amount.to_string(),
+                    "memo": memo,
+                }),
+            ));
+        }
+
+        ProtocolOp::TokenTransferMany {
+            symbol,
+            recipients,
+            memo,
+        } => {
+            if block_num < BATCH_TOKEN_OPS_ACTIVATION_BLOCK {
+                return Err(EngineError::Rejected(
+                    "batch token ops not active yet".into(),
+                ));
+            }
+            if recipients.is_empty() || recipients.len() > MAX_BATCH_RECIPIENTS {
+                return Err(EngineError::Rejected(
+                    "recipients must contain 1..=200 entries".into(),
+                ));
+            }
+            if read_token_w(w, symbol.as_str())?.is_none() {
+                return Err(EngineError::Rejected("token not found".into()));
+            }
+            let mut total: u128 = 0;
+            for entry in recipients {
+                if entry.amount == 0 {
+                    return Err(EngineError::Rejected("amount must be > 0".into()));
+                }
+                if entry.to.as_str() == NULL_ACCOUNT {
+                    return Err(EngineError::Rejected(
+                        "use token.burn instead of transferring to @null".into(),
+                    ));
+                }
+                if entry.to.as_str() == sender {
+                    return Err(EngineError::Rejected("cannot transfer to self".into()));
+                }
+                total = total
+                    .checked_add(entry.amount)
+                    .ok_or(ProtocolError::Overflow)?;
+            }
+            let from_bal = staged_balance(w, &m, sender, symbol.as_str())?;
+            if from_bal < total {
+                return Err(EngineError::Rejected("insufficient balance".into()));
+            }
+            m.balances
+                .insert(balance_key(sender, symbol.as_str()), from_bal - total);
+            let mut ev_recipients = Vec::with_capacity(recipients.len());
+            for entry in recipients {
+                let to_bal = staged_balance(w, &m, entry.to.as_str(), symbol.as_str())?
+                    .checked_add(entry.amount)
+                    .ok_or(ProtocolError::Overflow)?;
+                m.balances
+                    .insert(balance_key(entry.to.as_str(), symbol.as_str()), to_bal);
+                ev_recipients.push(serde_json::json!([
+                    entry.to.as_str(),
+                    entry.amount.to_string(),
+                ]));
+            }
+            m.events.push((
+                "token.transferred_many".into(),
+                sender.to_string(),
+                serde_json::json!({
+                    "symbol": symbol.as_str(),
+                    "total_amount": total.to_string(),
+                    "count": recipients.len(),
+                    "recipients": ev_recipients,
                     "memo": memo,
                 }),
             ));
@@ -4809,9 +4964,11 @@ fn op_kind_name(op: &ProtocolOp) -> &'static str {
         ProtocolOp::TokenDistributeStakers { .. } => "token.distribute_stakers",
         ProtocolOp::TokenClaimStakeRewards { .. } => "token.claim_stake_rewards",
         ProtocolOp::TokenIssue { .. } => "token.issue",
+        ProtocolOp::TokenIssueMany { .. } => "token.issue_many",
         ProtocolOp::TokenRenounceMint { .. } => "token.renounce_mint",
         ProtocolOp::TokenTransferIssuer { .. } => "token.transfer_issuer",
         ProtocolOp::TokenTransfer { .. } => "token.transfer",
+        ProtocolOp::TokenTransferMany { .. } => "token.transfer_many",
         ProtocolOp::TokenBurn { .. } => "token.burn",
         ProtocolOp::TokenSetMeta { .. } => "token.set_meta",
         ProtocolOp::TokenStake { .. } => "token.stake",

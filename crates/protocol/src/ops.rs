@@ -1,10 +1,37 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::constants::{MAX_PAYLOAD_BYTES, PROTOCOL_ID};
+use crate::constants::{MAX_BATCH_RECIPIENTS, MAX_PAYLOAD_BYTES, PROTOCOL_ID};
 use crate::types::{
     is_canonical_u128_str, normalize_and_validate_node_url, opt_u128_str, u128_str, validate_opt_memo,
     validate_opt_node_field, AccountName, CustomJsonOp, ProtocolError, Symbol, TokenMetadata,
 };
+
+/// Compact `[to, amount]` recipient entry inside `token.transfer_many` and `token.issue_many`.
+/// Wire format is a 2-element JSON array: `["alice", "1000"]`, with canonical base-10 `u128` amount.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchRecipient {
+    pub to: AccountName,
+    pub amount: u128,
+}
+
+impl Serialize for BatchRecipient {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        (&self.to, self.amount.to_string()).serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for BatchRecipient {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let (to, amount_str) = <(AccountName, String)>::deserialize(d)?;
+        if !is_canonical_u128_str(&amount_str) {
+            return Err(serde::de::Error::custom(
+                "expected canonical base-10 unsigned integer string",
+            ));
+        }
+        let amount = amount_str.parse::<u128>().map_err(serde::de::Error::custom)?;
+        Ok(Self { to, amount })
+    }
+}
 
 /// Block-by-block emission schedule for zero-custody Hive Power (HP) Delegation Fair Launches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -86,6 +113,15 @@ pub enum ProtocolOp {
         #[serde(default)]
         memo: Option<String>,
     },
+    /// Batch-mint tokens to `1..=MAX_BATCH_RECIPIENTS` recipients atomically (Active authority only;
+    /// active from `BATCH_TOKEN_OPS_ACTIVATION_BLOCK`). Duplicate recipients are allowed and summed.
+    #[serde(rename = "token.issue_many")]
+    TokenIssueMany {
+        symbol: Symbol,
+        recipients: Vec<BatchRecipient>,
+        #[serde(default)]
+        memo: Option<String>,
+    },
     #[serde(rename = "token.renounce_mint")]
     TokenRenounceMint { symbol: Symbol },
     /// Transfer issuer role to another Hive account (or `@null` to permanently freeze minting & metadata).
@@ -100,6 +136,15 @@ pub enum ProtocolOp {
         to: AccountName,
         #[serde(with = "u128_str")]
         amount: u128,
+        #[serde(default)]
+        memo: Option<String>,
+    },
+    /// Batch-transfer tokens to `1..=MAX_BATCH_RECIPIENTS` recipients atomically (Active authority only;
+    /// active from `BATCH_TOKEN_OPS_ACTIVATION_BLOCK`). Duplicate recipients are allowed and summed.
+    #[serde(rename = "token.transfer_many")]
+    TokenTransferMany {
+        symbol: Symbol,
+        recipients: Vec<BatchRecipient>,
         #[serde(default)]
         memo: Option<String>,
     },
@@ -280,6 +325,19 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
         | ProtocolOp::TokenTransfer { memo, .. }
         | ProtocolOp::TokenBurn { memo, .. }
         | ProtocolOp::TokenDistributeStakers { memo, .. } => validate_opt_memo(memo)?,
+        ProtocolOp::TokenIssueMany {
+            recipients, memo, ..
+        }
+        | ProtocolOp::TokenTransferMany {
+            recipients, memo, ..
+        } => {
+            if recipients.is_empty() || recipients.len() > MAX_BATCH_RECIPIENTS {
+                return Err(ProtocolError::InvalidPayload(
+                    "recipients must contain 1..=200 entries",
+                ));
+            }
+            validate_opt_memo(memo)?;
+        }
         ProtocolOp::NodeHeartbeat { state_root, .. } => {
             *state_root = state_root.trim().to_ascii_lowercase();
             if state_root.len() != 64 || !state_root.bytes().all(|b| b.is_ascii_hexdigit()) {

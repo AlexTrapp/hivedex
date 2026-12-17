@@ -5,7 +5,9 @@ import * as sdk from '../dist/index.js';
 import {
   buildOrderClaim,
   buildOrderCreate,
+  buildTokenIssueMany,
   buildTokenReserveAndCreate,
+  buildTokenTransferMany,
   computeRequiredClaimBurn,
   formatRawAmount,
   parseToRawAmount,
@@ -43,6 +45,8 @@ test('protocol constants match crates/protocol/src/constants.rs', () => {
   assert.equal(sdk.HIVEDEX_MIN_ORDER_HIVE_RAW, '100');
   assert.equal(sdk.HIVEDEX_PROTOCOL_TRADE_FEE_BPS, 25);
   assert.equal(sdk.HIVEDEX_MAX_PARTNER_FEE_BPS, 75);
+  assert.equal(sdk.HIVEDEX_MAX_PAYLOAD_BYTES, 8192);
+  assert.equal(sdk.HIVEDEX_MAX_BATCH_RECIPIENTS, 200);
 });
 
 test('builders for features the protocol does not have are gone', () => {
@@ -87,6 +91,12 @@ test('every builder emits the exact shape the Rust parser expects', () => {
   assert.deepEqual(activeJson(g.token_issue, 'alice'), {
     op: 'token.issue', symbol: 'PIZZA', to: 'bob', amount: '1000', memo: 'welcome',
   });
+  assert.deepEqual(activeJson(g.token_issue_many, 'alice'), {
+    op: 'token.issue_many',
+    symbol: 'PIZZA',
+    recipients: [['bob', '1000'], ['carol', '2500']],
+    memo: 'airdrop',
+  });
   assert.deepEqual(activeJson(g.token_renounce_mint, 'alice'), { op: 'token.renounce_mint', symbol: 'PIZZA' });
   assert.deepEqual(activeJson(g.token_transfer_issuer, 'alice'), {
     op: 'token.transfer_issuer', symbol: 'PIZZA', new_issuer: 'bob',
@@ -113,6 +123,12 @@ test('every builder emits the exact shape the Rust parser expects', () => {
   });
   assert.deepEqual(activeJson(g.token_transfer, 'alice'), {
     op: 'token.transfer', symbol: 'PIZZA', to: 'bob', amount: '500', memo: 'gift',
+  });
+  assert.deepEqual(activeJson(g.token_transfer_many, 'alice'), {
+    op: 'token.transfer_many',
+    symbol: 'PIZZA',
+    recipients: [['bob', '500'], ['carol', '750']],
+    memo: 'rewards',
   });
   assert.deepEqual(activeJson(g.token_burn, 'bob'), { op: 'token.burn', symbol: 'PIZZA', amount: '1000' });
 
@@ -171,4 +187,37 @@ test('builders reject inputs the protocol would reject or ignore', () => {
   // A 0 bps partner fee or the protocol fee account adds nothing, so the memo stays 3-part.
   assert.equal(buildOrderClaim({ ...claim, feeTo: 'peakd', feeBps: 0 })[1].memo, 'hivedex:claim:42:25000');
   assert.equal(buildOrderClaim({ ...claim, feeTo: 'hive-swap-fees', feeBps: 25 })[1].memo, 'hivedex:claim:42:25000');
+
+  // Batch token op bounds
+  assert.throws(() => buildTokenTransferMany({ sender: 'alice', symbol: 'PIZZA', recipients: [] }));
+  assert.throws(() => buildTokenIssueMany({ issuer: 'alice', symbol: 'PIZZA', recipients: [] }));
+  assert.throws(() => buildTokenTransferMany({ sender: 'alice', symbol: 'PIZZA', recipients: [{ to: 'alice', amountRaw: '10' }] }));
+  assert.throws(() => buildTokenTransferMany({ sender: 'alice', symbol: 'PIZZA', recipients: [{ to: 'null', amountRaw: '10' }] }));
+  assert.throws(() => buildTokenIssueMany({ issuer: 'alice', symbol: 'PIZZA', recipients: [{ to: 'null', amountRaw: '10' }] }));
+  assert.throws(() => buildTokenTransferMany({ sender: 'alice', symbol: 'PIZZA', recipients: [{ to: 'bob', amountRaw: '0' }] }));
+  const tooMany = Array.from({ length: 201 }, (_, i) => ({ to: `user${String(i).padStart(3, '0')}`, amountRaw: '10' }));
+  assert.throws(() => buildTokenTransferMany({ sender: 'alice', symbol: 'PIZZA', recipients: tooMany }));
+  const maxBatch = Array.from({ length: 200 }, (_, i) => ({ to: `user${String(i).padStart(3, '0')}`, amountRaw: '1000' }));
+  assert.doesNotThrow(() => buildTokenTransferMany({ sender: 'alice', symbol: 'PIZZA', recipients: maxBatch }));
+  const oversized = Array.from({ length: 200 }, (_, i) => ({
+    to: `longaccount${String(i).padStart(5, '0')}`,
+    amountRaw: '100000000000000000000000000',
+  }));
+  assert.throws(() => buildTokenTransferMany({ sender: 'alice', symbol: 'PIZZA', recipients: oversized }));
+  assert.throws(() =>
+    buildTokenTransferMany({
+      sender: 'alice',
+      symbol: 'PIZZA',
+      recipients: [{ to: 'bob', amountRaw: '10' }],
+      memo: 'x'.repeat(257),
+    }),
+  );
+  assert.throws(() =>
+    buildTokenIssueMany({
+      issuer: 'alice',
+      symbol: 'PIZZA',
+      recipients: [{ to: 'bob', amountRaw: '10' }],
+      memo: 'x'.repeat(257),
+    }),
+  );
 });

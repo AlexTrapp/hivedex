@@ -12,6 +12,14 @@ export const HIVEDEX_MAX_PARTNER_FEE_BPS = 75; // 0.75% max optional partner fee
 export const HIVEDEX_RESERVED_SYMBOLS = ['HIVE', 'HBD', 'VESTS', 'HP', 'STEEM', 'SBD'] as const;
 export const HIVEDEX_MIN_UNSTAKE_COOLDOWN_BLOCKS = 1200; // ~1 hour
 export const HIVEDEX_MAX_UNSTAKE_COOLDOWN_BLOCKS = 806400; // ~28 days
+export const HIVEDEX_MAX_PAYLOAD_BYTES = 8192; // Hive L1 custom_json byte limit
+export const HIVEDEX_MAX_MEMO_BYTES = 256; // Max optional L2 op memo byte length
+export const HIVEDEX_MAX_BATCH_RECIPIENTS = 200; // Max entries per token.transfer_many / token.issue_many
+
+export interface BatchRecipientInput {
+  to: string;
+  amountRaw: string;
+}
 
 export type L1Asset = 'HIVE' | 'HBD';
 
