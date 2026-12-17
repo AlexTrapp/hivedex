@@ -56,3 +56,114 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+
+      - name: Notify Discord node operators
+        if: ${{ secrets.DISCORD_RELEASE_WEBHOOK_URL != '' }}
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_RELEASE_WEBHOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, urllib.request
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          webhook = os.environ["DISCORD_WEBHOOK_URL"].strip()
+          if not webhook:
+              raise SystemExit(0)
+
+          def sh(*args):
+              return subprocess.check_output(args, text=True).strip()
+
+          # Find previous release tag (if any)
+          prev_tag = ""
+          try:
+              prev_tag = sh("git", "describe", "--tags", "--abbrev=0", f"{tag}^")
+          except Exception:
+              pass
+
+          # Detect if protocol consensus constants changed since previous tag
+          consensus_changed = False
+          if prev_tag:
+              try:
+                  diff_files = sh("git", "diff", "--name-only", f"{prev_tag}..{tag}").splitlines()
+                  consensus_changed = "crates/protocol/src/constants.rs" in diff_files or "crates/engine/src/executor.rs" in diff_files
+              except Exception:
+                  pass
+
+          # Get tag annotation message & commit list
+          tag_msg = ""
+          try:
+              tag_msg = sh("git", "tag", "-l", "--format=%(contents)", tag)
+          except Exception:
+              pass
+
+          log_range = f"{prev_tag}..{tag}" if prev_tag else f"{tag}"
+          commits = []
+          try:
+              raw = sh("git", "log", "--no-merges", "--pretty=format:- %s (`%h`)", "-n", "12", log_range)
+              commits = [ln for ln in raw.splitlines() if ln.strip()]
+          except Exception:
+              pass
+
+          release_url = f"https://github.com/{repo}/releases/tag/{tag}"
+          title = (
+              f"⚠️ HiveDEX {tag} — Node Update Required"
+              if consensus_changed
+              else f"🚀 HiveDEX {tag} Released"
+          )
+          color = 0xF59E0B if consensus_changed else 0x22C55E
+
+          parts = []
+          if tag_msg:
+              parts.append(tag_msg)
+          if commits:
+              parts.append("**Changes:**\n" + "\n".join(commits))
+          desc = "\n\n".join(parts).strip() or f"New signed HiveDEX node release `{tag}`."
+          if len(desc) > 2800:
+              desc = desc[:2790] + "\n…"
+
+          payload = {
+              "username": "HiveDEX Releases",
+              "embeds": [
+                  {
+                      "title": title,
+                      "url": release_url,
+                      "description": desc,
+                      "color": color,
+                      "fields": [
+                          {
+                              "name": "Auto-Updating Nodes (hivedex-update.timer)",
+                              "value": "Verifies SSH signature & restarts `hivedexd` automatically within ~10 min.",
+                              "inline": False,
+                          },
+                          {
+                              "name": "Manual Update",
+                              "value": f"```bash\ngit fetch --tags && git checkout {tag} && docker compose up -d --build hivedexd\n```",
+                              "inline": False,
+                          },
+                      ],
+                      "footer": {
+                          "text": f"{repo} · Check live node versions at https://hive-swap.com/nodes"
+                      },
+                  }
+              ],
+          }
+
+          req = urllib.request.Request(
+              webhook,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Content-Type": "application/json",
+                  "User-Agent": "hivedex-release-bot/1.0",
+              },
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  print(f"Discord notified: HTTP {resp.status}")
+          except Exception as exc:
+              print(f"::warning::Discord release webhook failed (non-fatal): {exc}")
+          PY

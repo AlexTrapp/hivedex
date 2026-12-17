@@ -13,8 +13,8 @@ use axum::routing::get;
 use axum::{Extension, Json, Router};
 use hivedex_engine::{CandleInterval, Engine, EngineError, IntentStatus, OrderStatus};
 use hivedex_protocol::{
-    AccountName, CHECKPOINT_INTERVAL, CLAIM_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW,
-    TOKEN_CREATE_FEE_ACCOUNT,
+    AccountName, BATCH_TOKEN_OPS_ACTIVATION_BLOCK, CHECKPOINT_INTERVAL, CLAIM_FEE_ACCOUNT,
+    SYMBOL_RESERVE_HIVE_RAW, TOKEN_CREATE_FEE_ACCOUNT,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -666,6 +666,7 @@ async fn health(State(st): State<AppState>) -> Response {
                     "reason": reason,
                     "protocol_id": s.protocol_id,
                     "version": s.version,
+                    "node_version": env!("CARGO_PKG_VERSION"),
                     "synced_block": s.synced_block,
                     "chain_lib": lib,
                     "blocks_behind": blocks_behind,
@@ -686,6 +687,8 @@ async fn status(State(st): State<AppState>) -> Response {
                 "ok": true,
                 "protocol_id": s.protocol_id,
                 "version": s.version,
+                "node_version": env!("CARGO_PKG_VERSION"),
+                "batch_token_ops_block": BATCH_TOKEN_OPS_ACTIVATION_BLOCK,
                 "genesis_block": s.genesis_block,
                 "synced_block": s.synced_block,
                 "chain_lib": lib,
