@@ -1149,23 +1149,37 @@ struct EventsQuery {
     #[serde(default)]
     account: Option<String>,
     #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
     block: Option<u64>,
     #[serde(default)]
     kind: Option<String>,
     #[serde(default)]
     tx_id: Option<String>,
     #[serde(default)]
+    before_event_id: Option<u64>,
+    #[serde(default)]
     limit: Option<usize>,
 }
 
 async fn list_events(State(st): State<AppState>, Query(q): Query<EventsQuery>) -> Response {
     let acct = q.account.map(|s| s.to_ascii_lowercase());
+    let to = q.to.map(|s| s.to_ascii_lowercase());
     let kind = q.kind.map(|s| s.to_ascii_lowercase());
     let tx_id = q.tx_id;
+    let before_event_id = q.before_event_id;
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let block = q.block;
     match run_engine("list_events", &st, move |e| {
-        e.list_events_filtered(acct.as_deref(), block, kind.as_deref(), tx_id.as_deref(), limit)
+        e.list_events_filtered_paged(
+            acct.as_deref(),
+            to.as_deref(),
+            block,
+            kind.as_deref(),
+            tx_id.as_deref(),
+            before_event_id,
+            limit,
+        )
     })
     .await
     {
@@ -1363,7 +1377,8 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(v["markets"][0]["symbol"], "HONEYPOT");
         assert_eq!(v["markets"][0]["total_trades"], 1);
-        assert_eq!(v["markets"][0]["total_volume_hive"], "4800");
+        // Market stats/candles record contractual `min_hive` (4500), never solver overpayment tips (4800).
+        assert_eq!(v["markets"][0]["total_volume_hive"], "4500");
 
         let (st, v) = get_json(&app, "/v1/markets/HONEYPOT/candles?interval=1h").await;
         assert_eq!(st, StatusCode::OK);

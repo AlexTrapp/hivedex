@@ -442,7 +442,7 @@ struct RpcEnvelope<T> {
     error: Option<Value>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct DynamicGlobalProperties {
     pub head_block_number: u64,
     pub head_block_id: String,
@@ -547,6 +547,33 @@ impl HiveBroadcaster {
         Ok(Self { client, nodes })
     }
 
+    async fn call_node<T: for<'de> Deserialize<'de>>(
+        &self,
+        node: &str,
+        payload: &Value,
+    ) -> Result<T> {
+        let resp = self
+            .client
+            .post(node)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| anyhow!("{node}: request error: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            bail!("{node}: HTTP {status}");
+        }
+        let env: RpcEnvelope<T> = resp
+            .json()
+            .await
+            .map_err(|e| anyhow!("{node}: decode error: {e}"))?;
+        if let Some(err) = env.error {
+            bail!("{node} RPC error: {err}");
+        }
+        env.result
+            .ok_or_else(|| anyhow!("{node}: empty RPC result"))
+    }
+
     async fn call<T: for<'de> Deserialize<'de>>(&self, method: &str, params: Value) -> Result<T> {
         let mut last_err = anyhow!("no Hive RPC nodes available");
         let payload = json!({
@@ -556,45 +583,57 @@ impl HiveBroadcaster {
             "params": params,
         });
         for node in &self.nodes {
-            match self.client.post(node).json(&payload).send().await {
-                Ok(resp) => {
-                    let status = resp.status();
-                    if !status.is_success() {
-                        last_err = anyhow!("{node}: HTTP {status}");
-                        continue;
-                    }
-                    match resp.json::<RpcEnvelope<T>>().await {
-                        Ok(env) => {
-                            if let Some(err) = env.error {
-                                // Don't retry definitive blockchain rejections on other nodes if tx was invalid
-                                last_err = anyhow!("{node} RPC error: {err}");
-                                continue;
-                            }
-                            if let Some(result) = env.result {
-                                return Ok(result);
-                            }
-                            last_err = anyhow!("{node}: empty RPC result");
-                        }
-                        Err(e) => last_err = anyhow!("{node}: decode error: {e}"),
-                    }
-                }
-                Err(e) => last_err = anyhow!("{node}: request error: {e}"),
+            match self.call_node::<T>(node, &payload).await {
+                Ok(result) => return Ok(result),
+                Err(e) => last_err = e,
             }
         }
         Err(last_err)
     }
 
+    /// Dynamic global properties confirmed by at least 2 agreeing Hive RPC endpoints (within 100
+    /// blocks) when `>= 2` nodes are configured. Returns the higher head block of the agreeing
+    /// pair so a single lagging/lying endpoint cannot trick expiry checks into paying expired ops.
     pub async fn get_dynamic_global_properties(&self) -> Result<DynamicGlobalProperties> {
-        self.call("condenser_api.get_dynamic_global_properties", json!([]))
-            .await
+        const MAX_HEAD_SPREAD: u64 = 100;
+        if self.nodes.len() < 2 {
+            return self
+                .call("condenser_api.get_dynamic_global_properties", json!([]))
+                .await;
+        }
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "condenser_api.get_dynamic_global_properties",
+            "params": [],
+        });
+        let mut collected: Vec<DynamicGlobalProperties> = Vec::new();
+        let mut last_err = anyhow!("no Hive RPC nodes available");
+        for node in &self.nodes {
+            match self.call_node::<DynamicGlobalProperties>(node, &payload).await {
+                Ok(dgp) if dgp.head_block_number > 0 => {
+                    if let Some(peer) = collected.iter().find(|prev| {
+                        prev.head_block_number.abs_diff(dgp.head_block_number) <= MAX_HEAD_SPREAD
+                    }) {
+                        return Ok(if dgp.head_block_number >= peer.head_block_number {
+                            dgp
+                        } else {
+                            peer.clone()
+                        });
+                    }
+                    collected.push(dgp);
+                }
+                Ok(_) => last_err = anyhow!("{node}: zero head_block_number"),
+                Err(e) => last_err = e,
+            }
+        }
+        bail!(
+            "Hive RPC DGP quorum not reached across {} node(s): {last_err}",
+            self.nodes.len()
+        )
     }
 
-    /// Fetch authorized `STM...` public keys from `active.key_auths` ONLY whose individual weight
-    /// meets or exceeds `active.weight_threshold` (never accepts `posting` keys or below-threshold multisig keys).
-    pub async fn get_account_authorized_pubkeys(&self, account: &str) -> Result<Vec<String>> {
-        let accounts: Vec<Value> = self
-            .call("condenser_api.get_accounts", json!([[account]]))
-            .await?;
+    fn extract_active_pubkeys(accounts: &[Value], account: &str) -> Result<Vec<String>> {
         let Some(acct) = accounts.first() else {
             bail!("Hive account @{account} not found");
         };
@@ -619,7 +658,47 @@ impl HiveBroadcaster {
                 }
             }
         }
+        keys.sort();
+        keys.dedup();
         Ok(keys)
+    }
+
+    /// Fetch authorized `STM...` public keys from `active.key_auths` ONLY whose individual weight
+    /// meets or exceeds `active.weight_threshold` (never accepts `posting` keys or below-threshold
+    /// multisig keys). Requires 2 distinct Hive RPC endpoints to agree on the exact key set when
+    /// `>= 2` endpoints are configured so a single compromised RPC cannot forge operator authority.
+    pub async fn get_account_authorized_pubkeys(&self, account: &str) -> Result<Vec<String>> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "condenser_api.get_accounts",
+            "params": [[account]],
+        });
+        if self.nodes.len() < 2 {
+            let accounts: Vec<Value> = self
+                .call("condenser_api.get_accounts", json!([[account]]))
+                .await?;
+            return Self::extract_active_pubkeys(&accounts, account);
+        }
+        let mut seen: Vec<Vec<String>> = Vec::new();
+        let mut last_err = anyhow!("no Hive RPC nodes available");
+        for node in &self.nodes {
+            match self.call_node::<Vec<Value>>(node, &payload).await {
+                Ok(accounts) => match Self::extract_active_pubkeys(&accounts, account) {
+                    Ok(keys) => {
+                        if seen.contains(&keys) {
+                            return Ok(keys);
+                        }
+                        seen.push(keys);
+                    }
+                    Err(e) => last_err = e,
+                },
+                Err(e) => last_err = e,
+            }
+        }
+        bail!(
+            "Hive RPC active-authority quorum not reached for @{account}: {last_err}"
+        )
     }
 
     /// Fetch live native L1 `(hive_raw, hbd_raw)` liquid balances for `account`.
@@ -840,6 +919,8 @@ impl HiveBroadcaster {
             "params": [signed],
         });
         let mut last_err = String::from("no Hive RPC nodes available");
+        let mut saw_ambiguous = false;
+        let mut saw_rpc_rejection = false;
         for node in &self.nodes {
             match self.client.post(node).json(&payload).send().await {
                 Ok(resp) if resp.status().is_success() => {
@@ -854,6 +935,7 @@ impl HiveBroadcaster {
                                     // Already known to the network (e.g. relayed by a node that then timed out).
                                     return Ok(local_tx_id);
                                 }
+                                saw_rpc_rejection = true;
                                 last_err = format!("{node} RPC error: {err}");
                             } else if let Some(resp) = env.result {
                                 let tx_id = resp
@@ -862,15 +944,30 @@ impl HiveBroadcaster {
                                     .unwrap_or(&local_tx_id);
                                 return Ok(tx_id.to_string());
                             } else {
+                                saw_ambiguous = true;
                                 last_err = format!("{node}: empty RPC result");
                             }
                         }
-                        Err(e) => last_err = format!("{node}: decode error: {e}"),
+                        Err(e) => {
+                            saw_ambiguous = true;
+                            last_err = format!("{node}: decode error: {e}");
+                        }
                     }
                 }
-                Ok(resp) => last_err = format!("{node}: HTTP {}", resp.status()),
-                Err(e) => last_err = format!("{node}: request error: {e}"),
+                Ok(resp) => {
+                    saw_ambiguous = true;
+                    last_err = format!("{node}: HTTP {}", resp.status());
+                }
+                Err(e) => {
+                    saw_ambiguous = true;
+                    last_err = format!("{node}: request error: {e}");
+                }
             }
+        }
+        if saw_rpc_rejection && !saw_ambiguous {
+            // Every contacted node returned an explicit blockchain rejection (e.g. RC, missing authority,
+            // expired tapos) with zero transport ambiguity: the transaction was definitively not accepted.
+            bail!("broadcast definitively rejected: {last_err}");
         }
         Err(BroadcastOutcomeUnknown(last_err).into())
     }

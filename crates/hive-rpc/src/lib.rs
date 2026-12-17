@@ -2,10 +2,12 @@
 //! and `condenser_api` encodings, with strict block integrity and response-size checks.
 //!
 //! Every block batch must be returned *identically* (after decoding) by at least `quorum`
-//! distinct endpoints before it is handed to the engine, and the LIB used for sync is the
-//! minimum LIB reported by `quorum` distinct endpoints. A single lying or compromised RPC
-//! node therefore cannot inject, alter, or censor operations, nor push the node past the
-//! real irreversible block.
+//! distinct endpoints before it is handed to the engine, and `get_dynamic_global_properties`
+//! requires an agreeing cluster of `quorum` endpoints within `MAX_DGP_SPREAD_BLOCKS` before
+//! returning the cluster's minimum LIB. Fewer than `quorum` lying or lagging endpoints cannot
+//! inject, alter, or stall sync. Note that `hivedexd` does not verify Hive witness block
+//! signatures or transaction merkle proofs — a coalition of `quorum` colluding RPC endpoints
+//! (or a single endpoint when `quorum == 1`) is within the operator's trust boundary.
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,6 +30,9 @@ pub const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum blocks requested per `block_api.get_block_range` call.
 pub const MAX_BLOCK_BATCH: u32 = 200;
+
+/// Maximum LIB spread (blocks, ~10 min) allowed between endpoints in an agreeing DGP quorum cluster.
+pub const MAX_DGP_SPREAD_BLOCKS: u64 = 200;
 
 /// Default number of distinct endpoints that must agree on every block batch and LIB.
 pub const DEFAULT_RPC_QUORUM: usize = 2;
@@ -337,9 +342,10 @@ impl HiveRpcClient {
         }
     }
 
-    /// Dynamic global properties confirmed by `quorum` distinct endpoints. The returned
-    /// `last_irreversible_block_num` (and `head_block_number`) is the MINIMUM reported,
-    /// so one endpoint cannot advance the node past the real LIB.
+    /// Dynamic global properties confirmed by an agreeing cluster of `quorum` distinct endpoints
+    /// whose reported `last_irreversible_block_num` values are within `MAX_DGP_SPREAD_BLOCKS`.
+    /// Returns the minimum LIB/head within that agreeing cluster so a single lagging or lying
+    /// endpoint can neither push sync past real LIB nor stall sync by reporting an ancient LIB.
     pub async fn get_dynamic_global_properties(
         &self,
     ) -> Result<DynamicGlobalProperties, HiveRpcError> {
@@ -359,21 +365,32 @@ impl HiveRpcClient {
                     }
                     Ok(dgp)
                 },
-                |r| r.len() >= quorum,
+                |r| dgp_quorum_cluster(r, quorum).is_some(),
             )
             .await;
         if results.is_empty() {
             return Err(self.no_result_error(fail));
         }
-        if results.len() < quorum {
+        let Some(cluster) = dgp_quorum_cluster(&results, quorum) else {
+            let detail: Vec<String> = results
+                .iter()
+                .map(|(i, d)| format!("{}=>lib={}", self.nodes[*i], d.last_irreversible_block_num))
+                .collect();
+            warn!(
+                answers = ?detail,
+                quorum,
+                "HIVE RPC ENDPOINTS DISAGREE on dynamic global properties; refusing to accept unconfirmed LIB"
+            );
             return Err(HiveRpcError::QuorumNotReached(format!(
-                "only {} of {quorum} required endpoints returned dynamic global properties",
+                "only {} endpoint(s) returned DGP without an agreeing cluster of {quorum} within {MAX_DGP_SPREAD_BLOCKS} blocks",
                 results.len()
             )));
-        }
-        self.cursor.store(results[0].0, Ordering::Relaxed);
-        let mut out = results[0].1.clone();
-        for (_, d) in &results[1..] {
+        };
+        let first = cluster[0];
+        self.cursor.store(results[first].0, Ordering::Relaxed);
+        let mut out = results[first].1.clone();
+        for &pos in &cluster[1..] {
+            let d = &results[pos].1;
             out.last_irreversible_block_num =
                 out.last_irreversible_block_num.min(d.last_irreversible_block_num);
             out.head_block_number = out.head_block_number.min(d.head_block_number);
@@ -453,6 +470,41 @@ impl HiveRpcClient {
         );
         Ok(blocks)
     }
+}
+
+/// Indices of at least `quorum` DGP results whose `last_irreversible_block_num` values all lie
+/// within `MAX_DGP_SPREAD_BLOCKS` of each other. Picks the highest-LIB agreeing cluster when
+/// multiple exist so a lagging cluster cannot stall sync.
+fn dgp_quorum_cluster(
+    results: &[(usize, DynamicGlobalProperties)],
+    quorum: usize,
+) -> Option<Vec<usize>> {
+    if results.len() < quorum {
+        return None;
+    }
+    let mut ordered: Vec<(u64, usize)> = results
+        .iter()
+        .enumerate()
+        .map(|(pos, (_, d))| (d.last_irreversible_block_num, pos))
+        .collect();
+    ordered.sort_by_key(|(lib, _)| *lib);
+    // Sliding window from highest LIB downward: find the highest cluster of size >= quorum
+    // whose max - min <= MAX_DGP_SPREAD_BLOCKS.
+    let mut best: Option<Vec<usize>> = None;
+    let mut right = ordered.len();
+    while right >= quorum {
+        let hi = ordered[right - 1].0;
+        let mut left = right - 1;
+        while left > 0 && hi.saturating_sub(ordered[left - 1].0) <= MAX_DGP_SPREAD_BLOCKS {
+            left -= 1;
+        }
+        if right - left >= quorum {
+            best = Some(ordered[left..right].iter().map(|(_, pos)| *pos).collect());
+            break;
+        }
+        right -= 1;
+    }
+    best
 }
 
 /// Index of a result whose decoded batch is identical to at least `quorum - 1` others.
@@ -971,10 +1023,16 @@ mod tests {
             other => panic!("unexpected op {other:?}"),
         }
 
-        // LIB is the minimum over the quorum, so a liar cannot push it forward.
-        let c = HiveRpcClient::with_quorum(vec![a, liar], 2).unwrap();
+        // Conflicting DGP (liar vs 1 honest) must fail quorum rather than stalling at the liar's LIB.
+        let c = HiveRpcClient::with_quorum(vec![a.clone(), liar.clone()], 2).unwrap();
+        let err = c.get_dynamic_global_properties().await.unwrap_err();
+        assert!(matches!(err, HiveRpcError::QuorumNotReached(_)), "{err}");
+
+        // With 2 honest endpoints + 1 liar reporting an ancient LIB, the liar is outvoted and
+        // the minimum LIB of the agreeing cluster is returned.
+        let c = HiveRpcClient::with_quorum(vec![liar, a, b.clone()], 2).unwrap();
         let dgp = c.get_dynamic_global_properties().await.unwrap();
-        assert_eq!(dgp.last_irreversible_block_num, 10_000_000);
+        assert_eq!(dgp.last_irreversible_block_num, 90_000_003);
 
         // Quorum 1 is single-endpoint trust (explicit opt-out).
         let c = HiveRpcClient::with_quorum(vec![b], 1).unwrap();

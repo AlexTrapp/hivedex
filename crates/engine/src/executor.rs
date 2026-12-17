@@ -1111,6 +1111,20 @@ impl Engine {
         tx_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<EventRecord>, EngineError> {
+        self.list_events_filtered_paged(account, None, block_num, kind, tx_id, None, limit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_events_filtered_paged(
+        &self,
+        account: Option<&str>,
+        to: Option<&str>,
+        block_num: Option<u64>,
+        kind: Option<&str>,
+        tx_id: Option<&str>,
+        before_event_id: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<EventRecord>, EngineError> {
         let r = self.begin_read()?;
         let t = r.open_table(EVENTS)?;
         let mut out = Vec::new();
@@ -1118,6 +1132,11 @@ impl Engine {
         let matches = |rec: &EventRecord| -> bool {
             if let Some(acct) = account {
                 if rec.actor != acct {
+                    return false;
+                }
+            }
+            if let Some(recipient) = to {
+                if rec.details.get("to").and_then(|v| v.as_str()) != Some(recipient) {
                     return false;
                 }
             }
@@ -1139,6 +1158,11 @@ impl Engine {
             for entry in idx.range((bn, 0)..=(bn, u64::MAX))? {
                 let (k, _) = entry?;
                 let (_, ev_id) = k.value();
+                if let Some(cursor) = before_event_id {
+                    if ev_id >= cursor {
+                        continue;
+                    }
+                }
                 let Some(v) = t.get(ev_id)? else { continue };
                 let rec: EventRecord = serde_json::from_slice(v.value())
                     .map_err(|e| EngineError::Storage(e.to_string()))?;
@@ -1154,6 +1178,29 @@ impl Engine {
         }
 
         let mut scanned = 0usize;
+        if let Some(cursor) = before_event_id {
+            if cursor == 0 {
+                return Ok(out);
+            }
+            for entry in t.range(0..cursor)?.rev() {
+                scanned += 1;
+                if scanned > MAX_EVENT_SCAN {
+                    break;
+                }
+                let (_, v) = entry?;
+                let rec: EventRecord = serde_json::from_slice(v.value())
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                if !matches(&rec) {
+                    continue;
+                }
+                out.push(rec);
+                if out.len() >= cap {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+
         for entry in t.iter()?.rev() {
             scanned += 1;
             if scanned > MAX_EVENT_SCAN {
@@ -1193,6 +1240,43 @@ impl Engine {
 
         let idx = r.open_table(EVENTS_BY_BLOCK)?;
         let events_tbl = r.open_table(EVENTS)?;
+        let claims_tbl = r.open_table(CLAIMS)?;
+        let intents_tbl = r.open_table(INTENTS)?;
+        let tokens_tbl = r.open_table(TOKENS)?;
+        let candles_tbl = r.open_table(CANDLES)?;
+
+        // Median recent 1h SWAP close (when >= 2 candles exist) bounds `intent.filled` SWAP
+        // scoring so a tiny dust SWAP intent with an inflated `min_hive` cannot farm volume.
+        let swap_prec: u8 = tokens_tbl
+            .get("SWAP")?
+            .and_then(|v| serde_json::from_slice::<TokenRecord>(v.value()).ok())
+            .map(|t| t.precision)
+            .unwrap_or(8);
+        let swap_ref_price: Option<f64> = {
+            let mut closes: Vec<f64> = Vec::new();
+            for entry in candles_tbl
+                .range(("SWAP", "1h", 0u64)..=("SWAP", "1h", u64::MAX))?
+                .rev()
+                .take(24)
+            {
+                let (_, v) = entry?;
+                if let Ok(c) = serde_json::from_slice::<CandleRecord>(v.value()) {
+                    if c.close.is_finite() && c.close > 0.0 {
+                        closes.push(c.close);
+                    }
+                }
+            }
+            if closes.len() >= 2 {
+                closes.sort_by(|a, b| a.total_cmp(b));
+                if closes.len() == 2 {
+                    Some(closes[0])
+                } else {
+                    Some(closes[closes.len() / 2])
+                }
+            } else {
+                None
+            }
+        };
 
         let is_excluded = |acct: &str| -> bool {
             acct.is_empty()
@@ -1227,12 +1311,21 @@ impl Engine {
                         .and_then(|v| v.as_str())
                         .and_then(|s| s.parse::<u128>().ok())
                         .unwrap_or(0);
-                    let hive_amt = rec
+                    let event_hive = rec
                         .details
                         .get("hive_amount")
                         .and_then(|v| v.as_str())
                         .and_then(|s| s.parse::<u128>().ok())
                         .unwrap_or(0);
+                    // Score contractual `claim.expected_hive`, never seller overpayment tips.
+                    let claim_expected = rec
+                        .details
+                        .get("claim_id")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|cid| claims_tbl.get(cid).ok().flatten())
+                        .and_then(|v| serde_json::from_slice::<ClaimRecord>(v.value()).ok())
+                        .map(|c| c.expected_hive);
+                    let hive_amt = claim_expected.map_or(event_hive, |exp| event_hive.min(exp));
                     if !is_excluded(buyer) && buyer != seller && proto_fee > 0 && hive_amt > 0 {
                         Some((buyer, hive_amt.min(MAX_SINGLE_EVENT_HIVE_RAW)))
                     } else {
@@ -1249,12 +1342,37 @@ impl Engine {
                         .and_then(|v| v.as_str())
                         .and_then(|s| s.parse::<u128>().ok())
                         .unwrap_or(0);
-                    let hive_amt = rec
+                    let event_hive = rec
                         .details
                         .get("hive_amount")
                         .and_then(|v| v.as_str())
                         .and_then(|s| s.parse::<u128>().ok())
                         .unwrap_or(0);
+                    let token_amt = rec
+                        .details
+                        .get("token_amount")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u128>().ok())
+                        .unwrap_or(0);
+                    // Score contractual `intent.min_hive`, never solver overpayment tips, and bound
+                    // by the SWAP median reference price when established so dust-token intents
+                    // cannot fabricate arbitrary HIVE volume.
+                    let intent_min = rec
+                        .details
+                        .get("intent_id")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|iid| intents_tbl.get(iid).ok().flatten())
+                        .and_then(|v| serde_json::from_slice::<IntentRecord>(v.value()).ok())
+                        .map(|i| i.min_hive);
+                    let mut hive_amt = intent_min.map_or(event_hive, |min_h| event_hive.min(min_h));
+                    if let Some(ref_p) = swap_ref_price {
+                        let tok_whole = (token_amt as f64) / 10f64.powi(swap_prec as i32);
+                        let cap_hive_f = tok_whole * ref_p * 2.5 * 1_000.0;
+                        if cap_hive_f.is_finite() && cap_hive_f >= 0.0 {
+                            let ref_cap = cap_hive_f.round() as u128;
+                            hive_amt = hive_amt.min(ref_cap);
+                        }
+                    }
                     if !is_excluded(seller)
                         && seller != solver
                         && token == "SWAP"
@@ -1986,12 +2104,17 @@ fn run_block_hooks(w: &WriteTransaction, block_num: u64) -> Result<OpMutations, 
     } else {
         block_num
     };
+    let max_expiries = if block_num >= SECURITY_V3_ACTIVATION_BLOCK {
+        MAX_EXPIRIES_PER_BLOCK_V3
+    } else {
+        MAX_EXPIRIES_PER_BLOCK
+    };
 
     // 1. Expire active claims whose window ended.
     let expired_claim_keys: Vec<(u64, u64)> = {
         let idx = w.open_table(ACTIVE_CLAIMS_BY_EXPIRY)?;
         idx.range(..=(fill_expiry_cutoff, u64::MAX))?
-            .take(MAX_EXPIRIES_PER_BLOCK)
+            .take(max_expiries)
             .map(|e| e.map(|(k, _)| k.value()))
             .collect::<Result<_, _>>()?
     };
@@ -2034,7 +2157,7 @@ fn run_block_hooks(w: &WriteTransaction, block_num: u64) -> Result<OpMutations, 
     let expired_order_keys: Vec<(u64, u64)> = {
         let idx = w.open_table(OPEN_ORDERS_BY_EXPIRY)?;
         idx.range(..=(block_num, u64::MAX))?
-            .take(MAX_EXPIRIES_PER_BLOCK)
+            .take(max_expiries)
             .map(|e| e.map(|(k, _)| k.value()))
             .collect::<Result<_, _>>()?
     };
@@ -2078,7 +2201,7 @@ fn run_block_hooks(w: &WriteTransaction, block_num: u64) -> Result<OpMutations, 
     let expired_intent_keys: Vec<(u64, u64)> = {
         let idx = w.open_table(OPEN_INTENTS_BY_EXPIRY)?;
         idx.range(..=(fill_expiry_cutoff, u64::MAX))?
-            .take(MAX_EXPIRIES_PER_BLOCK)
+            .take(max_expiries)
             .map(|e| e.map(|(k, _)| k.value()))
             .collect::<Result<_, _>>()?
     };
@@ -2121,7 +2244,7 @@ fn run_block_hooks(w: &WriteTransaction, block_num: u64) -> Result<OpMutations, 
     let matured_unstake_keys: Vec<(u64, u64)> = {
         let idx = w.open_table(PENDING_UNSTAKES_BY_UNLOCK)?;
         idx.range(..=(block_num, u64::MAX))?
-            .take(MAX_EXPIRIES_PER_BLOCK)
+            .take(max_expiries)
             .map(|e| e.map(|(k, _)| k.value()))
             .collect::<Result<_, _>>()?
     };
@@ -2283,8 +2406,22 @@ fn record_market_trade(
     if !price_hive.is_finite() || price_hive <= 0.0 {
         return Ok(());
     }
-    // Require >= 1.000 HIVE trade value to move candle OHLC/close & TWAP (prevents 1-raw-unit dust oracle spikes).
-    let updates_price = trade.hive_amount >= MIN_CANDLE_PRICE_HIVE_RAW;
+    let mut stats_tbl = w.open_table(MARKET_STATS)?;
+    let mut st: MarketStatsRecord = match stats_tbl.get(trade.symbol.as_str())? {
+        Some(v) => serde_json::from_slice(v.value())
+            .map_err(|e| EngineError::Storage(e.to_string()))?,
+        None => MarketStatsRecord {
+            symbol: trade.symbol.clone(),
+            ..Default::default()
+        },
+    };
+    // Require >= MIN_CANDLE_PRICE_HIVE_RAW to move candle OHLC/close, and ignore extreme >5x
+    // outlier spikes from tiny (< 1.000 HIVE) trades once a market has an established price.
+    let dust_outlier = st.total_trades >= 3
+        && st.last_price_hive > 0.0
+        && trade.hive_amount < 1_000
+        && (price_hive > st.last_price_hive * 5.0 || price_hive < st.last_price_hive * 0.2);
+    let updates_price = trade.hive_amount >= MIN_CANDLE_PRICE_HIVE_RAW && !dust_outlier;
 
     let mut c_tbl = w.open_table(CANDLES)?;
     let mut c_idx = w.open_table(CANDLES_BY_BUCKET)?;
@@ -2337,15 +2474,6 @@ fn record_market_trade(
         c_idx.insert((iv_str, bucket, trade.symbol.as_str()), ())?;
     }
 
-    let mut stats_tbl = w.open_table(MARKET_STATS)?;
-    let mut st: MarketStatsRecord = match stats_tbl.get(trade.symbol.as_str())? {
-        Some(v) => serde_json::from_slice(v.value())
-            .map_err(|e| EngineError::Storage(e.to_string()))?,
-        None => MarketStatsRecord {
-            symbol: trade.symbol.clone(),
-            ..Default::default()
-        },
-    };
     if updates_price || st.last_price_hive <= 0.0 {
         st.last_price_hive = price_hive;
     }
@@ -2382,7 +2510,11 @@ fn execute_protocol_op(
             metadata,
             hp_launch,
         } => {
-            if block_num >= SECURITY_V2_ACTIVATION_BLOCK {
+            if block_num >= SECURITY_V3_ACTIVATION_BLOCK {
+                if let Some(meta) = metadata {
+                    meta.validate_v3()?;
+                }
+            } else if block_num >= SECURITY_V2_ACTIVATION_BLOCK {
                 if let Some(meta) = metadata {
                     meta.validate_name_v2()?;
                 }
@@ -3024,7 +3156,9 @@ fn execute_protocol_op(
         }
 
         ProtocolOp::TokenSetMeta { symbol, metadata } => {
-            if block_num >= SECURITY_V2_ACTIVATION_BLOCK {
+            if block_num >= SECURITY_V3_ACTIVATION_BLOCK {
+                metadata.validate_v3()?;
+            } else if block_num >= SECURITY_V2_ACTIVATION_BLOCK {
                 metadata.validate_name_v2()?;
             }
             let mut tok = read_token_w(w, symbol.as_str())?
@@ -4066,7 +4200,19 @@ fn execute_l1_transfer(
                 match claim.status {
                     // Tokens are still reserved for this claim: on or before `expires_block` (the hook
                     // expires claims one block later), or past it while the expiry hook is backlogged.
-                    ClaimStatus::Active => {}
+                    ClaimStatus::Active => {
+                        if block_num >= SECURITY_V3_ACTIVATION_BLOCK && block_num > claim.expires_block {
+                            let order_still_open = read_order_w(w, claim.order_id)?
+                                .is_some_and(|o| {
+                                    o.status == OrderStatus::Open && o.expiry_block > block_num
+                                });
+                            if !order_still_open {
+                                return Err(EngineError::Rejected(
+                                    "claim expired and its order is no longer open".into(),
+                                ));
+                            }
+                        }
+                    }
                     ClaimStatus::Expired => {
                         let order = read_order_w(w, claim.order_id)?
                             .filter(|o| {
@@ -4211,6 +4357,7 @@ fn execute_l1_transfer(
             intent.status = IntentStatus::Filled;
             let token_sym = intent.token.clone();
             let sell_amt = intent.sell_amount;
+            let min_hive = intent.min_hive;
             let seller = intent.seller.clone();
             let solver = intent.solver.clone();
             let fee_to = intent.fee_to.clone();
@@ -4274,10 +4421,11 @@ fn execute_l1_transfer(
                     "referrer_fee": (protocol_fee + partner_fee).to_string(),
                 }),
             ));
+            // Candles use the intent's contractual `min_hive`; any overpayment is a tip to the seller, not a trade price.
             let trade = SettledTrade {
                 symbol: token_sym,
                 token_amount: sell_amt,
-                hive_amount: tr.amount_raw,
+                hive_amount: min_hive,
             };
             Ok(Some(("l1.fill_intent".into(), m, Some(trade))))
         }
@@ -5251,6 +5399,9 @@ fn execute_l1_delegate_vests(
             m.hp_launches_by_delegatee_del
                 .insert((dv.delegatee.clone(), sym.clone()));
             touched = true;
+            if block_num >= SECURITY_V3_ACTIVATION_BLOCK {
+                continue;
+            }
         }
 
         let dk = symbol_account_key(&sym, &dv.delegator);

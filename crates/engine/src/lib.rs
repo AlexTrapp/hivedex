@@ -175,17 +175,18 @@ mod tests {
         assert_eq!(e1.get_balance("mmbot", "HONEYPOT").unwrap(), 3_990_000);
         assert_eq!(e1.get_balance("hive-swap-fees", "HONEYPOT").unwrap(), 35_000);
 
-        // Native HIVE market candles & summary recorded automatically from both order fill + intent fill!
+        // Native HIVE market candles & summary record contractual notional (10_000 + 3_800 min_hive),
+        // excluding the 100-raw solver overpayment tip.
         let candles = e1.list_market_candles("HONEYPOT", CandleInterval::H1, 10).unwrap();
         assert_eq!(candles.len(), 1);
         assert_eq!(candles[0].trades, 2);
-        assert_eq!(candles[0].volume_hive, 13_900);
+        assert_eq!(candles[0].volume_hive, 13_800);
 
         let markets = e1.list_markets().unwrap();
         assert_eq!(markets.len(), 1);
         assert_eq!(markets[0].symbol, "HONEYPOT");
         assert_eq!(markets[0].total_trades, 2);
-        assert_eq!(markets[0].total_volume_hive, 13_900);
+        assert_eq!(markets[0].total_volume_hive, 13_800);
 
         // Archive vs Light node consensus parity!
         assert_eq!(e1.status().unwrap().state_root, e2.status().unwrap().state_root);

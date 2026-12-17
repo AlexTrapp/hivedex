@@ -139,6 +139,23 @@ impl MmLedger {
         Ok(())
     }
 
+    /// Clear a pre-committed `pending:*` refund marker after a definitive pre-send/rejected error.
+    /// Never removes a confirmed transaction ID.
+    pub fn clear_fill_refund_pending(&self, event_id: u64) -> Result<()> {
+        let w = self.db.begin_write()?;
+        {
+            let mut t = w.open_table(REFUNDED_FILLS)?;
+            let is_pending = t
+                .get(event_id)?
+                .is_some_and(|v| v.value().starts_with("pending:"));
+            if is_pending {
+                t.remove(event_id)?;
+            }
+        }
+        w.commit()?;
+        Ok(())
+    }
+
     /// Pre-commit an intent as pending BEFORE broadcasting native L1 HIVE (prevents double-pay on timeout/crash).
     pub fn mark_intent_pending(&self, intent_id: u64, now_unix: u64) -> Result<()> {
         let w = self.db.begin_write()?;
@@ -416,6 +433,22 @@ impl MmLedger {
         Ok(())
     }
 
+    /// Clear a pre-committed `pending:*` intent marker after a definitive pre-send/rejected error.
+    pub fn clear_intent_pending(&self, intent_id: u64) -> Result<()> {
+        let w = self.db.begin_write()?;
+        {
+            let mut paid = w.open_table(PAID_INTENTS)?;
+            let is_pending = paid
+                .get(intent_id)?
+                .is_some_and(|v| v.value().starts_with("pending:"));
+            if is_pending {
+                paid.remove(intent_id)?;
+            }
+        }
+        w.commit()?;
+        Ok(())
+    }
+
     pub fn is_buyback_claim_paid(&self, claim_id: u64) -> Result<bool> {
         let r = self.db.begin_read()?;
         let t = r.open_table(PAID_BUYBACK_CLAIMS)?;
@@ -427,6 +460,22 @@ impl MmLedger {
         {
             let mut t = w.open_table(PAID_BUYBACK_CLAIMS)?;
             t.insert(claim_id, tx_id)?;
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Clear a pre-committed `pending:*` buyback claim marker after a definitive pre-send/rejected error.
+    pub fn clear_buyback_claim_pending(&self, claim_id: u64) -> Result<()> {
+        let w = self.db.begin_write()?;
+        {
+            let mut t = w.open_table(PAID_BUYBACK_CLAIMS)?;
+            let is_pending = t
+                .get(claim_id)?
+                .is_some_and(|v| v.value().starts_with("pending:"));
+            if is_pending {
+                t.remove(claim_id)?;
+            }
         }
         w.commit()?;
         Ok(())

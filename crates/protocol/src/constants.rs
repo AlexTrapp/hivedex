@@ -19,6 +19,13 @@ pub const SECURITY_V2_ACTIVATION_BLOCK: u64 = 112_553_450;
 /// proportional fee unchanged for >= 10 HIVE claims).
 pub const UNIFIED_MIN_TRADE_ACTIVATION_BLOCK: u64 = 112_554_200;
 
+/// SECURITY_V3 consensus upgrade height (emergency security activation). Blocks below this replay
+/// byte-for-byte under prior rules; from this block on: finished HP-launch delegations short-circuit
+/// cleanly after index pruning, stale Active claims cannot settle cancelled/expired orders past
+/// `expires_block`, expiry processing capacity increases to `MAX_EXPIRIES_PER_BLOCK_V3`, and
+/// metadata URLs/descriptions reject invisible Unicode format (`Cf`) characters.
+pub const SECURITY_V3_ACTIVATION_BLOCK: u64 = 112_604_500;
+
 /// BATCH_TOKEN_OPS consensus upgrade height. Blocks below this ignore `token.transfer_many` and
 /// `token.issue_many` identically to prior releases; from this block on, both batch ops execute
 /// atomically for up to `MAX_BATCH_RECIPIENTS` recipients per `custom_json`.
@@ -126,8 +133,11 @@ pub const MAX_OPEN_INTENTS_PER_ACCOUNT_TOKEN: u64 = 10;
 /// Global safety ceiling on open sell intents per account across all markets combined.
 pub const MAX_OPEN_INTENTS_GLOBAL_PER_ACCOUNT: u64 = 200;
 
-/// Deterministic cap on order/claim/intent/unstake expirations processed per block.
+/// Deterministic cap on order/claim/intent/unstake expirations processed per block before `SECURITY_V3`.
 pub const MAX_EXPIRIES_PER_BLOCK: usize = 500;
+
+/// Expanded per-block expiry cap from `SECURITY_V3_ACTIVATION_BLOCK` to prevent queue starvation.
+pub const MAX_EXPIRIES_PER_BLOCK_V3: usize = 5_000;
 
 /// Anti-griefing L1 claim-lock fee to `CLAIM_FEE_ACCOUNT`:
 /// - Before `UNIFIED_MIN_TRADE_ACTIVATION_BLOCK`: `max(0.010 HIVE, 0.10% of hive_amount)`.

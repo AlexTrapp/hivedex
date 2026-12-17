@@ -529,3 +529,303 @@ fn security_v2_active_launch_count_prunes_finished_launches() {
         .contains(&("carol".to_string(), "LNCH".to_string())));
     w.abort().unwrap();
 }
+
+/// Overpaying a claim or SWAP intent by 250,000 HIVE must NEVER inflate `usage_leaderboard`
+/// volume or `SWAP` OHLCV candles beyond contractual notional (`expected_hive` / `min_hive`).
+#[test]
+fn overpayment_tips_do_not_inflate_leaderboard_or_candles() {
+    let dir = tempfile::tempdir().unwrap();
+    let b0 = UNIFIED_MIN_TRADE_ACTIVATION_BLOCK + 10;
+    let e = Engine::open(dir.path().join("db.redb"), b0).unwrap();
+
+    e.apply_block(&mk_block(
+        b0,
+        tx(
+            "setup".into(),
+            vec![
+                hive("alice", TOKEN_CREATE_FEE_ACCOUNT, 50_000, "hivedex:reserve:PWN"),
+                hive("carol", TOKEN_CREATE_FEE_ACCOUNT, 50_000, "hivedex:reserve:SWAP"),
+                cj(
+                    "alice",
+                    serde_json::json!({
+                        "op": "token.create", "symbol": "PWN", "precision": 3,
+                        "max_supply": "1000000", "initial_supply": "1000000", "mintable": false
+                    }),
+                ),
+                cj(
+                    "carol",
+                    serde_json::json!({
+                        "op": "token.create", "symbol": "SWAP", "precision": 3,
+                        "max_supply": "1000000", "initial_supply": "1000000", "mintable": false
+                    }),
+                ),
+                cj(
+                    "alice",
+                    serde_json::json!({
+                        "op": "order.create", "token": "PWN",
+                        "sell_amount": "1000", "want_hive": "100", "expiry_block": b0 + 500
+                    }),
+                ),
+                cj(
+                    "carol",
+                    serde_json::json!({
+                        "op": "intent.sell", "token": "SWAP",
+                        "sell_amount": "1000", "min_hive": "100",
+                        "solver": "dave", "expiry_block": b0 + 50
+                    }),
+                ),
+            ],
+        ),
+    ))
+    .unwrap();
+
+    e.apply_block(&mk_block(
+        b0 + 1,
+        tx(
+            "claim_and_overpay".into(),
+            vec![
+                hive("bob", CLAIM_FEE_ACCOUNT, 1, "hivedex:claim:1:100"),
+                hive("bob", "alice", 250_000_000, "hivedex:fill:1"),
+                hive("dave", "carol", 250_000_000, "hivedex:fill_intent:1"),
+            ],
+        ),
+    ))
+    .unwrap();
+
+    // Leaderboard must score contractual 100 raw (0.100 HIVE), never the 250,000 HIVE tip.
+    let (_, _, rows) = e.usage_leaderboard(10_000, 25).unwrap();
+    let bob = rows.iter().find(|r| r.account == "bob").expect("bob scored");
+    let carol = rows.iter().find(|r| r.account == "carol").expect("carol scored");
+    assert_eq!(bob.hive_volume_raw, 100);
+    assert_eq!(carol.hive_volume_raw, 100);
+
+    // SWAP candle must reflect contractual 0.100 HIVE / 1.000 SWAP = 0.100 HIVE, never 250,000.
+    let candles = e.list_market_candles("SWAP", CandleInterval::H1, 10).unwrap();
+    assert_eq!(candles.len(), 1);
+    assert!((candles[0].close - 0.1).abs() < 1e-9, "got close={}", candles[0].close);
+    assert_eq!(candles[0].volume_hive, 100);
+}
+
+/// SECURITY_V3: finished HP-launch delegations prune the index and short-circuit without mutating
+/// `HP_DELEGATORS` / `total_delegated_vests` or emitting `hp_launch.delegation_updated`.
+#[test]
+fn security_v3_finished_hp_launch_delegation_does_not_mutate_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let b0 = SECURITY_V3_ACTIVATION_BLOCK;
+    let e = Engine::open(dir.path().join("db.redb"), b0).unwrap();
+
+    e.apply_block(&mk_block(
+        b0,
+        tx(
+            "create".into(),
+            vec![
+                hive("carol", TOKEN_CREATE_FEE_ACCOUNT, 50_000, "hivedex:reserve:FIN"),
+                cj(
+                    "carol",
+                    serde_json::json!({
+                        "op": "token.create", "symbol": "FIN", "precision": 3,
+                        "max_supply": "1000000", "initial_supply": "0", "mintable": false,
+                        "hp_launch": { "delegatee": "carol", "duration_blocks": MIN_HP_LAUNCH_DURATION_BLOCKS }
+                    }),
+                ),
+            ],
+        ),
+    ))
+    .unwrap();
+
+    // Fast-forward stored launch state to finished while still present in HP_LAUNCHES_BY_DELEGATEE.
+    {
+        let w = e.begin_write().unwrap();
+        let mut tok = read_token_w(&w, "FIN").unwrap().unwrap();
+        let hp = tok.hp_launch.as_mut().unwrap();
+        hp.active_blocks_elapsed = hp.duration_blocks;
+        hp.last_reward_block = b0;
+        let b = serde_json::to_vec(&tok).unwrap();
+        w.open_table(TOKENS).unwrap().insert("FIN", b.as_slice()).unwrap();
+        w.commit().unwrap();
+    }
+
+    e.apply_block(&mk_block(
+        b0 + 1,
+        tx("late_del".into(), vec![delegate("dave", "carol", 5_000_000)]),
+    ))
+    .unwrap();
+
+    // Index pruned, zero state mutation to HP_DELEGATORS or total_delegated_vests, no event emitted.
+    let tok = e.get_token("FIN").unwrap().unwrap();
+    assert_eq!(tok.hp_launch.unwrap().total_delegated_vests, 0);
+    let evs = e
+        .list_events_filtered(Some("dave"), None, Some("hp_launch.delegation_updated"), None, 10)
+        .unwrap();
+    assert!(evs.is_empty());
+}
+
+/// SECURITY_V3: metadata URLs and descriptions reject invisible format chars (`Cf`, incl. U+061C);
+/// pre-V3 blocks preserve legacy acceptance.
+#[test]
+fn security_v3_rejects_invisible_format_chars_in_metadata_urls() {
+    let meta = TokenMetadata {
+        name: "Clean".into(),
+        website: "https://ex\u{061C}ample.com".into(),
+        ..Default::default()
+    };
+    assert!(meta.validate().is_ok());
+    assert!(meta.validate_name_v2().is_ok());
+    assert!(meta.validate_v3().is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let b0 = SECURITY_V3_ACTIVATION_BLOCK - 1;
+    let e = Engine::open(dir.path().join("db.redb"), b0).unwrap();
+    e.apply_block(&mk_block(
+        b0,
+        tx(
+            "pre_v3".into(),
+            vec![
+                hive("alice", TOKEN_CREATE_FEE_ACCOUNT, 50_000, "hivedex:reserve:PRE"),
+                cj(
+                    "alice",
+                    serde_json::json!({
+                        "op": "token.create", "symbol": "PRE", "precision": 3,
+                        "max_supply": "1000", "initial_supply": "1000", "mintable": false,
+                        "metadata": { "name": "Pre", "website": "https://ex\u{061C}ample.com" }
+                    }),
+                ),
+            ],
+        ),
+    ))
+    .unwrap();
+    assert!(e.get_token("PRE").unwrap().is_some());
+
+    e.apply_block(&mk_block(
+        b0 + 1,
+        tx(
+            "post_v3".into(),
+            vec![
+                hive("alice", TOKEN_CREATE_FEE_ACCOUNT, 50_000, "hivedex:reserve:POST"),
+                cj(
+                    "alice",
+                    serde_json::json!({
+                        "op": "token.create", "symbol": "POST", "precision": 3,
+                        "max_supply": "1000", "initial_supply": "1000", "mintable": false,
+                        "metadata": { "name": "Post", "website": "https://ex\u{061C}ample.com" }
+                    }),
+                ),
+            ],
+        ),
+    ))
+    .unwrap();
+    assert!(e.get_token("POST").unwrap().is_none());
+}
+
+/// Paged + recipient-filtered `list_events_filtered_paged` prevents 50+ spam `fill.unmatched`
+/// transfers from eclipsing an older eligible refund for our account.
+#[test]
+fn fill_unmatched_recipient_filter_and_cursor_pagination() {
+    let dir = tempfile::tempdir().unwrap();
+    let b0 = SECURITY_V3_ACTIVATION_BLOCK;
+    let e = Engine::open(dir.path().join("db.redb"), b0).unwrap();
+
+    // 1 genuine unmatched fill to mm-bot, followed by 60 spam unmatched fills to another account.
+    e.apply_block(&mk_block(
+        b0,
+        tx("victim".into(), vec![hive("alice", "mm-bot", 5_000, "hivedex:fill:999")]),
+    ))
+    .unwrap();
+    for k in 1..=60u64 {
+        e.apply_block(&mk_block(
+            b0 + k,
+            tx(format!("spam_{k}"), vec![hive("mallory", "mallory2", 1, "hivedex:fill:999")]),
+        ))
+        .unwrap();
+    }
+
+    // Unfiltered limit=50 misses the victim event; `to = Some("mm-bot")` finds it cleanly!
+    let unfiltered = e
+        .list_events_filtered(None, None, Some("fill.unmatched"), None, 50)
+        .unwrap();
+    assert!(!unfiltered.iter().any(|ev| ev.details["to"] == "mm-bot"));
+
+    let filtered = e
+        .list_events_filtered_paged(None, Some("mm-bot"), None, Some("fill.unmatched"), None, None, 50)
+        .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].details["from"], "alice");
+
+    // Cursor pagination (`before_event_id`) walks past the newest page.
+    let page1 = e
+        .list_events_filtered_paged(None, None, None, Some("fill.unmatched"), None, None, 30)
+        .unwrap();
+    assert_eq!(page1.len(), 30);
+    let cursor = page1.last().unwrap().event_id;
+    let page2 = e
+        .list_events_filtered_paged(None, None, None, Some("fill.unmatched"), None, Some(cursor), 35)
+        .unwrap();
+    assert_eq!(page2.len(), 31);
+    assert!(page2.iter().any(|ev| ev.details["to"] == "mm-bot"));
+}
+
+/// SECURITY_V3: a backlogged Active claim past `expires_block` cannot settle if the underlying
+/// order was cancelled or expired.
+#[test]
+fn security_v3_rejects_stale_active_claim_on_cancelled_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let b0 = SECURITY_V3_ACTIVATION_BLOCK;
+    let e = Engine::open(dir.path().join("db.redb"), b0).unwrap();
+
+    e.apply_block(&mk_block(
+        b0,
+        tx(
+            "setup".into(),
+            vec![
+                hive("alice", TOKEN_CREATE_FEE_ACCOUNT, 50_000, "hivedex:reserve:STALE"),
+                cj(
+                    "alice",
+                    serde_json::json!({
+                        "op": "token.create", "symbol": "STALE", "precision": 3,
+                        "max_supply": "100000", "initial_supply": "100000", "mintable": false
+                    }),
+                ),
+                cj(
+                    "alice",
+                    serde_json::json!({
+                        "op": "order.create", "token": "STALE",
+                        "sell_amount": "10000", "want_hive": "1000", "expiry_block": b0 + 500
+                    }),
+                ),
+            ],
+        ),
+    ))
+    .unwrap();
+
+    e.apply_block(&mk_block(
+        b0 + 1,
+        tx(
+            "claim_and_cancel".into(),
+            vec![
+                hive("bob", CLAIM_FEE_ACCOUNT, 1, "hivedex:claim:1:100"),
+                cj("alice", serde_json::json!({ "op": "order.cancel", "order_id": 1 })),
+            ],
+        ),
+    ))
+    .unwrap();
+
+    // Simulate a backlogged expiry hook: move claim #1's `expires_block` behind `b0 + 2` while
+    // keeping its status `Active`, then try to fill it on block `b0 + 2`.
+    {
+        let w = e.begin_write().unwrap();
+        let mut claim = read_claim_w(&w, 1).unwrap().unwrap();
+        claim.expires_block = b0 + 1;
+        let b = serde_json::to_vec(&claim).unwrap();
+        w.open_table(CLAIMS).unwrap().insert(1, b.as_slice()).unwrap();
+        w.commit().unwrap();
+    }
+
+    let r = e
+        .apply_block(&mk_block(
+            b0 + 2,
+            tx("stale_fill".into(), vec![hive("bob", "alice", 100, "hivedex:fill:1")]),
+        ))
+        .unwrap();
+    assert_eq!(r.ops_applied, 0);
+    assert_eq!(read_claim(&e, 1).unwrap().status, ClaimStatus::Active);
+}

@@ -4,10 +4,11 @@ mod ledger;
 mod strategy;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use axum::extract::{Query, State};
@@ -312,10 +313,9 @@ struct SharedState {
     last_token_sync_unix: RwLock<u64>,
     last_dist_attempt_unix: RwLock<u64>,
     last_announce_tokens: RwLock<Vec<String>>,
+    last_poll_unix: AtomicU64,
     ledger: Arc<MmLedger>,
     rpc_client: Client,
-    /// Hardened no-redirect HTTP client for external node `/health` & points fetches.
-    probe_client: Client,
     hivedex_rpc_url: String,
     hive: HiveBroadcaster,
     active_key: Option<HivePrivateKey>,
@@ -734,10 +734,18 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Response {
         .map(|v| v.len())
         .unwrap_or(0);
 
+    let last_poll = st.last_poll_unix.load(Ordering::Relaxed);
+    let poll_age_secs = if last_poll > 0 {
+        Some(now_unix_secs().saturating_sub(last_poll))
+    } else {
+        None
+    };
+
     Json(json!({
         "ok": true,
         "engine": "hivedex-mm-rust-v2",
         "account": st.account,
+        "poll_age_secs": poll_age_secs,
         "curve_enabled": st.curve_enabled,
         "buyback": st.buyback.as_ref().map(|b| json!({
             "token": b.token,
@@ -1092,11 +1100,17 @@ async fn hot_reload_toml_if_changed(st: &Arc<SharedState>) {
 }
 
 fn parse_fund_memo(memo: &str) -> Option<String> {
+    const PREFIX: &[u8] = b"mm:fund:";
     let trimmed = memo.trim();
-    if trimmed.len() <= 8 || !trimmed[..8].eq_ignore_ascii_case("mm:fund:") {
+    let head = trimmed.as_bytes().get(..PREFIX.len())?;
+    if !head.eq_ignore_ascii_case(PREFIX) {
         return None;
     }
-    let sym = trimmed[8..].trim().to_ascii_uppercase();
+    // Safe: `head` matched 8 ASCII bytes, so byte offset 8 is guaranteed a UTF-8 char boundary.
+    let sym = trimmed[PREFIX.len()..].trim().to_ascii_uppercase();
+    if sym.is_empty() {
+        return None;
+    }
     Symbol::parse(&sym).ok()?;
     Some(sym)
 }
@@ -1473,29 +1487,51 @@ async fn refund_unmatched_fills(st: &Arc<SharedState>, status: &StatusResp, now:
     }
     *st.last_refund_scan_unix.write().await = now;
 
-    let Ok(resp) = st
-        .rpc_client
-        .get(format!(
-            "{}/v1/events?kind=fill.unmatched&limit=50",
-            st.hivedex_rpc_url
-        ))
-        .send()
-        .await
-    else {
-        return;
-    };
-    if !resp.status().is_success() {
-        return;
+    // Paginate recipient-filtered `fill.unmatched` events backward so cheap spam (to other accounts
+    // or tiny sub-minimum transfers) cannot eclipse older refundable fills within the window.
+    let mut candidates: Vec<RefundCandidate> = Vec::new();
+    let mut before_event_id: Option<u64> = None;
+    let min_block = status
+        .synced_block
+        .saturating_sub(AUTO_REFUND_MAX_AGE_BLOCKS);
+    for _page in 0..5 {
+        let mut url = format!(
+            "{}/v1/events?kind=fill.unmatched&to={}&limit=100",
+            st.hivedex_rpc_url, st.account
+        );
+        if let Some(cursor) = before_event_id {
+            url.push_str(&format!("&before_event_id={cursor}"));
+        }
+        let Ok(resp) = st.rpc_client.get(&url).send().await else {
+            break;
+        };
+        if !resp.status().is_success() {
+            break;
+        }
+        let Ok(ev_list) = resp.json::<EventsListResp>().await else {
+            break;
+        };
+        if ev_list.events.is_empty() {
+            break;
+        }
+        let mut oldest_id: Option<u64> = None;
+        let mut reached_age_limit = false;
+        for ev in &ev_list.events {
+            oldest_id = Some(oldest_id.map_or(ev.event_id, |prev| prev.min(ev.event_id)));
+            if ev.block_num > 0 && ev.block_num < min_block {
+                reached_age_limit = true;
+            }
+            if let Some(cand) =
+                parse_refundable_unmatched_fill(ev, &st.account, status.synced_block)
+            {
+                candidates.push(cand);
+            }
+        }
+        if reached_age_limit || ev_list.events.len() < 100 || oldest_id.unwrap_or(0) == 0 {
+            break;
+        }
+        before_event_id = oldest_id;
     }
-    let Ok(ev_list) = resp.json::<EventsListResp>().await else {
-        return;
-    };
-
-    let candidates: Vec<RefundCandidate> = ev_list
-        .events
-        .iter()
-        .filter_map(|ev| parse_refundable_unmatched_fill(ev, &st.account, status.synced_block))
-        .collect();
     if candidates.is_empty() {
         return;
     }
@@ -1585,43 +1621,70 @@ async fn refund_unmatched_fills(st: &Arc<SharedState>, status: &StatusResp, now:
                     "auto-refunded unmatched hivedex:fill transfer"
                 );
             }
-            Err(e) => {
+            Err(e) if e.is::<BroadcastOutcomeUnknown>() => {
                 warn!(
                     event_id = cand.event_id,
                     claim_id = cand.claim_id,
                     buyer = %cand.buyer,
                     error = %e,
-                    "unmatched-fill refund broadcast error (left pending in ledger to prevent double-refund)"
+                    "unmatched-fill refund broadcast outcome unknown (left pending in ledger to prevent double-refund)"
+                );
+            }
+            Err(e) => {
+                let _ = st.ledger.clear_fill_refund_pending(cand.event_id);
+                warn!(
+                    event_id = cand.event_id,
+                    claim_id = cand.claim_id,
+                    buyer = %cand.buyer,
+                    error = %e,
+                    "unmatched-fill refund definitively not sent; cleared pending marker for retry"
                 );
             }
         }
     }
 }
 
+fn is_public_ipv4(v4: Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    !v4.is_private()
+        && !v4.is_loopback()
+        && !v4.is_link_local()
+        && !v4.is_broadcast()
+        && !v4.is_documentation()
+        && !v4.is_unspecified()
+        && !v4.is_multicast()
+        && !(a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
+        && !(a == 0) // 0.0.0.0/8 "this network"
+        && !(a >= 240) // 240.0.0.0/4 reserved
+}
+
 fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            !v4.is_private()
-                && !v4.is_loopback()
-                && !v4.is_link_local()
-                && !v4.is_broadcast()
-                && !v4.is_documentation()
-                && !v4.is_unspecified()
-                && !v4.is_multicast()
-                && !(a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
-        }
+        IpAddr::V4(v4) => is_public_ipv4(v4),
         IpAddr::V6(v6) => {
-            let seg0 = v6.segments()[0];
+            // Canonicalize IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1) so they cannot bypass IPv4 checks.
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ipv4(v4);
+            }
+            let segs = v6.segments();
+            let seg0 = segs[0];
             let is_ula = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
             let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
-            !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast() && !is_ula && !is_link_local
+            let is_doc = seg0 == 0x2001 && segs[1] == 0x0db8; // 2001:db8::/32
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !is_ula
+                && !is_link_local
+                && !is_doc
         }
     }
 }
 
-/// Extract normalized host from an `https://` URL and verify all resolved DNS A/AAAA records are public IPs.
-async fn resolve_safe_https_host(url_str: &str) -> Option<(String, IpAddr)> {
+/// Extract normalized `(host, port, vetted_ip)` from an `https://` URL and verify all resolved
+/// DNS A/AAAA records are public IPs. Callers should pass `(host, port, ip)` to
+/// `build_pinned_probe_client` so `reqwest` connects only to the vetted IP (no DNS rebinding TOCTOU).
+async fn resolve_safe_https_host(url_str: &str) -> Option<(String, u16, IpAddr)> {
     let trimmed = url_str.trim().trim_end_matches('/');
     let rest = trimmed.strip_prefix("https://")?;
     let authority = rest.split('/').next()?;
@@ -1630,6 +1693,9 @@ async fn resolve_safe_https_host(url_str: &str) -> Option<(String, IpAddr)> {
     }
     let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
         let port = p.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
         (h.to_ascii_lowercase(), port)
     } else {
         (authority.to_ascii_lowercase(), 443u16)
@@ -1653,7 +1719,45 @@ async fn resolve_safe_https_host(url_str: &str) -> Option<(String, IpAddr)> {
             first_ip = Some(sa.ip());
         }
     }
-    first_ip.map(|ip| (host, ip))
+    first_ip.map(|ip| (host, port, ip))
+}
+
+/// Build a hardened no-redirect HTTPS client pinned to a single already-vetted `(host -> ip:port)`
+/// mapping, preserving TLS SNI and Host header while eliminating DNS-rebinding TOCTOU.
+fn build_pinned_probe_client(host: &str, port: u16, ip: IpAddr) -> Option<Client> {
+    Client::builder()
+        .timeout(Duration::from_secs(4))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("hivedex-mm-probe/0.2")
+        .resolve(host, SocketAddr::new(ip, port))
+        .build()
+        .ok()
+}
+
+/// Compute a manipulation-resistant reference close price from recent 1h candles.
+/// - Fewer than 2 valid candles -> `None` (caller fails closed unless an absolute ceiling is set).
+/// - Exactly 2 valid candles -> conservative `min(c0, c1)` so 1 spike candle cannot lift the cap.
+/// - 3+ valid candles -> median close across all valid candles (immune to isolated wash spikes).
+fn compute_buyback_candle_reference(candles: &[CandleRecord]) -> Option<f64> {
+    let mut closes: Vec<f64> = candles
+        .iter()
+        .filter_map(|c| {
+            if c.close.is_finite() && c.close > 0.0 {
+                Some(c.close)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if closes.len() < 2 {
+        return None;
+    }
+    closes.sort_by(|a, b| a.total_cmp(b));
+    if closes.len() == 2 {
+        Some(closes[0])
+    } else {
+        Some(closes[closes.len() / 2])
+    }
 }
 
 /// Returns `Some((root, count))` if at least 2 distinct staked peers at our exact `synced_block`
@@ -1722,12 +1826,12 @@ async fn fetch_challenge(
 /// against our own node (`hivedex_rpc_url`, which must be the internal listener).
 async fn verify_node_challenge(
     st: &SharedState,
+    peer_client: &Client,
     base_url: &str,
     operator: &str,
     own_checkpoints: &[u64],
 ) -> Result<u64, String> {
-    let theirs: Vec<u64> = match st
-        .probe_client
+    let theirs: Vec<u64> = match peer_client
         .get(format!("{base_url}/v1/challenge/checkpoints"))
         .timeout(Duration::from_secs(3))
         .send()
@@ -1756,7 +1860,7 @@ async fn verify_node_challenge(
     let mut nonce = [0u8; 32];
     getrandom::getrandom(&mut nonce).map_err(|e| format!("rng failed: {e}"))?;
     let nonce = hex::encode(nonce);
-    let got = fetch_challenge(&st.probe_client, base_url, operator, &nonce, block).await?;
+    let got = fetch_challenge(peer_client, base_url, operator, &nonce, block).await?;
     let expected = fetch_challenge(&st.rpc_client, &st.hivedex_rpc_url, operator, &nonce, block)
         .await
         .map_err(|e| format!("own node could not compute the expected value ({e}); HIVEDEX_RPC_URL must be the internal listener"))?;
@@ -1987,7 +2091,16 @@ async fn run_buyback_tick(
                 amount_hive_raw: claim.expected_hive,
                 memo,
             };
-            let tx_id = st.hive.broadcast_ops(&[op], key).await?;
+            let tx_id = match st.hive.broadcast_ops(&[op], key).await {
+                Ok(tx_id) => tx_id,
+                Err(e) if e.is::<BroadcastOutcomeUnknown>() => {
+                    return Err(e);
+                }
+                Err(e) => {
+                    let _ = st.ledger.clear_buyback_claim_pending(claim.claim_id);
+                    return Err(e);
+                }
+            };
             st.ledger.mark_buyback_claim_paid(claim.claim_id, &tx_id)?;
             info!(
                 claim_id = claim.claim_id,
@@ -2094,44 +2207,58 @@ async fn run_buyback_tick(
                     );
                 }
 
+                // Pre-filter and sort eligible nodes by descending staked SWAP weight so
+                // alphabetically-early low-stake sybils cannot starve honest high-stake nodes.
+                let mut eligible_nodes: Vec<(u128, NodeRecord)> = nodes
+                    .into_iter()
+                    .filter_map(|node| {
+                        let &weight = staker_weights.get(&node.account)?;
+                        if weight < min_node_stake_raw {
+                            return None;
+                        }
+                        let recent_hb = node
+                            .last_heartbeat_block
+                            .is_some_and(|hb| status.synced_block.saturating_sub(hb) <= 28_800);
+                        if !recent_hb {
+                            return None;
+                        }
+                        Some((weight, node))
+                    })
+                    .collect();
+                eligible_nodes
+                    .sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.account.cmp(&b.1.account)));
+
                 let mut seen_accts = BTreeSet::new();
                 let mut seen_hosts = BTreeSet::new();
                 let mut seen_ips = BTreeSet::new();
                 let mut matching_peers = 0usize;
                 let mut divergent_roots: BTreeMap<String, usize> = BTreeMap::new();
                 let mut probe_budget = 0usize;
-                for node in nodes {
-                    if probe_budget >= 32 {
+                let probe_started = Instant::now();
+                for (weight, node) in eligible_nodes {
+                    if probe_budget >= 128 || probe_started.elapsed() >= Duration::from_secs(25) {
                         break;
                     }
-                    let Some(&weight) = staker_weights.get(&node.account) else {
-                        continue;
-                    };
-                    if weight < min_node_stake_raw || !seen_accts.insert(node.account.clone()) {
-                        continue;
-                    }
-                    // Require an on-chain verified `node.heartbeat` within the last 24h (~28,800 blocks)
-                    let recent_hb = node
-                        .last_heartbeat_block
-                        .is_some_and(|hb| status.synced_block.saturating_sub(hb) <= 28_800);
-                    if !recent_hb {
+                    if !seen_accts.insert(node.account.clone()) {
                         continue;
                     }
                     let base_url = node.url.trim().trim_end_matches('/');
-                    let Some((host, ip)) = resolve_safe_https_host(base_url).await else {
+                    let Some((host, port, ip)) = resolve_safe_https_host(base_url).await else {
                         continue;
                     };
                     // Block free-riding on the official HiveSwap RPC URL or sharing one server across Sybil accounts.
                     if host == OFFICIAL_RPC_HOST && node.account != OFFICIAL_RPC_ACCOUNT {
                         continue;
                     }
-                    if !seen_hosts.insert(host) || !seen_ips.insert(ip) {
+                    if !seen_hosts.insert(host.clone()) || !seen_ips.insert(ip) {
                         continue;
                     }
+                    let Some(peer_client) = build_pinned_probe_client(&host, port, ip) else {
+                        continue;
+                    };
                     probe_budget += 1;
                     let health_url = format!("{base_url}/health");
-                    let probe = match st
-                        .probe_client
+                    let probe = match peer_client
                         .get(&health_url)
                         .timeout(Duration::from_secs(3))
                         .send()
@@ -2160,7 +2287,14 @@ async fn run_buyback_tick(
                         continue;
                     }
                     // `node.account` is the on-chain announcer; `base_url` its announced URL.
-                    match verify_node_challenge(st, base_url, &node.account, &own_checkpoints).await
+                    match verify_node_challenge(
+                        st,
+                        &peer_client,
+                        base_url,
+                        &node.account,
+                        &own_checkpoints,
+                    )
+                    .await
                     {
                         Ok(block) => {
                             info!(account = %node.account, block, "node passed proof-of-indexing challenge");
@@ -2188,21 +2322,35 @@ async fn run_buyback_tick(
             let mut usage_weights: Vec<(String, u128)> = Vec::new();
             if bb.usage_bps > 0 {
                 // Default to hivedexd's deterministic on-chain `/v1/leaderboard/usage` endpoint;
-                // only call an external HTTPS URL if the operator explicitly configured `MM_BUYBACK_POINTS_URL`.
+                // only call an external HTTPS URL if the operator explicitly configured `MM_BUYBACK_POINTS_URL`
+                // and it resolves to a vetted public IP.
                 let resp_res = if bb.points_url.starts_with("https://") {
-                    st.probe_client
-                        .get(&bb.points_url)
-                        .timeout(Duration::from_secs(4))
-                        .send()
-                        .await
+                    if let Some((host, port, ip)) = resolve_safe_https_host(&bb.points_url).await {
+                        if let Some(pinned) = build_pinned_probe_client(&host, port, ip) {
+                            Some(
+                                pinned
+                                    .get(&bb.points_url)
+                                    .timeout(Duration::from_secs(4))
+                                    .send()
+                                    .await,
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        warn!(url = %bb.points_url, "skipping MM_BUYBACK_POINTS_URL: failed safe public-IP validation");
+                        None
+                    }
                 } else {
-                    st.rpc_client
-                        .get(format!("{}/v1/leaderboard/usage?limit=25", st.hivedex_rpc_url))
-                        .timeout(Duration::from_secs(4))
-                        .send()
-                        .await
+                    Some(
+                        st.rpc_client
+                            .get(format!("{}/v1/leaderboard/usage?limit=25", st.hivedex_rpc_url))
+                            .timeout(Duration::from_secs(4))
+                            .send()
+                            .await,
+                    )
                 };
-                if let Ok(resp) = resp_res {
+                if let Some(Ok(resp)) = resp_res {
                     if resp.status().is_success() {
                         if let Some(env) =
                             read_bounded_json::<PointsLeaderboardEnvelope>(resp, MAX_POINTS_RESP_BYTES)
@@ -2489,14 +2637,16 @@ async fn run_buyback_tick(
         return Ok(());
     };
 
-    // Time-based TWAP buyback with lightweight anti-spike guard (no volume or candle-count gate):
-    // enforce optional absolute ceiling, and if any recent candle exists + max_premium_bps > 0, cap vs latest close.
+    // Robust multi-candle anti-spike guard: fetch up to 24 recent 1h candles and anchor to the
+    // median close (or min of 2) so a single wash-trade candle cannot lift the buyback ceiling.
+    // Fails closed if `max_premium_bps > 0` and no absolute `max_price_hive` ceiling is set.
     let mut max_allowed = bb.max_price_hive;
     if bb.max_premium_bps > 0 {
+        let mut candle_ref: Option<f64> = None;
         if let Ok(resp) = st
             .rpc_client
             .get(format!(
-                "{}/v1/markets/{}/candles?interval=1h&limit=1",
+                "{}/v1/markets/{}/candles?interval=1h&limit=24",
                 st.hivedex_rpc_url, bb.token
             ))
             .send()
@@ -2504,20 +2654,22 @@ async fn run_buyback_tick(
         {
             if resp.status().is_success() {
                 if let Ok(parsed) = resp.json::<CandlesResp>().await {
-                    if let Some(latest) = parsed
-                        .candles
-                        .into_iter()
-                        .rfind(|c| c.close.is_finite() && c.close > 0.0)
-                    {
-                        let candle_cap =
-                            latest.close * (1.0 + (bb.max_premium_bps as f64) / 10_000.0);
-                        max_allowed = Some(match max_allowed {
-                            Some(abs_cap) => abs_cap.min(candle_cap),
-                            None => candle_cap,
-                        });
-                    }
+                    candle_ref = compute_buyback_candle_reference(&parsed.candles);
                 }
             }
+        }
+        if let Some(ref_close) = candle_ref {
+            let candle_cap = ref_close * (1.0 + (bb.max_premium_bps as f64) / 10_000.0);
+            max_allowed = Some(match max_allowed {
+                Some(abs_cap) => abs_cap.min(candle_cap),
+                None => candle_cap,
+            });
+        } else if max_allowed.is_none() {
+            warn!(
+                token = %bb.token,
+                "skipping TWAP buyback: fewer than 2 corroborated 1h candles and no absolute MM_BUYBACK_MAX_PRICE_HIVE set"
+            );
+            return Ok(());
         }
     }
     if let Some(cap) = max_allowed {
@@ -3105,8 +3257,9 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 format!("pending:{now}")
             }
             Err(e) => {
-                // Nothing was sent; the pending marker keeps this intent from being retried (unchanged behaviour).
-                warn!(intent_id = intent.intent_id, error = %e, "fill_intent broadcast failed before sending");
+                // Transaction was definitively not sent/accepted; clear pending marker so a future tick can retry.
+                let _ = st.ledger.clear_intent_pending(intent.intent_id);
+                warn!(intent_id = intent.intent_id, error = %e, "fill_intent broadcast definitively failed; cleared pending marker for retry");
                 continue;
             }
         };
@@ -3323,11 +3476,6 @@ async fn main() -> Result<()> {
         .timeout(Duration::from_secs(8))
         .user_agent("hivedex-mm/0.2")
         .build()?;
-    let probe_client = Client::builder()
-        .timeout(Duration::from_secs(4))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("hivedex-mm-probe/0.2")
-        .build()?;
 
     let market_count = markets.len();
     let shared = Arc::new(SharedState {
@@ -3355,9 +3503,9 @@ async fn main() -> Result<()> {
         last_token_sync_unix: RwLock::new(0),
         last_dist_attempt_unix: RwLock::new(0),
         last_announce_tokens: RwLock::new(Vec::new()),
+        last_poll_unix: AtomicU64::new(0),
         ledger,
         rpc_client,
-        probe_client,
         hivedex_rpc_url: args.hivedex_rpc_url.trim_end_matches('/').to_string(),
         hive,
         active_key,
@@ -3366,13 +3514,30 @@ async fn main() -> Result<()> {
 
     let poll_state = Arc::clone(&shared);
     let poll_ms = args.poll_ms.max(1500);
+    // Supervise the polling task so any unexpected panic logs and restarts cleanly instead of
+    // leaving /health alive while all MM/buyback/refund polling stops permanently.
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(poll_ms));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            interval.tick().await;
-            if let Err(err) = poll_once(&poll_state).await {
-                error!(error = %err, "MM poll tick error");
+            let st_task = Arc::clone(&poll_state);
+            let handle = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(poll_ms));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    st_task
+                        .last_poll_unix
+                        .store(now_unix_secs(), Ordering::Relaxed);
+                    if let Err(err) = poll_once(&st_task).await {
+                        error!(error = %err, "MM poll tick error");
+                    }
+                }
+            });
+            match handle.await {
+                Ok(()) => break,
+                Err(join_err) => {
+                    error!(error = %join_err, "MM poll task panicked; restarting in 5s");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
             }
         }
     });
@@ -3690,5 +3855,99 @@ mod tests {
         assert_eq!(has_peer_consensus_divergence(1, &div), Some(("aaaa".to_string(), 2)));
         // If we match 3 peers and 2 disagree, our root still holds majority -> no halt.
         assert_eq!(has_peer_consensus_divergence(3, &div), None);
+    }
+
+    #[test]
+    fn parse_fund_memo_handles_multibyte_utf8_without_panicking() {
+        // Multi-byte UTF-8 straddling byte index 8 (previously panicked on trimmed[..8]).
+        assert_eq!(parse_fund_memo("mm:fundé"), None);
+        assert_eq!(parse_fund_memo("🚀🎉🔥abcdef"), None);
+        assert_eq!(parse_fund_memo("1234567é"), None);
+        assert_eq!(parse_fund_memo("mm:fund:"), None);
+        assert_eq!(parse_fund_memo("mm:fund:   "), None);
+        assert_eq!(parse_fund_memo("MM:FUND:swap"), Some("SWAP".to_string()));
+        assert_eq!(parse_fund_memo("  mm:fund:BEE  "), Some("BEE".to_string()));
+    }
+
+    #[test]
+    fn is_public_ip_rejects_ipv4_mapped_and_reserved_ranges() {
+        assert!(!is_public_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("::ffff:192.168.1.5".parse().unwrap()));
+        assert!(!is_public_ip("::ffff:169.254.169.254".parse().unwrap()));
+        assert!(!is_public_ip("2001:db8::1".parse().unwrap()));
+        assert!(!is_public_ip("fc00::1".parse().unwrap()));
+        assert!(!is_public_ip("fe80::1".parse().unwrap()));
+        assert!(!is_public_ip("0.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("240.0.0.1".parse().unwrap()));
+        assert!(is_public_ip("1.1.1.1".parse().unwrap()));
+        assert!(is_public_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn buyback_candle_reference_resists_wash_spikes_and_fails_closed() {
+        let mk_c = |close: f64| CandleRecord {
+            bucket_block: 1,
+            timestamp: "2026-12-17T00:00:00".into(),
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume_token: 1_000,
+            volume_hive: 100,
+            trades: 1,
+        };
+        // 0 or 1 candle fails closed (None).
+        assert_eq!(compute_buyback_candle_reference(&[]), None);
+        assert_eq!(compute_buyback_candle_reference(&[mk_c(50_000_000.0)]), None);
+        // 2 candles uses conservative min so 1 spike candle cannot lift the ceiling.
+        assert_eq!(
+            compute_buyback_candle_reference(&[mk_c(0.0002), mk_c(50_000_000.0)]),
+            Some(0.0002)
+        );
+        // 3+ candles uses median, immune to an isolated wash-trade spike.
+        assert_eq!(
+            compute_buyback_candle_reference(&[mk_c(0.0002), mk_c(0.00022), mk_c(50_000_000.0)]),
+            Some(0.00022)
+        );
+    }
+
+    #[test]
+    fn ledger_clear_pending_only_clears_pending_not_confirmed_tx() {
+        let dir = std::env::temp_dir().join(format!(
+            "hivedex_mm_pending_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ledger = MmLedger::open(&dir).unwrap();
+
+        ledger.mark_fill_refund_pending(10, 1_700_000_000).unwrap();
+        assert!(ledger.is_fill_refunded(10).unwrap());
+        ledger.clear_fill_refund_pending(10).unwrap();
+        assert!(!ledger.is_fill_refunded(10).unwrap());
+
+        ledger.mark_fill_refund_sent(11, "deadbeef1234").unwrap();
+        ledger.clear_fill_refund_pending(11).unwrap();
+        assert!(ledger.is_fill_refunded(11).unwrap());
+
+        ledger.mark_buyback_claim_pending(20, 1_700_000_000).unwrap();
+        assert!(ledger.is_buyback_claim_paid(20).unwrap());
+        ledger.clear_buyback_claim_pending(20).unwrap();
+        assert!(!ledger.is_buyback_claim_paid(20).unwrap());
+
+        ledger.mark_buyback_claim_paid(21, "cafebabe5678").unwrap();
+        ledger.clear_buyback_claim_pending(21).unwrap();
+        assert!(ledger.is_buyback_claim_paid(21).unwrap());
+
+        ledger.mark_intent_pending(30, 1_700_000_000).unwrap();
+        assert!(ledger.is_intent_paid(30).unwrap());
+        ledger.clear_intent_pending(30).unwrap();
+        assert!(!ledger.is_intent_paid(30).unwrap());
+
+        ledger.mark_intent_paid_existing(31, "feedface9012").unwrap();
+        ledger.clear_intent_pending(31).unwrap();
+        assert!(ledger.is_intent_paid(31).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

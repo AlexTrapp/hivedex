@@ -378,6 +378,26 @@ impl TokenMetadata {
         }
         Ok(())
     }
+
+    /// Extra metadata rules from `SECURITY_V3_ACTIVATION_BLOCK`: reject invisible Unicode format
+    /// (`Cf`, including `U+061C` Arabic Letter Mark) characters in URLs and descriptions too.
+    pub fn validate_v3(&self) -> Result<(), ProtocolError> {
+        self.validate_name_v2()?;
+        if self.description.chars().any(is_invisible_format_char) {
+            return Err(ProtocolError::InvalidPayload(
+                "token description contains invisible format characters",
+            ));
+        }
+        if self.icon_url.chars().any(is_invisible_format_char)
+            || self.website.chars().any(is_invisible_format_char)
+            || self.metadata_uri.chars().any(is_invisible_format_char)
+        {
+            return Err(ProtocolError::InvalidPayload(
+                "metadata URL contains invisible format characters",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub fn validate_opt_memo(memo: &Option<String>) -> Result<(), ProtocolError> {
