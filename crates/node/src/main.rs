@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use clap::Parser;
@@ -282,33 +282,53 @@ async fn main() -> Result<()> {
     let poll_dur = Duration::from_millis(cli.poll_ms.max(500));
 
     let sync_handle = tokio::spawn(async move {
+        /// Refresh `get_dynamic_global_properties` at most once every 30s while catching up
+        /// behind an already-confirmed LIB (LIB is irreversible, so re-polling it on every
+        /// 50-block catch-up batch wastes 50% of Hive RPC calls and triggers public 429s).
+        const CATCHUP_DGP_REFRESH: Duration = Duration::from_secs(30);
         let mut logged_block: u64 = 0;
         let mut batch_size = max_batch;
         let mut first_batch = true;
+        let mut cached_lib: u64 = 0;
+        let mut last_dgp_at: Option<Instant> = None;
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
-            let dgp_res = tokio::select! {
-                r = sync_rpc.get_dynamic_global_properties() => r,
-                _ = shutdown_rx.changed() => { break; }
+            let synced = match sync_engine.synced_block() {
+                Ok(b) => b,
+                Err(e) => {
+                    sync_state.record_failure("storage", e.to_string(), 0);
+                    error!(error = %e, "failed reading synced_block");
+                    tokio::select! {
+                        _ = tokio::time::sleep(poll_dur) => continue,
+                        _ = shutdown_rx.changed() => break,
+                    }
+                }
             };
-            match dgp_res {
-                Ok(dgp) => {
-                    // Quorum LIB: minimum over distinct endpoints.
-                    let lib = dgp.last_irreversible_block_num;
-                    sync_lib.store(lib, Ordering::Relaxed);
-                    let synced = match sync_engine.synced_block() {
-                        Ok(b) => b,
-                        Err(e) => {
-                            sync_state.record_failure("storage", e.to_string(), 0);
-                            error!(error = %e, "failed reading synced_block");
-                            tokio::select! {
-                                _ = tokio::time::sleep(poll_dur) => continue,
-                                _ = shutdown_rx.changed() => break,
-                            }
-                        }
-                    };
+            let need_dgp = cached_lib == 0
+                || synced >= cached_lib
+                || last_dgp_at.is_none_or(|t| t.elapsed() >= CATCHUP_DGP_REFRESH);
+            let lib_res = if need_dgp {
+                let dgp_res = tokio::select! {
+                    r = sync_rpc.get_dynamic_global_properties() => r,
+                    _ = shutdown_rx.changed() => { break; }
+                };
+                match dgp_res {
+                    Ok(dgp) => {
+                        // Quorum LIB: minimum over distinct endpoints; never move backwards.
+                        cached_lib = cached_lib.max(dgp.last_irreversible_block_num);
+                        last_dgp_at = Some(Instant::now());
+                        sync_lib.store(cached_lib, Ordering::Relaxed);
+                        Ok(cached_lib)
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                Ok(cached_lib)
+            };
+            match lib_res {
+                Ok(lib) => {
                     if synced < lib {
                         let start = synced + 1;
                         let remaining = (lib - synced).min(batch_size as u64) as u32;

@@ -10,8 +10,8 @@
 //! (or a single endpoint when `quorum == 1`) is within the operator's trust boundary.
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use hivedex_protocol::{
     parse_hive_l1_amount, parse_hive_vests_amount, CustomJsonOp, HiveBlock, HiveOperation,
@@ -36,6 +36,14 @@ pub const MAX_DGP_SPREAD_BLOCKS: u64 = 200;
 
 /// Default number of distinct endpoints that must agree on every block batch and LIB.
 pub const DEFAULT_RPC_QUORUM: usize = 2;
+
+/// Cooldown applied to an endpoint that returns HTTP 429 (rate limited) before retrying it
+/// ahead of healthy peers.
+const RATE_LIMIT_COOLDOWN_MS: u64 = 45_000;
+
+/// Cooldown applied to an endpoint after a transport/timeout/5xx error before retrying it
+/// ahead of healthy peers.
+const ENDPOINT_ERROR_COOLDOWN_MS: u64 = 20_000;
 
 pub const DEFAULT_HIVE_NODES: &[&str] = &[
     "https://api.hive.blog",
@@ -157,10 +165,11 @@ struct RawTransaction {
     transaction_id: Option<String>,
 }
 
-/// One endpoint's failure: message plus whether it was a size-cap / body-decode failure.
+/// One endpoint's failure: message plus whether it was a size-cap / body-decode or 429 failure.
 struct EndpointFailure {
     msg: String,
     payload: bool,
+    rate_limited: bool,
 }
 
 pub struct HiveRpcClient {
@@ -168,6 +177,8 @@ pub struct HiveRpcClient {
     nodes: Vec<String>,
     quorum: usize,
     cursor: AtomicUsize,
+    started_at: Instant,
+    cooldown_until_ms: Vec<AtomicU64>,
 }
 
 impl HiveRpcClient {
@@ -224,11 +235,14 @@ impl HiveRpcClient {
             .user_agent("hivedexd/0.1")
             .build()
             .expect("reqwest client");
+        let cooldown_until_ms = (0..nodes.len()).map(|_| AtomicU64::new(0)).collect();
         Self {
             http,
             nodes,
             quorum,
             cursor: AtomicUsize::new(0),
+            started_at: Instant::now(),
+            cooldown_until_ms,
         }
     }
 
@@ -239,15 +253,30 @@ impl HiveRpcClient {
         url: &str,
         payload: &Value,
     ) -> Result<R, EndpointFailure> {
-        let fail = |msg: String, payload: bool| EndpointFailure { msg, payload };
+        let fail = |msg: String, payload: bool, rate_limited: bool| EndpointFailure {
+            msg,
+            payload,
+            rate_limited,
+        };
         let mut resp = match self.http.post(url).json(payload).send().await {
             Ok(r) if r.status().is_success() => r,
-            Ok(r) => return Err(fail(format!("HTTP {}", r.status()), false)),
-            Err(e) => return Err(fail(format!("transport error {e}"), false)),
+            Ok(r) => {
+                let status = r.status();
+                return Err(fail(
+                    format!("HTTP {status}"),
+                    false,
+                    status == reqwest::StatusCode::TOO_MANY_REQUESTS,
+                ));
+            }
+            Err(e) => return Err(fail(format!("transport error {e}"), false, false)),
         };
         if let Some(len) = resp.content_length() {
             if len as usize > MAX_RPC_RESPONSE_BYTES {
-                return Err(fail(format!("response content-length {len} exceeds 32 MiB cap"), true));
+                return Err(fail(
+                    format!("response content-length {len} exceeds 32 MiB cap"),
+                    true,
+                    false,
+                ));
             }
         }
         let mut buf = Vec::new();
@@ -255,26 +284,40 @@ impl HiveRpcClient {
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
                     if buf.len().saturating_add(chunk.len()) > MAX_RPC_RESPONSE_BYTES {
-                        return Err(fail("response body exceeded 32 MiB cap".into(), true));
+                        return Err(fail(
+                            "response body exceeded 32 MiB cap".into(),
+                            true,
+                            false,
+                        ));
                     }
                     buf.extend_from_slice(&chunk);
                 }
                 Ok(None) => break,
-                Err(e) => return Err(fail(format!("body read error: {e}"), false)),
+                Err(e) => return Err(fail(format!("body read error: {e}"), false, false)),
             }
         }
         let env: RpcEnvelope<R> = serde_json::from_slice(&buf)
-            .map_err(|e| fail(format!("json decode error: {e}"), true))?;
+            .map_err(|e| fail(format!("json decode error: {e}"), true, false))?;
         drop(buf);
         if let Some(err) = env.error.filter(|e| !e.is_null()) {
-            return Err(fail(format!("rpc error {err}"), false));
+            return Err(fail(format!("rpc error {err}"), false, false));
         }
         env.result
-            .ok_or_else(|| fail("missing result field".into(), false))
+            .ok_or_else(|| fail("missing result field".into(), false, false))
     }
 
-    /// Query distinct endpoints (starting at the sticky cursor) and collect successfully
-    /// decoded results until `done` is satisfied or every endpoint has been tried.
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn set_cooldown(&self, idx: usize, duration_ms: u64) {
+        let until = self.now_ms().saturating_add(duration_ms);
+        self.cooldown_until_ms[idx].store(until, Ordering::Relaxed);
+    }
+
+    /// Query distinct endpoints (starting at the sticky cursor, deprioritizing endpoints currently
+    /// in rate-limit/error cooldown) and collect successfully decoded results until `done` is
+    /// satisfied or every endpoint has been tried.
     async fn collect<R, T, D, S>(
         &self,
         method: &str,
@@ -295,16 +338,29 @@ impl HiveRpcClient {
         });
         let n = self.nodes.len();
         let start = self.cursor.load(Ordering::Relaxed) % n;
+        let now_ms = self.now_ms();
+        let mut ready: Vec<usize> = Vec::with_capacity(n);
+        let mut cooled: Vec<usize> = Vec::new();
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            if self.cooldown_until_ms[idx].load(Ordering::Relaxed) <= now_ms {
+                ready.push(idx);
+            } else {
+                cooled.push(idx);
+            }
+        }
+        ready.extend(cooled);
+
         let mut results: Vec<(usize, T)> = Vec::new();
         let mut last_fail: Option<EndpointFailure> = None;
         let mut saw_payload_fail = false;
 
-        for offset in 0..n {
-            let idx = (start + offset) % n;
+        for idx in ready {
             let url = &self.nodes[idx];
             match self.call_endpoint::<R>(url, &payload).await {
                 Ok(raw) => match decode(raw) {
                     Ok(val) => {
+                        self.cooldown_until_ms[idx].store(0, Ordering::Relaxed);
                         results.push((idx, val));
                         if done(&results) {
                             break;
@@ -315,15 +371,25 @@ impl HiveRpcClient {
                         last_fail = Some(EndpointFailure {
                             msg: format!("{url}: {e}"),
                             payload: false,
+                            rate_limited: false,
                         });
                     }
                 },
                 Err(f) => {
+                    if !f.payload {
+                        let cd = if f.rate_limited {
+                            RATE_LIMIT_COOLDOWN_MS
+                        } else {
+                            ENDPOINT_ERROR_COOLDOWN_MS
+                        };
+                        self.set_cooldown(idx, cd);
+                    }
                     warn!(url, method, error = %f.msg, "hive rpc endpoint failed, rotating");
                     saw_payload_fail |= f.payload;
                     last_fail = Some(EndpointFailure {
                         msg: format!("{url}: {}", f.msg),
                         payload: f.payload,
+                        rate_limited: f.rate_limited,
                     });
                 }
             }
@@ -1037,6 +1103,43 @@ mod tests {
         // Quorum 1 is single-endpoint trust (explicit opt-out).
         let c = HiveRpcClient::with_quorum(vec![b], 1).unwrap();
         assert_eq!(c.get_dynamic_global_properties().await.unwrap().last_irreversible_block_num, 90_000_003);
+    }
+
+    #[tokio::test]
+    async fn rate_limited_endpoint_enters_cooldown_and_is_skipped_on_subsequent_calls() {
+        use std::sync::Arc;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move || {
+                let hits_srv = Arc::clone(&hits_srv);
+                async move {
+                    hits_srv.fetch_add(1, Ordering::Relaxed);
+                    axum::http::StatusCode::TOO_MANY_REQUESTS
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let limited = format!("http://{addr}");
+
+        let honest = mock_blocks(r#"{"op":"token.renounce_mint","symbol":"PIZZA"}"#);
+        let a = mock_node(honest.clone(), 90_000_005).await;
+        let b = mock_node(honest, 90_000_005).await;
+
+        let c = HiveRpcClient::with_quorum(vec![limited, a, b], 2).unwrap();
+        // First call hits the 429 node once, puts it into cooldown, and reaches quorum on (a, b).
+        assert_eq!(c.get_dynamic_global_properties().await.unwrap().last_irreversible_block_num, 90_000_005);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // Subsequent calls must NOT re-hit the rate-limited node while healthy nodes satisfy quorum.
+        for _ in 0..3 {
+            assert_eq!(c.get_block_range(90_000_000, 2).await.unwrap().len(), 2);
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
