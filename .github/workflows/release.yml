@@ -93,10 +93,11 @@ jobs:
               except Exception:
                   pass
 
-          # Get tag annotation message & commit list
+          # Get tag annotation message (stripping the raw SSH/PGP signature block) & commit list
           tag_msg = ""
           try:
-              tag_msg = sh("git", "tag", "-l", "--format=%(contents)", tag)
+              raw_msg = sh("git", "tag", "-l", "--format=%(contents)", tag)
+              tag_msg = raw_msg.split("-----BEGIN ", 1)[0].strip()
           except Exception:
               pass
 
