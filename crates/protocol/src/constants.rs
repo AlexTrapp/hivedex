@@ -22,9 +22,7 @@ pub const UNIFIED_MIN_TRADE_ACTIVATION_BLOCK: u64 = 112_554_200;
 /// BATCH_TOKEN_OPS consensus upgrade height. Blocks below this ignore `token.transfer_many` and
 /// `token.issue_many` identically to prior releases; from this block on, both batch ops execute
 /// atomically for up to `MAX_BATCH_RECIPIENTS` recipients per `custom_json`.
-///
-/// TODO(release): set to Hive LIB + >= 86_400 blocks (~72h upgrade notice) before tagging v0.5.0.
-pub const BATCH_TOKEN_OPS_ACTIVATION_BLOCK: u64 = 999_999_999;
+pub const BATCH_TOKEN_OPS_ACTIVATION_BLOCK: u64 = 112_680_000;
 
 /// Hive's native burn account.
 pub const NULL_ACCOUNT: &str = "null";
