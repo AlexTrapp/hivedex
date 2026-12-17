@@ -12,7 +12,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Post push summary to Discord
-        if: ${{ secrets.DISCORD_GITHUB_WEBHOOK_URL != '' }}
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_GITHUB_WEBHOOK_URL }}
           REPO_LABEL: HiveDEX Core

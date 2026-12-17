@@ -58,7 +58,6 @@ jobs:
         run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
 
       - name: Notify Discord node operators
-        if: ${{ secrets.DISCORD_RELEASE_WEBHOOK_URL != '' }}
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_RELEASE_WEBHOOK_URL }}
           GH_TOKEN: ${{ github.token }}
