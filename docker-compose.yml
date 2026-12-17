@@ -8,7 +8,7 @@ services:
       HIVEDEX_BIND: 0.0.0.0:8080
       # Mainnet genesis. `0` is DEV ONLY: a fresh volume starts at the current LIB and forks from mainnet state.
       HIVEDEX_GENESIS_BLOCK: ${HIVEDEX_GENESIS_BLOCK:-112549930}
-      HIVEDEX_BATCH_SIZE: ${HIVEDEX_BATCH_SIZE:-50}
+      HIVEDEX_BATCH_SIZE: ${HIVEDEX_BATCH_SIZE:-100}
       HIVEDEX_POLL_MS: ${HIVEDEX_POLL_MS:-2000}
       HIVEDEX_HISTORY_DAYS: ${HIVEDEX_HISTORY_DAYS:-7}
       # Distinct Hive RPC endpoints that must return identical blocks before they are applied.

@@ -12,7 +12,10 @@ use hivedex_api::{
     build_internal_router, build_router, AppState, PublicLimitsConfig, SyncHealth, WsEvent,
 };
 use hivedex_engine::{Engine, EngineConfig, EngineError};
-use hivedex_hive_rpc::{validate_node_urls, HiveRpcClient, HiveRpcError, MAX_BLOCK_BATCH};
+use hivedex_hive_rpc::{
+    fetch_beacon_nodes_with_fallback, validate_node_urls, HiveRpcClient, HiveRpcError,
+    MAX_BLOCK_BATCH, PEAKD_BEACON_NODES_URL,
+};
 use hivedex_protocol::constants::MAINNET_GENESIS_BLOCK;
 use hivedex_protocol::AccountName;
 use tokio::net::TcpListener;
@@ -51,7 +54,7 @@ struct Cli {
 
     /// Maximum Hive blocks fetched per batch during catch-up (1..=200). Shrinks
     /// automatically after oversized/undecodable responses and recovers afterwards.
-    #[arg(long, env = "HIVEDEX_BATCH_SIZE", default_value_t = 50)]
+    #[arg(long, env = "HIVEDEX_BATCH_SIZE", default_value_t = 100)]
     batch_size: u32,
 
     /// Live tail polling interval in milliseconds.
@@ -121,6 +124,11 @@ struct Cli {
     /// checkpoint mismatch or missed consensus activation height is detected (default: true).
     #[arg(long, env = "HIVEDEX_AUTO_RESYNC", default_value_t = true, action = clap::ArgAction::Set)]
     auto_resync: bool,
+
+    /// Discover live healthy Hive L1 RPC endpoints from PeakD Beacon on startup when
+    /// `HIVEDEX_HIVE_RPC` is not explicitly set (default: true; falls back to built-in defaults).
+    #[arg(long, env = "HIVEDEX_BEACON_DISCOVERY", default_value_t = true, action = clap::ArgAction::Set)]
+    beacon_discovery: bool,
 }
 
 async fn wait_for_shutdown_signal() {
@@ -162,6 +170,17 @@ async fn main() -> Result<()> {
         },
     };
     validate_node_urls(&cli.hive_rpc, cli.allow_insecure_rpc)?;
+    let hive_rpc_nodes = if cli.hive_rpc.is_empty() && cli.beacon_discovery {
+        let discovered = fetch_beacon_nodes_with_fallback(PEAKD_BEACON_NODES_URL).await;
+        info!(
+            endpoints = discovered.len(),
+            primary = discovered.first().map(String::as_str).unwrap_or(""),
+            "resolved Hive L1 RPC endpoints via PeakD Beacon with built-in fallback"
+        );
+        discovered
+    } else {
+        cli.hive_rpc.clone()
+    };
     let posting_key_file = (!cli.posting_key_file.trim().is_empty())
         .then(|| PathBuf::from(cli.posting_key_file.trim()));
     let heartbeat_broadcaster = match heartbeat::load_optional_posting_key(
@@ -174,14 +193,14 @@ async fn main() -> Result<()> {
                     "HIVEDEX_OPERATOR_ACCOUNT is required when HIVEDEX_POSTING_KEY_FILE / HIVEDEX_POSTING_KEY is set"
                 );
             };
-            let bc = heartbeat::HeartbeatBroadcaster::new(cli.hive_rpc.clone(), acct, pk)?;
+            let bc = heartbeat::HeartbeatBroadcaster::new(hive_rpc_nodes.clone(), acct, pk)?;
             bc.verify_posting_only_on_chain().await?;
             info!("verified posting-only authority on Hive L1 for automatic node.heartbeat");
             Some(bc)
         }
         None => None,
     };
-    let rpc = Arc::new(HiveRpcClient::with_quorum(cli.hive_rpc.clone(), cli.rpc_quorum)?);
+    let rpc = Arc::new(HiveRpcClient::with_quorum(hive_rpc_nodes, cli.rpc_quorum)?);
     if rpc.quorum() < 2 {
         warn!(
             endpoints = rpc.node_count(),

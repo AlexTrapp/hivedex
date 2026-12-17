@@ -45,16 +45,31 @@ const RATE_LIMIT_COOLDOWN_MS: u64 = 45_000;
 /// ahead of healthy peers.
 const ENDPOINT_ERROR_COOLDOWN_MS: u64 = 20_000;
 
+/// Default public Hive L1 RPC fallback endpoints (used when `HIVEDEX_HIVE_RPC` is unset and
+/// PeakD Beacon discovery is disabled or unreachable, and appended as guaranteed backups after
+/// Beacon-verified endpoints).
 pub const DEFAULT_HIVE_NODES: &[&str] = &[
-    "https://api.hive.blog",
-    "https://api.deathwing.me",
-    "https://api.openhive.network",
-    "https://rpc.mahdiyari.info",
-    "https://hive-api.arcange.eu",
     "https://api.syncad.com",
+    "https://api.hive.blog",
+    "https://rpc.mahdiyari.info",
     "https://techcoderx.com",
-    "https://hived.emre.sh",
+    "https://api.deathwing.me",
+    "https://hiveapi.actifit.io",
+    "https://api.c0ff33a.uk",
+    "https://api.openhive.network",
 ];
+
+/// PeakD Hive Beacon live RPC health endpoint (returns scored public Hive L1 API nodes).
+pub const PEAKD_BEACON_NODES_URL: &str = "https://beacon.peakd.com/api/nodes";
+
+/// Maximum accepted Beacon JSON response size (128 KiB).
+const MAX_BEACON_RESPONSE_BYTES: usize = 128 * 1024;
+
+/// Minimum PeakD Beacon health score (`0..=100`) required to prioritize a node.
+const MIN_BEACON_SCORE: u32 = 90;
+
+/// Maximum number of additional non-default nodes accepted from Beacon.
+const MAX_BEACON_EXTRA_NODES: usize = 8;
 
 #[derive(Debug, Error)]
 pub enum HiveRpcError {
@@ -133,6 +148,139 @@ fn is_loopback_host(host: &str) -> bool {
         .parse::<IpAddr>()
         .map(|ip| ip.is_loopback())
         .unwrap_or(false)
+}
+
+fn is_valid_public_https_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(trimmed).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    if host.is_empty() || is_loopback_host(host) || host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    // Reject raw IP literals (private/link-local/loopback/etc.) from external discovery.
+    if host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+#[derive(Deserialize)]
+struct BeaconNodeEntry {
+    #[serde(default)]
+    endpoint: String,
+    #[serde(default)]
+    score: u32,
+    #[serde(default)]
+    fail: u32,
+}
+
+/// Merge PeakD Beacon health scores with compiled `DEFAULT_HIVE_NODES`:
+/// 1. Built-in defaults confirmed healthy (`score >= 90`) by Beacon, ordered by score/reliability.
+/// 2. Additional healthy public HTTPS witness nodes discovered from Beacon (capped at 8).
+/// 3. Any remaining built-in `DEFAULT_HIVE_NODES` appended as guaranteed fallback backups.
+///
+/// Keeping Beacon-confirmed built-in defaults first prevents a compromised discovery feed from
+/// taking over `quorum=2` with unknown domains while still dropping unhealthy nodes to the back
+/// and discovering fresh healthy community RPCs automatically.
+pub fn merge_beacon_nodes_with_defaults(body: &[u8]) -> Result<Vec<String>, HiveRpcError> {
+    let entries: Vec<BeaconNodeEntry> = serde_json::from_slice(body)
+        .map_err(|e| HiveRpcError::Decode(format!("invalid beacon json: {e}")))?;
+    let mut healthy: Vec<(String, u32, u32)> = Vec::new();
+    for entry in entries {
+        if entry.score < MIN_BEACON_SCORE {
+            continue;
+        }
+        let Some(clean) = is_valid_public_https_endpoint(&entry.endpoint) else {
+            continue;
+        };
+        if !healthy.iter().any(|(u, _, _)| u.eq_ignore_ascii_case(&clean)) {
+            healthy.push((clean, entry.score, entry.fail));
+        }
+    }
+    healthy.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+
+    let is_default = |url: &str| {
+        DEFAULT_HIVE_NODES
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(url))
+    };
+
+    let mut out: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, url: String| {
+        if !list.iter().any(|u| u.eq_ignore_ascii_case(&url)) {
+            list.push(url);
+        }
+    };
+
+    // Tier 1: Built-in defaults confirmed healthy by Beacon (keeps strict-429 openhive after peers of equal score).
+    let mut tier1: Vec<&(String, u32, u32)> = healthy.iter().filter(|(u, _, _)| is_default(u)).collect();
+    tier1.sort_by_key(|(u, score, fail)| {
+        let deprioritize_burst_limited = u.eq_ignore_ascii_case("https://api.openhive.network");
+        (std::cmp::Reverse(*score), *fail, deprioritize_burst_limited)
+    });
+    for (u, _, _) in tier1 {
+        push_unique(&mut out, u.clone());
+    }
+
+    // Tier 2: Additional healthy community endpoints discovered via Beacon.
+    for (u, _, _) in healthy
+        .iter()
+        .filter(|(u, _, _)| !is_default(u))
+        .take(MAX_BEACON_EXTRA_NODES)
+    {
+        push_unique(&mut out, u.clone());
+    }
+
+    // Tier 3: Remaining built-in defaults as guaranteed backups.
+    for &d in DEFAULT_HIVE_NODES {
+        push_unique(&mut out, d.to_string());
+    }
+
+    Ok(out)
+}
+
+/// Fetch live healthy Hive L1 RPC nodes from PeakD Beacon (`beacon_url`), falling back cleanly
+/// to `DEFAULT_HIVE_NODES` on any network/HTTP/parse error.
+pub async fn fetch_beacon_nodes_with_fallback(beacon_url: &str) -> Vec<String> {
+    let fallback = || DEFAULT_HIVE_NODES.iter().map(|s| (*s).to_string()).collect();
+    let Ok(client) = Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(5))
+        .user_agent("hivedexd/0.5")
+        .build()
+    else {
+        return fallback();
+    };
+    let mut resp = match client.get(beacon_url).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            warn!(url = beacon_url, status = %r.status(), "PeakD Beacon returned non-success; using default Hive RPC nodes");
+            return fallback();
+        }
+        Err(e) => {
+            warn!(url = beacon_url, error = %e, "PeakD Beacon unreachable; using default Hive RPC nodes");
+            return fallback();
+        }
+    };
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if buf.len().saturating_add(chunk.len()) > MAX_BEACON_RESPONSE_BYTES {
+            warn!(url = beacon_url, "PeakD Beacon response exceeded 128 KiB cap; using default Hive RPC nodes");
+            return fallback();
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    match merge_beacon_nodes_with_defaults(&buf) {
+        Ok(nodes) if !nodes.is_empty() => nodes,
+        Ok(_) => fallback(),
+        Err(e) => {
+            warn!(url = beacon_url, error = %e, "failed parsing PeakD Beacon response; using default Hive RPC nodes");
+            fallback()
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -355,16 +503,14 @@ impl HiveRpcClient {
         let mut last_fail: Option<EndpointFailure> = None;
         let mut saw_payload_fail = false;
 
-        for idx in ready {
+        let mut handle_outcome = |idx: usize, res: Result<R, EndpointFailure>| -> bool {
             let url = &self.nodes[idx];
-            match self.call_endpoint::<R>(url, &payload).await {
+            match res {
                 Ok(raw) => match decode(raw) {
                     Ok(val) => {
                         self.cooldown_until_ms[idx].store(0, Ordering::Relaxed);
                         results.push((idx, val));
-                        if done(&results) {
-                            break;
-                        }
+                        return done(&results);
                     }
                     Err(e) => {
                         warn!(url, method, error = %e, "hive rpc returned invalid/malformed payload, rotating");
@@ -392,6 +538,31 @@ impl HiveRpcClient {
                         rate_limited: f.rate_limited,
                     });
                 }
+            }
+            false
+        };
+
+        // Fast path for quorum == 2: query the top 2 ready endpoints concurrently so healthy
+        // batches finish in 1 RTT instead of 2 sequential RTTs.
+        let mut start_pos = 0usize;
+        if self.quorum == 2 && ready.len() >= 2 {
+            let (idx0, idx1) = (ready[0], ready[1]);
+            let (r0, r1) = tokio::join!(
+                self.call_endpoint::<R>(&self.nodes[idx0], &payload),
+                self.call_endpoint::<R>(&self.nodes[idx1], &payload),
+            );
+            start_pos = 2;
+            let done0 = handle_outcome(idx0, r0);
+            let done1 = handle_outcome(idx1, r1);
+            if done0 || done1 {
+                start_pos = ready.len();
+            }
+        }
+
+        for &idx in &ready[start_pos..] {
+            let r = self.call_endpoint::<R>(&self.nodes[idx], &payload).await;
+            if handle_outcome(idx, r) {
+                break;
             }
         }
         if let Some(f) = last_fail.as_mut() {
@@ -1140,6 +1311,35 @@ mod tests {
             assert_eq!(c.get_block_range(90_000_000, 2).await.unwrap().len(), 2);
         }
         assert_eq!(hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn beacon_merge_prioritizes_healthy_defaults_adds_extra_https_and_rejects_bad_entries() {
+        let sample = json!([
+            {"endpoint": "https://api.openhive.network", "score": 100, "fail": 0},
+            {"endpoint": "https://api.syncad.com", "score": 100, "fail": 0},
+            {"endpoint": "https://hive.atexoras.com:2096", "score": 97, "fail": 1},
+            {"endpoint": "https://hapi.ecency.com", "score": 0, "fail": 24},
+            {"endpoint": "http://insecure.example.com", "score": 100, "fail": 0},
+            {"endpoint": "https://127.0.0.1:8080", "score": 100, "fail": 0},
+            {"endpoint": "https://localhost:8080", "score": 100, "fail": 0},
+            {"endpoint": "https://10.0.0.5", "score": 100, "fail": 0},
+        ]);
+        let merged = merge_beacon_nodes_with_defaults(&serde_json::to_vec(&sample).unwrap()).unwrap();
+        // Tier 1: healthy default syncad before burst-limited openhive
+        assert_eq!(merged[0], "https://api.syncad.com");
+        assert_eq!(merged[1], "https://api.openhive.network");
+        // Tier 2: healthy extra community witness node discovered via Beacon
+        assert_eq!(merged[2], "https://hive.atexoras.com:2096");
+        // Tier 3: remaining built-in defaults preserved as backups
+        assert!(merged.iter().any(|u| u == "https://api.hive.blog"));
+        assert!(merged.iter().any(|u| u == "https://rpc.mahdiyari.info"));
+        // Dead / insecure / local / IP-literal entries rejected
+        assert!(!merged.iter().any(|u| u.contains("ecency")));
+        assert!(!merged.iter().any(|u| u.contains("insecure")));
+        assert!(!merged.iter().any(|u| u.contains("127.0.0.1")));
+        assert!(!merged.iter().any(|u| u.contains("localhost")));
+        assert!(!merged.iter().any(|u| u.contains("10.0.0.5")));
     }
 
     #[tokio::test]
