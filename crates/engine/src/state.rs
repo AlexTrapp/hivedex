@@ -158,6 +158,25 @@ pub struct StakerSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenHolderSummary {
+    pub account: String,
+    #[serde(with = "u128_str")]
+    pub liquid: u128,
+    /// Total owned staked balance (`staked_balances + delegated_out`).
+    #[serde(with = "u128_str")]
+    pub staked: u128,
+    #[serde(with = "u128_str")]
+    pub delegated_out: u128,
+    #[serde(with = "u128_str")]
+    pub pending_unstake: u128,
+    /// Tokens locked in open sell limit orders and open sell intents.
+    #[serde(with = "u128_str")]
+    pub in_orders: u128,
+    #[serde(with = "u128_str")]
+    pub total: u128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReservationRecord {
     pub symbol: String,
     pub reserver: String,

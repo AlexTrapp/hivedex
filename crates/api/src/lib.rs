@@ -415,6 +415,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/challenge/checkpoints", get(challenge_checkpoints))
         .route("/v1/tokens", get(list_tokens))
         .route("/v1/tokens/{symbol}", get(get_token))
+        .route("/v1/tokens/{symbol}/holders", get(list_token_holders))
         .route("/v1/hp-launches/{symbol}/delegators", get(list_hp_launch_delegators))
         .route("/v1/hp-launches/{symbol}/account/{account}", get(get_hp_launch_account))
         .route("/v1/stakers/{symbol}", get(list_stakers))
@@ -849,6 +850,36 @@ async fn get_token(State(st): State<AppState>, Path(symbol): Path<String>) -> Re
     let sym = symbol.to_ascii_uppercase();
     match run_engine("get_token", &st, move |e| e.get_token(&sym)).await {
         Ok(Some(token)) => Json(json!({ "ok": true, "token": token })).into_response(),
+        Ok(None) => api_err(StatusCode::NOT_FOUND, "NOT_FOUND", "token not found"),
+        Err(resp) => resp,
+    }
+}
+
+async fn list_token_holders(
+    State(st): State<AppState>,
+    Path(symbol): Path<String>,
+    Query(q): Query<PageQuery>,
+) -> Response {
+    let sym = symbol.to_ascii_uppercase();
+    let sym_resp = sym.clone();
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0);
+    match run_engine("list_token_holders", &st, move |e| {
+        if e.get_token(&sym)?.is_none() {
+            return Ok(None);
+        }
+        let (holders, total_holders) = e.list_symbol_holders(&sym, limit, offset)?;
+        Ok(Some((holders, total_holders)))
+    })
+    .await
+    {
+        Ok(Some((holders, total_holders))) => Json(json!({
+            "ok": true,
+            "symbol": sym_resp,
+            "total_holders": total_holders,
+            "holders": holders,
+        }))
+        .into_response(),
         Ok(None) => api_err(StatusCode::NOT_FOUND, "NOT_FOUND", "token not found"),
         Err(resp) => resp,
     }
@@ -1395,6 +1426,25 @@ mod tests {
         let (st, v) = get_json(&app, "/v1/txs?limit=10").await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(v["txs"].as_array().unwrap().len(), 2);
+
+        // Token holders rich list returns sorted balances and 404 for unknown tokens.
+        let (st, v) = get_json(&app, "/v1/tokens/HONEYPOT/holders?limit=10").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["symbol"], "HONEYPOT");
+        let holders = v["holders"].as_array().unwrap();
+        assert_eq!(v["total_holders"].as_u64().unwrap() as usize, holders.len());
+        assert!(holders.len() >= 2);
+        // Verify conservation of supply across all holders (liquid + staked + pending + in_orders).
+        let tok_res = get_json(&app, "/v1/tokens/HONEYPOT").await;
+        let supply: u128 = tok_res.1["token"]["supply"].as_str().unwrap().parse().unwrap();
+        let sum_total: u128 = holders
+            .iter()
+            .map(|h| h["total"].as_str().unwrap().parse::<u128>().unwrap())
+            .sum();
+        assert_eq!(sum_total, supply);
+
+        let (st_missing, _) = get_json(&app, "/v1/tokens/DOESNOTEXIST/holders").await;
+        assert_eq!(st_missing, StatusCode::NOT_FOUND);
     }
 
     fn empty_state(chain_lib: u64) -> (tempfile::TempDir, AppState) {

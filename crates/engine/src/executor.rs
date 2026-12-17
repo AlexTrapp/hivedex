@@ -686,6 +686,151 @@ impl Engine {
         Ok(out.into_iter().skip(offset).take(limit).collect())
     }
 
+    /// Return the ranked token holder rich list for `symbol` (`liquid + owned_staked +
+    /// pending_unstake + open orders/intents`), along with total non-zero holder count.
+    /// Read-only over existing consensus tables — does not modify state or `state_root`.
+    pub fn list_symbol_holders(
+        &self,
+        symbol: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<TokenHolderSummary>, usize), EngineError> {
+        let r = self.begin_read()?;
+        let bal_t = r.open_table(BALANCES)?;
+        let staker_idx = r.open_table(STAKERS_BY_SYMBOL)?;
+        let staked_t = r.open_table(STAKED_BALANCES)?;
+        let del_out_t = r.open_table(DELEGATED_OUT)?;
+        let pend_t = r.open_table(PENDING_UNSTAKE_TOTALS)?;
+        let open_orders_idx = r.open_table(OPEN_ORDERS_BY_EXPIRY)?;
+        let orders_t = r.open_table(ORDERS)?;
+        let open_intents_idx = r.open_table(OPEN_INTENTS_BY_EXPIRY)?;
+        let intents_t = r.open_table(INTENTS)?;
+
+        #[derive(Default)]
+        struct Acc {
+            liquid: u128,
+            staked: u128,
+            delegated_out: u128,
+            pending_unstake: u128,
+            in_orders: u128,
+        }
+
+        let mut by_acct: BTreeMap<String, Acc> = BTreeMap::new();
+        let suffix = format!(":{symbol}");
+
+        // 1. Liquid balances (`"{account}:{symbol}" -> u128`)
+        for entry in bal_t.iter()? {
+            let (k, v) = entry?;
+            let val = v.value();
+            if val == 0 {
+                continue;
+            }
+            if let Some(acct) = k.value().strip_suffix(suffix.as_str()) {
+                if !acct.is_empty() {
+                    by_acct.entry(acct.to_string()).or_default().liquid = val;
+                }
+            }
+        }
+
+        // 2. Owned stake (self-staked + delegated_out) and pending unstake/undelegate
+        for entry in staker_idx.range((symbol, "")..=(symbol, "\u{10ffff}"))? {
+            let (k, _) = entry?;
+            let (_, acct) = k.value();
+            let bk = balance_key(acct, symbol);
+            let self_staked = staked_t.get(bk.as_str())?.map(|v| v.value()).unwrap_or(0);
+            let del_out = del_out_t.get(bk.as_str())?.map(|v| v.value()).unwrap_or(0);
+            let pend = pend_t.get(bk.as_str())?.map(|v| v.value()).unwrap_or(0);
+            let owned_staked = self_staked.saturating_add(del_out);
+            if owned_staked > 0 || pend > 0 {
+                let acc = by_acct.entry(acct.to_string()).or_default();
+                acc.staked = owned_staked;
+                acc.delegated_out = del_out;
+                acc.pending_unstake = pend;
+            }
+        }
+
+        // 3. Tokens locked in open sell limit orders (available + claimed)
+        #[derive(Deserialize)]
+        struct OrderHolderPeek<'a> {
+            #[serde(borrow)]
+            seller: std::borrow::Cow<'a, str>,
+            #[serde(borrow)]
+            token: std::borrow::Cow<'a, str>,
+            status: OrderStatus,
+            #[serde(with = "u128_str")]
+            sell_available: u128,
+            #[serde(with = "u128_str")]
+            sell_claimed: u128,
+        }
+        for entry in open_orders_idx.iter()? {
+            let (k, _) = entry?;
+            let (_, oid) = k.value();
+            if let Some(v) = orders_t.get(oid)? {
+                let p: OrderHolderPeek = serde_json::from_slice(v.value())
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                if p.status == OrderStatus::Open && p.token == symbol {
+                    let locked = p.sell_available.saturating_add(p.sell_claimed);
+                    if locked > 0 {
+                        let acc = by_acct.entry(p.seller.into_owned()).or_default();
+                        acc.in_orders = acc.in_orders.saturating_add(locked);
+                    }
+                }
+            }
+        }
+
+        // 4. Tokens locked in open sell intents
+        #[derive(Deserialize)]
+        struct IntentHolderPeek<'a> {
+            #[serde(borrow)]
+            seller: std::borrow::Cow<'a, str>,
+            #[serde(borrow)]
+            token: std::borrow::Cow<'a, str>,
+            status: IntentStatus,
+            #[serde(with = "u128_str")]
+            sell_amount: u128,
+        }
+        for entry in open_intents_idx.iter()? {
+            let (k, _) = entry?;
+            let (_, iid) = k.value();
+            if let Some(v) = intents_t.get(iid)? {
+                let p: IntentHolderPeek = serde_json::from_slice(v.value())
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                if p.status == IntentStatus::Open && p.token == symbol && p.sell_amount > 0 {
+                    let acc = by_acct.entry(p.seller.into_owned()).or_default();
+                    acc.in_orders = acc.in_orders.saturating_add(p.sell_amount);
+                }
+            }
+        }
+
+        let mut out: Vec<TokenHolderSummary> = by_acct
+            .into_iter()
+            .filter_map(|(account, acc)| {
+                let total = acc
+                    .liquid
+                    .saturating_add(acc.staked)
+                    .saturating_add(acc.pending_unstake)
+                    .saturating_add(acc.in_orders);
+                if total == 0 {
+                    return None;
+                }
+                Some(TokenHolderSummary {
+                    account,
+                    liquid: acc.liquid,
+                    staked: acc.staked,
+                    delegated_out: acc.delegated_out,
+                    pending_unstake: acc.pending_unstake,
+                    in_orders: acc.in_orders,
+                    total,
+                })
+            })
+            .collect();
+
+        let total_holders = out.len();
+        out.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.account.cmp(&b.account)));
+        let page = out.into_iter().skip(offset).take(limit).collect();
+        Ok((page, total_holders))
+    }
+
     pub fn list_orders(
         &self,
         token: Option<&str>,
