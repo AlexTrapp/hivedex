@@ -125,15 +125,19 @@ pub fn load_optional_posting_key(
     Ok(None)
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AccountKeyAuthorities {
     pub owner_keys: Vec<String>,
     pub active_keys: Vec<String>,
-    pub posting_keys: Vec<String>,
+    /// `(pubkey_stm, weight)` pairs from `posting.key_auths`.
+    pub posting_keys: Vec<(String, u64)>,
+    /// Required `posting.weight_threshold` (must be > 0 and <= this key's weight).
+    pub posting_weight_threshold: u64,
 }
 
-/// Enforce that `pubkey_stm` is strictly a Posting-only key for `account`:
-/// rejects Active or Owner keys (even if shared with Posting) and rejects unauthorized keys.
+/// Enforce that `pubkey_stm` is strictly a Posting-only key for `account` with sufficient single-key
+/// weight to satisfy `posting.weight_threshold`: rejects Active or Owner keys (even if shared with
+/// Posting), rejects unauthorized keys, and rejects multisig keys whose weight < threshold.
 pub fn validate_posting_only_authority(
     account: &str,
     pubkey_stm: &str,
@@ -149,16 +153,28 @@ pub fn validate_posting_only_authority(
             "REFUSING TO START: configured key has ACTIVE authority for @{account}; hivedexd only accepts a Posting-only key"
         );
     }
-    if !auths.posting_keys.iter().any(|k| k == pubkey_stm) {
+    if auths.posting_weight_threshold == 0 {
+        bail!(
+            "invalid posting.weight_threshold=0 for @{account} on Hive L1"
+        );
+    }
+    let Some((_, weight)) = auths.posting_keys.iter().find(|(k, _)| k == pubkey_stm) else {
         bail!(
             "configured key ({pubkey_stm}) is not authorized in @{account}'s posting authority on Hive L1"
+        );
+    };
+    if *weight < auths.posting_weight_threshold {
+        bail!(
+            "configured key ({pubkey_stm}) has posting weight {weight} < weight_threshold {} for @{account}",
+            auths.posting_weight_threshold
         );
     }
     Ok(())
 }
 
 fn extract_key_auths(acct: &Value, field: &str) -> Vec<String> {
-    acct.get(field)
+    let mut keys: Vec<String> = acct
+        .get(field)
         .and_then(|v| v.get("key_auths"))
         .and_then(|v| v.as_array())
         .map(|arr| {
@@ -166,7 +182,45 @@ fn extract_key_auths(acct: &Value, field: &str) -> Vec<String> {
                 .filter_map(|pair| pair.as_array()?.first()?.as_str().map(str::to_string))
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn extract_weighted_key_auths(acct: &Value, field: &str) -> Vec<(String, u64)> {
+    let mut keys: Vec<(String, u64)> = acct
+        .get(field)
+        .and_then(|v| v.get("key_auths"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|pair| {
+                    let pair = pair.as_array()?;
+                    let key = pair.first()?.as_str()?.to_string();
+                    let weight = pair.get(1)?.as_u64()?;
+                    Some((key, weight))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn extract_account_key_authorities(acct: &Value) -> AccountKeyAuthorities {
+    let posting_weight_threshold = acct
+        .get("posting")
+        .and_then(|v| v.get("weight_threshold"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    AccountKeyAuthorities {
+        owner_keys: extract_key_auths(acct, "owner"),
+        active_keys: extract_key_auths(acct, "active"),
+        posting_keys: extract_weighted_key_auths(acct, "posting"),
+        posting_weight_threshold,
+    }
 }
 
 fn write_varint(out: &mut Vec<u8>, mut v: u64) {
@@ -317,11 +371,63 @@ struct RpcEnvelope<T> {
     error: Option<Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Dgp {
     head_block_number: u64,
     head_block_id: String,
     time: String,
+}
+
+const MAX_HEARTBEAT_DGP_SPREAD_BLOCKS: u64 = 20;
+const MAX_HEARTBEAT_DGP_SPREAD_SECS: u64 = 60;
+
+fn validate_dgp(dgp: &Dgp) -> Result<u64> {
+    let head_id_bytes = hex::decode(dgp.head_block_id.trim())
+        .context("invalid head_block_id hex from Hive node")?;
+    if head_id_bytes.len() < 8 {
+        bail!("head_block_id shorter than 8 bytes");
+    }
+    let id_block_num = u32::from_be_bytes([
+        head_id_bytes[0],
+        head_id_bytes[1],
+        head_id_bytes[2],
+        head_id_bytes[3],
+    ]) as u64;
+    if id_block_num != (dgp.head_block_number & 0xFFFF_FFFF) {
+        bail!(
+            "head_block_id prefix ({id_block_num}) does not match head_block_number ({})",
+            dgp.head_block_number
+        );
+    }
+    parse_hive_utc_time(&dgp.time)
+}
+
+fn dgp_pair_agrees(a: &(Dgp, u64), b: &(Dgp, u64)) -> bool {
+    if a.0.head_block_number == b.0.head_block_number {
+        a.0.head_block_id
+            .trim()
+            .eq_ignore_ascii_case(b.0.head_block_id.trim())
+            && a.1 == b.1
+    } else {
+        a.0.head_block_number.abs_diff(b.0.head_block_number) <= MAX_HEARTBEAT_DGP_SPREAD_BLOCKS
+            && a.1.abs_diff(b.1) <= MAX_HEARTBEAT_DGP_SPREAD_SECS
+    }
+}
+
+fn pick_agreed_dgp(samples: &[(Dgp, u64)], required: usize) -> Option<Dgp> {
+    for anchor in samples {
+        let mut cluster: Vec<&(Dgp, u64)> = samples
+            .iter()
+            .filter(|cand| dgp_pair_agrees(anchor, cand))
+            .collect();
+        if cluster.len() >= required {
+            // Choose the minimum head_block_number in the agreeing cluster so every agreeing
+            // endpoint already knows this TaPoS reference block.
+            cluster.sort_by_key(|(d, _)| d.head_block_number);
+            return Some(cluster[0].0.clone());
+        }
+    }
+    None
 }
 
 #[derive(Serialize)]
@@ -343,7 +449,7 @@ pub struct HeartbeatBroadcaster {
 
 impl HeartbeatBroadcaster {
     pub fn new(nodes: Vec<String>, account: String, key: PostingKey) -> Result<Self> {
-        let nodes = if nodes.is_empty() {
+        let raw_nodes: Vec<String> = if nodes.is_empty() {
             DEFAULT_BROADCAST_NODES
                 .iter()
                 .map(|s| (*s).to_string())
@@ -351,22 +457,46 @@ impl HeartbeatBroadcaster {
         } else {
             nodes
         };
+        let mut distinct_nodes: Vec<String> = Vec::with_capacity(raw_nodes.len());
+        for n in raw_nodes {
+            let clean = n.trim().trim_end_matches('/').to_string();
+            if !clean.is_empty()
+                && !distinct_nodes
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&clean))
+            {
+                distinct_nodes.push(clean);
+            }
+        }
+        if distinct_nodes.is_empty() {
+            bail!("no valid Hive RPC nodes configured for heartbeat broadcaster");
+        }
         let client = Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent("hivedexd-heartbeat/1.0")
             .build()?;
         Ok(Self {
             client,
-            nodes,
+            nodes: distinct_nodes,
             account,
             key,
         })
     }
 
-    async fn rpc_call<T: for<'de> Deserialize<'de>>(
+    fn required_agreement(&self) -> usize {
+        if self.nodes.len() >= 2 {
+            2
+        } else {
+            1
+        }
+    }
+
+    async fn rpc_call_one<T: for<'de> Deserialize<'de>>(
         &self,
+        node: &str,
         method: &str,
-        params: Value,
+        params: &Value,
     ) -> Result<T> {
         let body = json!({
             "jsonrpc": "2.0",
@@ -374,52 +504,116 @@ impl HeartbeatBroadcaster {
             "method": method,
             "params": params,
         });
+        let resp = self
+            .client
+            .post(node)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| anyhow!("{node} transport error: {e}"))?;
+        if !resp.status().is_success() {
+            bail!("{node} HTTP {}", resp.status());
+        }
+        let env: RpcEnvelope<T> = resp
+            .json()
+            .await
+            .map_err(|e| anyhow!("{node} decode error: {e}"))?;
+        if let Some(res) = env.result {
+            Ok(res)
+        } else if let Some(err) = env.error {
+            bail!("{node} RPC error: {err}")
+        } else {
+            bail!("{node}: empty result")
+        }
+    }
+
+    async fn rpc_call<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<T> {
         let mut last_err = String::from("no Hive RPC nodes available");
         for node in &self.nodes {
-            match self.client.post(node).json(&body).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    match resp.json::<RpcEnvelope<T>>().await {
-                        Ok(env) => {
-                            if let Some(res) = env.result {
-                                return Ok(res);
-                            }
-                            if let Some(err) = env.error {
-                                last_err = format!("{node} RPC error: {err}");
-                            } else {
-                                last_err = format!("{node}: empty result");
-                            }
-                        }
-                        Err(e) => last_err = format!("{node} decode error: {e}"),
-                    }
-                }
-                Ok(resp) => last_err = format!("{node} HTTP {}", resp.status()),
-                Err(e) => last_err = format!("{node} transport error: {e}"),
+            match self.rpc_call_one::<T>(node, method, &params).await {
+                Ok(res) => return Ok(res),
+                Err(e) => last_err = e.to_string(),
             }
         }
         bail!("Hive RPC `{method}` failed across all nodes: {last_err}")
     }
 
-    /// Startup check: verify the configured key is strictly a Posting-only key for `self.account`.
+    /// Startup check: verify the configured key is strictly a Posting-only key for `self.account`
+    /// with sufficient `posting.weight_threshold`, requiring 2 agreeing endpoints when `nodes.len() >= 2`.
     pub async fn verify_posting_only_on_chain(&self) -> Result<()> {
-        let accounts: Vec<Value> = self
-            .rpc_call("condenser_api.get_accounts", json!([[&self.account]]))
-            .await
-            .context("failed to verify posting key authority on Hive L1")?;
-        let acct = accounts
-            .first()
-            .ok_or_else(|| anyhow!("Hive account @{} not found on L1", self.account))?;
-        let auths = AccountKeyAuthorities {
-            owner_keys: extract_key_auths(acct, "owner"),
-            active_keys: extract_key_auths(acct, "active"),
-            posting_keys: extract_key_auths(acct, "posting"),
-        };
-        validate_posting_only_authority(&self.account, self.key.pubkey_stm(), &auths)
+        let required = self.required_agreement();
+        let params = json!([[&self.account]]);
+        let mut seen: Vec<AccountKeyAuthorities> = Vec::new();
+        let mut last_err = String::from("no Hive RPC nodes available");
+
+        for node in &self.nodes {
+            match self
+                .rpc_call_one::<Vec<Value>>(node, "condenser_api.get_accounts", &params)
+                .await
+            {
+                Ok(accounts) => {
+                    let Some(acct) = accounts.first() else {
+                        last_err = format!("{node}: Hive account @{} not found on L1", self.account);
+                        continue;
+                    };
+                    let auths = extract_account_key_authorities(acct);
+                    seen.push(auths.clone());
+                    let agreeing = seen.iter().filter(|a| *a == &auths).count();
+                    if agreeing >= required {
+                        return validate_posting_only_authority(
+                            &self.account,
+                            self.key.pubkey_stm(),
+                            &auths,
+                        );
+                    }
+                }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        bail!(
+            "failed to reach {required}-node RPC agreement verifying posting key authority for @{}: {last_err}",
+            self.account
+        )
+    }
+
+    async fn fetch_agreed_dgp(&self) -> Result<Dgp> {
+        let required = self.required_agreement();
+        let params = json!([]);
+        let mut samples: Vec<(Dgp, u64)> = Vec::new();
+        let mut last_err = String::from("no Hive RPC nodes available");
+
+        for node in &self.nodes {
+            match self
+                .rpc_call_one::<Dgp>(
+                    node,
+                    "condenser_api.get_dynamic_global_properties",
+                    &params,
+                )
+                .await
+            {
+                Ok(dgp) => match validate_dgp(&dgp) {
+                    Ok(ts) => {
+                        samples.push((dgp, ts));
+                        if let Some(agreed) = pick_agreed_dgp(&samples, required) {
+                            return Ok(agreed);
+                        }
+                    }
+                    Err(e) => last_err = format!("{node}: invalid DGP ({e})"),
+                },
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        bail!(
+            "failed to reach {required}-node RPC agreement on Hive L1 dynamic global properties: {last_err}"
+        )
     }
 
     pub async fn broadcast_heartbeat(&self, block_num: u64, state_root: &str) -> Result<String> {
-        let dgp: Dgp = self
-            .rpc_call("condenser_api.get_dynamic_global_properties", json!([]))
-            .await?;
+        let dgp: Dgp = self.fetch_agreed_dgp().await?;
         let head_id_bytes = hex::decode(dgp.head_block_id.trim())
             .context("invalid head_block_id hex from Hive node")?;
         if head_id_bytes.len() < 8 {
@@ -610,18 +804,36 @@ mod tests {
         let auths = AccountKeyAuthorities {
             owner_keys: vec![owner_k.pubkey_stm().to_string()],
             active_keys: vec![active_k.pubkey_stm().to_string()],
-            posting_keys: vec![posting_k.pubkey_stm().to_string()],
+            posting_keys: vec![(posting_k.pubkey_stm().to_string(), 1)],
+            posting_weight_threshold: 1,
         };
         assert!(validate_posting_only_authority("alice", posting_k.pubkey_stm(), &auths).is_ok());
         assert!(validate_posting_only_authority("alice", active_k.pubkey_stm(), &auths).is_err());
         assert!(validate_posting_only_authority("alice", owner_k.pubkey_stm(), &auths).is_err());
         assert!(validate_posting_only_authority("alice", other_k.pubkey_stm(), &auths).is_err());
 
+        // Insufficient posting weight (< weight_threshold) or zero threshold MUST be rejected!
+        let multisig = AccountKeyAuthorities {
+            owner_keys: vec![],
+            active_keys: vec![],
+            posting_keys: vec![(posting_k.pubkey_stm().to_string(), 1)],
+            posting_weight_threshold: 2,
+        };
+        assert!(validate_posting_only_authority("alice", posting_k.pubkey_stm(), &multisig).is_err());
+        let zero_thresh = AccountKeyAuthorities {
+            owner_keys: vec![],
+            active_keys: vec![],
+            posting_keys: vec![(posting_k.pubkey_stm().to_string(), 1)],
+            posting_weight_threshold: 0,
+        };
+        assert!(validate_posting_only_authority("alice", posting_k.pubkey_stm(), &zero_thresh).is_err());
+
         // Key shared across BOTH active and posting MUST still be rejected!
         let shared = AccountKeyAuthorities {
             owner_keys: vec![],
             active_keys: vec![posting_k.pubkey_stm().to_string()],
-            posting_keys: vec![posting_k.pubkey_stm().to_string()],
+            posting_keys: vec![(posting_k.pubkey_stm().to_string(), 1)],
+            posting_weight_threshold: 1,
         };
         assert!(validate_posting_only_authority("alice", posting_k.pubkey_stm(), &shared).is_err());
     }
@@ -681,5 +893,107 @@ mod tests {
             .recover_ecdsa(&Message::from_digest(digest), &rec_sig)
             .unwrap();
         assert_eq!(pubkey_to_hive_stm(&recovered), key.pubkey_stm());
+    }
+
+    async fn spawn_mock_hive_rpc(account_resp: Value, dgp_resp: Value) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let account_resp = account_resp.clone();
+                let dgp_resp = dgp_resp.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body_json = if req.contains("get_accounts") {
+                        json!({"jsonrpc": "2.0", "id": 1, "result": account_resp})
+                    } else {
+                        json!({"jsonrpc": "2.0", "id": 1, "result": dgp_resp})
+                    };
+                    let body = body_json.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn heartbeat_requires_two_agreeing_rpc_nodes_for_authority_and_dgp() {
+        let posting_k = PostingKey::from_wif(&make_test_wif(0x88)).unwrap();
+        let active_k = PostingKey::from_wif(&make_test_wif(0x99)).unwrap();
+        let owner_k = PostingKey::from_wif(&make_test_wif(0xaa)).unwrap();
+
+        let mk_acct = |active_pub: &str, threshold: u64| {
+            json!([{
+                "name": "alice",
+                "owner": { "weight_threshold": 1, "key_auths": [[owner_k.pubkey_stm(), 1]] },
+                "active": { "weight_threshold": 1, "key_auths": [[active_pub, 1]] },
+                "posting": { "weight_threshold": threshold, "key_auths": [[posting_k.pubkey_stm(), 1]] }
+            }])
+        };
+        let mk_dgp = |block_num: u32, tail_byte: u8, time: &str| {
+            let block_id = format!("{block_num:08x}{:032x}", tail_byte as u128);
+            json!({
+                "head_block_number": block_num as u64,
+                "head_block_id": block_id,
+                "time": time,
+            })
+        };
+
+        let honest_acct = mk_acct(active_k.pubkey_stm(), 1);
+        let liar_acct_hides_active = mk_acct(posting_k.pubkey_stm(), 1);
+        let liar_acct_wrong_threshold = mk_acct(active_k.pubkey_stm(), 2);
+
+        let dgp_honest_a = mk_dgp(112_640_000, 0x11, "2026-12-18T12:00:00");
+        let dgp_honest_b = mk_dgp(112_640_002, 0x22, "2026-12-18T12:00:06");
+        let dgp_liar = mk_dgp(112_000_000, 0x33, "2026-12-10T00:00:00");
+        let dgp_same_blk_fork = mk_dgp(112_640_000, 0xff, "2026-12-18T12:00:00");
+
+        let n_honest1 = spawn_mock_hive_rpc(honest_acct.clone(), dgp_honest_a.clone()).await;
+        let n_honest2 = spawn_mock_hive_rpc(honest_acct.clone(), dgp_honest_b.clone()).await;
+        let n_liar_active = spawn_mock_hive_rpc(liar_acct_hides_active, dgp_liar.clone()).await;
+        let n_liar_thresh = spawn_mock_hive_rpc(liar_acct_wrong_threshold, dgp_same_blk_fork).await;
+
+        // 1. Conflicting authority (1 honest vs 1 liar claiming active or wrong threshold) -> FAIL CLOSED.
+        let bc_conflict = HeartbeatBroadcaster::new(
+            vec![n_honest1.clone(), n_liar_active.clone()],
+            "alice".into(),
+            posting_k.clone(),
+        )
+        .unwrap();
+        assert!(bc_conflict.verify_posting_only_on_chain().await.is_err());
+        assert!(bc_conflict.fetch_agreed_dgp().await.is_err());
+
+        // Threshold disagreement between 2 nodes + same-block forked head_block_id -> FAIL CLOSED.
+        let bc_thresh = HeartbeatBroadcaster::new(
+            vec![n_honest1.clone(), n_liar_thresh.clone()],
+            "alice".into(),
+            posting_k.clone(),
+        )
+        .unwrap();
+        assert!(bc_thresh.verify_posting_only_on_chain().await.is_err());
+        assert!(bc_thresh.fetch_agreed_dgp().await.is_err());
+
+        // 2. Liar + 2 honest nodes -> 2 honest nodes agree and outvote the liar for both authority and DGP!
+        let bc_quorum = HeartbeatBroadcaster::new(
+            vec![n_liar_active, n_honest1, n_honest2],
+            "alice".into(),
+            posting_k,
+        )
+        .unwrap();
+        assert!(bc_quorum.verify_posting_only_on_chain().await.is_ok());
+        let agreed_dgp = bc_quorum.fetch_agreed_dgp().await.unwrap();
+        assert_eq!(agreed_dgp.head_block_number, 112_640_000);
     }
 }

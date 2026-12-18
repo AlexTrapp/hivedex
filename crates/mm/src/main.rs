@@ -38,7 +38,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tracing::{error, info, warn};
 
 use crate::config::{
-    load_markets_from_toml, MarketFileConfig, ResolvedMarketConfig, StrategyDefaults,
+    load_markets_from_toml_with_disabled, MarketFileConfig, ResolvedMarketConfig, StrategyDefaults,
 };
 use crate::hive_tx::{
     format_hive_l1, format_utc_date, recover_hive_buffer_signer, BroadcastOutcomeUnknown,
@@ -66,7 +66,11 @@ const MAX_HBD_CONVERT_PER_TICK_RAW: u128 = 50_000; // 50.000 HBD max slice per t
 const L2_FEE_SWEEP_INTERVAL_SECS: u64 = 300; // Poll solver quotes for non-SWAP L2 fee tokens at most every 5 min
 const MAX_L2_FEE_SWEEP_HIVE_RAW: u128 = 50_000; // 50.000 HIVE max L2 fee token slice per tick
 const L2_FEE_SWEEP_SLIPPAGE_BPS: u128 = 100; // 1.00% slippage tolerance on solver quote
-const L2_FEE_SWEEP_MIN_CANDLE_RATIO: f64 = 0.60; // Reject rogue solver quotes < 60% of 1h median close
+const L2_FEE_SWEEP_MIN_CANDLE_RATIO: f64 = 0.60; // Reject rogue solver quotes < 60% of 1h candle reference
+const BUYBACK_MIN_VALID_CANDLES: usize = 4; // Matches mm.toml.example: >= 4 valid 1h candles
+const BUYBACK_MAX_NEWEST_CANDLE_AGE_BLOCKS: u64 = 3_600; // ~3h at 3s/block (matches mm.toml.example)
+const BUYBACK_MAX_CANDLE_WINDOW_BLOCKS: u64 = 28_800; // 24h window so ancient candles cannot count
+const BUYBACK_MIN_CUMULATIVE_VOLUME_HIVE_RAW: u128 = 1_000; // 1.000 HIVE minimum cumulative volume
 const OFFICIAL_RPC_HOST: &str = "rpc.hive-swap.com";
 const OFFICIAL_RPC_ACCOUNT: &str = "hive-swap.com";
 const MIN_NODE_REWARD_STAKE_WHOLE: u128 = 100; // 100 SWAP minimum staked to qualify for verified node rewards
@@ -284,6 +288,11 @@ struct Args {
     #[arg(long, env = "MM_FEE_SWEEP_FORWARD_INTERVAL_SECS", default_value_t = 300)]
     fee_sweep_forward_interval_secs: u64,
 
+    /// Optional comma-separated Hive accounts allowed to credit `mm:fund:<SYMBOL>` HIVE deposits
+    /// in addition to `MM_ACCOUNT` itself (empty = operator `MM_ACCOUNT` only).
+    #[arg(long, env = "MM_FUND_ALLOWLIST", default_value = "")]
+    fund_allowlist: String,
+
     /// Optional comma-separated L2 token symbols to leave untouched during fee sweeps (empty = sweep all with bids)
     #[arg(long, env = "MM_FEE_SWEEP_EXCLUDE_TOKENS", default_value = "")]
     fee_sweep_exclude_tokens: String,
@@ -326,8 +335,12 @@ struct SharedState {
     config_path: Option<PathBuf>,
     config_mtime: RwLock<Option<SystemTime>>,
     markets: RwLock<BTreeMap<String, ResolvedMarketConfig>>,
+    toml_market_symbols: RwLock<BTreeSet<String>>,
+    disabled_market_symbols: RwLock<BTreeSet<String>>,
+    static_allowed_tokens: BTreeSet<String>,
     allowed_tokens: RwLock<BTreeSet<String>>,
     allow_all_tokens: bool,
+    fund_allowlist: BTreeSet<String>,
     curve_enabled: bool,
     limit_bids_enabled: bool,
     buyback: Option<BuybackConfig>,
@@ -1325,6 +1338,48 @@ async fn fetch_token_precision(st: &Arc<SharedState>, sym: &str) -> Result<u8> {
     Ok(p)
 }
 
+/// Reconcile live `markets`, `live_ladders`, and `allowed_tokens` when `mm.toml` hot-reloads:
+/// - Prunes any market removed or marked `enabled = false` in `mm.toml` (and drops its live ladder).
+/// - Reconciles `allowed_tokens` while preserving explicitly configured `MM_TOKENS` and auto-listed markets.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_hot_reloaded_markets(
+    cur_markets: &mut BTreeMap<String, ResolvedMarketConfig>,
+    cur_ladders: &mut BTreeMap<String, LadderPlan>,
+    cur_allowed: &mut BTreeSet<String>,
+    prev_toml_symbols: &mut BTreeSet<String>,
+    disabled_symbols: &mut BTreeSet<String>,
+    new_enabled: BTreeMap<String, ResolvedMarketConfig>,
+    new_disabled: BTreeSet<String>,
+    static_allowed_tokens: &BTreeSet<String>,
+) -> (usize, usize) {
+    let mut removed = 0usize;
+    let to_prune: Vec<String> = prev_toml_symbols
+        .iter()
+        .filter(|sym| !new_enabled.contains_key(*sym))
+        .chain(new_disabled.iter())
+        .cloned()
+        .collect();
+    for sym in to_prune {
+        if cur_markets.remove(&sym).is_some() {
+            removed += 1;
+        }
+        cur_ladders.remove(&sym);
+        if !static_allowed_tokens.contains(&sym) {
+            cur_allowed.remove(&sym);
+        }
+    }
+
+    let mut next_toml_symbols = BTreeSet::new();
+    for (sym, cfg) in new_enabled {
+        next_toml_symbols.insert(sym.clone());
+        cur_allowed.insert(sym.clone());
+        cur_markets.insert(sym, cfg);
+    }
+    *prev_toml_symbols = next_toml_symbols;
+    *disabled_symbols = new_disabled;
+    (prev_toml_symbols.len(), removed)
+}
+
 async fn hot_reload_toml_if_changed(st: &Arc<SharedState>) {
     let Some(ref path) = st.config_path else {
         return;
@@ -1338,22 +1393,49 @@ async fn hot_reload_toml_if_changed(st: &Arc<SharedState>) {
     if *st.config_mtime.read().await == Some(mtime) {
         return;
     }
-    match load_markets_from_toml(path) {
-        Ok(new_markets) => {
-            let count = new_markets.len();
-            {
-                let mut cur = st.markets.write().await;
-                for (sym, cfg) in new_markets {
-                    cur.insert(sym, cfg);
-                }
-            }
+    match load_markets_from_toml_with_disabled(path) {
+        Ok((new_markets, new_disabled)) => {
+            let (count, removed) = {
+                let mut cur_markets = st.markets.write().await;
+                let mut cur_ladders = st.live_ladders.write().await;
+                let mut cur_allowed = st.allowed_tokens.write().await;
+                let mut prev_toml = st.toml_market_symbols.write().await;
+                let mut disabled = st.disabled_market_symbols.write().await;
+                reconcile_hot_reloaded_markets(
+                    &mut cur_markets,
+                    &mut cur_ladders,
+                    &mut cur_allowed,
+                    &mut prev_toml,
+                    &mut disabled,
+                    new_markets,
+                    new_disabled,
+                    &st.static_allowed_tokens,
+                )
+            };
             *st.config_mtime.write().await = Some(mtime);
-            info!(path = %path.display(), markets = count, "hot-reloaded mm.toml");
+            info!(
+                path = %path.display(),
+                markets = count,
+                removed,
+                "hot-reloaded mm.toml"
+            );
         }
         Err(e) => {
             warn!(path = %path.display(), error = %e, "ignoring invalid mm.toml reload");
         }
     }
+}
+
+fn is_fund_sender_allowed(
+    sender: &str,
+    operator_account: &str,
+    allowlist: &BTreeSet<String>,
+) -> bool {
+    let normalized = sender.trim().trim_start_matches('@').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    normalized.eq_ignore_ascii_case(operator_account) || allowlist.contains(&normalized)
 }
 
 fn parse_fund_memo(memo: &str) -> Option<String> {
@@ -1372,6 +1454,9 @@ fn parse_fund_memo(memo: &str) -> Option<String> {
     Some(sym)
 }
 
+/// Apply operator-authorized extra HIVE budget (`mm:fund:<SYMBOL>`) to `hive_budget_raw` ONLY.
+/// Never scales risk caps (`circuit_breaker_15m_hive_raw`, `max_single_buy_hive_raw`,
+/// `daily_buy_cap_hive_raw`) upward from deposits.
 fn effective_market_config(
     cfg: &ResolvedMarketConfig,
     tok_st: &TokenMarketState,
@@ -1380,35 +1465,9 @@ fn effective_market_config(
     if tok_st.extra_hive_budget_raw == 0 {
         return out;
     }
-    let base = cfg.hive_budget_raw;
-    let total = base.saturating_add(tok_st.extra_hive_budget_raw);
-    out.hive_budget_raw = total;
-    if base > 0 {
-        if cfg.circuit_breaker_15m_hive_raw > 0 {
-            let scaled = (U256::from(cfg.circuit_breaker_15m_hive_raw) * U256::from(total))
-                / U256::from(base);
-            out.circuit_breaker_15m_hive_raw = u128::try_from(scaled)
-                .unwrap_or(total)
-                .min(total)
-                .max(cfg.circuit_breaker_15m_hive_raw);
-        }
-        if cfg.max_single_buy_hive_raw > 0 {
-            let scaled = (U256::from(cfg.max_single_buy_hive_raw) * U256::from(total))
-                / U256::from(base);
-            out.max_single_buy_hive_raw = u128::try_from(scaled)
-                .unwrap_or(total)
-                .min(total)
-                .max(cfg.max_single_buy_hive_raw);
-        }
-        if cfg.daily_buy_cap_hive_raw > 0 {
-            let scaled = (U256::from(cfg.daily_buy_cap_hive_raw) * U256::from(total))
-                / U256::from(base);
-            out.daily_buy_cap_hive_raw = u128::try_from(scaled)
-                .unwrap_or(total)
-                .min(total)
-                .max(cfg.daily_buy_cap_hive_raw);
-        }
-    }
+    out.hive_budget_raw = cfg
+        .hive_budget_raw
+        .saturating_add(tok_st.extra_hive_budget_raw);
     out
 }
 
@@ -1478,9 +1537,13 @@ async fn sync_auto_listed_markets(st: &Arc<SharedState>, now: u64) {
 
     let mut added: Vec<String> = Vec::new();
     {
+        let disabled = st.disabled_market_symbols.read().await;
         let mut mkts = st.markets.write().await;
         let mut allowed = st.allowed_tokens.write().await;
         for tok in &tokens_resp.tokens {
+            if disabled.contains(&tok.symbol) {
+                continue;
+            }
             if !mkts.contains_key(&tok.symbol) {
                 let cfg = build_auto_market_config(tok, st.auto_seed_hive_raw);
                 info!(
@@ -1593,6 +1656,23 @@ async fn sync_market_funding_and_fills(st: &Arc<SharedState>, now: u64) {
             let Some(sym) = parse_fund_memo(&tr.memo) else {
                 continue;
             };
+            if !is_fund_sender_allowed(&tr.from, &st.account, &st.fund_allowlist) {
+                warn!(
+                    token = %sym,
+                    from = %tr.from,
+                    amount = %format_hive_l1(tr.amount_hive_raw),
+                    "ignoring unauthorized mm:fund deposit (sender not in operator/MM_FUND_ALLOWLIST)"
+                );
+                continue;
+            }
+            if st.disabled_market_symbols.read().await.contains(&sym) {
+                warn!(
+                    token = %sym,
+                    from = %tr.from,
+                    "ignoring mm:fund deposit for market disabled in mm.toml"
+                );
+                continue;
+            }
             let dedupe_key = if !tr.tx_id.is_empty() {
                 format!("{}:{}", tr.tx_id, tr.op_in_trx)
             } else {
@@ -1999,30 +2079,76 @@ fn build_pinned_probe_client(host: &str, port: u16, ip: IpAddr) -> Option<Client
         .ok()
 }
 
-/// Compute a manipulation-resistant reference close price from recent 1h candles.
-/// - Fewer than 2 valid candles -> `None` (caller fails closed unless an absolute ceiling is set).
-/// - Exactly 2 valid candles -> conservative `min(c0, c1)` so 1 spike candle cannot lift the cap.
-/// - 3+ valid candles -> median close across all valid candles (immune to isolated wash spikes).
-fn compute_buyback_candle_reference(candles: &[CandleRecord]) -> Option<f64> {
-    let mut closes: Vec<f64> = candles
-        .iter()
-        .filter_map(|c| {
-            if c.close.is_finite() && c.close > 0.0 {
-                Some(c.close)
-            } else {
-                None
-            }
-        })
-        .collect();
-    if closes.len() < 2 {
+/// Compute a manipulation-resistant reference price from recent 1h candles matching `mm.toml.example`:
+/// - Requires `>= 4` valid distinct-hour candles within the last 24h (`28,800` blocks),
+/// - Requires the newest candle to be `< ~3h` old (`<= 3,600` blocks behind `synced_block`),
+/// - Requires `>= 1.000 HIVE` cumulative volume across those valid candles,
+/// - Returns `min(median_close, vwap)` so neither single-candle wash volume nor end-of-hour close
+///   painting can lift the buyback anti-spike ceiling.
+fn compute_buyback_candle_reference(
+    candles: &[CandleRecord],
+    synced_block: u64,
+    token_precision: u8,
+) -> Option<f64> {
+    if synced_block == 0 {
         return None;
     }
-    closes.sort_by(|a, b| a.total_cmp(b));
-    if closes.len() == 2 {
-        Some(closes[0])
-    } else {
-        Some(closes[closes.len() / 2])
+    // Deduplicate by bucket_block so duplicate buckets cannot inflate the valid candle count.
+    let mut by_bucket: BTreeMap<u64, &CandleRecord> = BTreeMap::new();
+    for c in candles {
+        if !c.close.is_finite()
+            || c.close <= 0.0
+            || c.volume_hive == 0
+            || c.volume_token == 0
+            || c.trades == 0
+            || c.bucket_block == 0
+        {
+            continue;
+        }
+        if c.bucket_block > synced_block.saturating_add(1_200) {
+            continue;
+        }
+        if synced_block.saturating_sub(c.bucket_block) > BUYBACK_MAX_CANDLE_WINDOW_BLOCKS {
+            continue;
+        }
+        by_bucket.insert(c.bucket_block, c);
     }
+
+    if by_bucket.len() < BUYBACK_MIN_VALID_CANDLES {
+        return None;
+    }
+    let newest_bucket = *by_bucket.keys().next_back()?;
+    if synced_block.saturating_sub(newest_bucket) > BUYBACK_MAX_NEWEST_CANDLE_AGE_BLOCKS {
+        return None;
+    }
+
+    let mut closes: Vec<f64> = Vec::with_capacity(by_bucket.len());
+    let mut total_hive_raw: u128 = 0;
+    let mut total_tok_raw: u128 = 0;
+    for c in by_bucket.values() {
+        closes.push(c.close);
+        total_hive_raw = total_hive_raw.saturating_add(c.volume_hive);
+        total_tok_raw = total_tok_raw.saturating_add(c.volume_token);
+    }
+    if total_hive_raw < BUYBACK_MIN_CUMULATIVE_VOLUME_HIVE_RAW || total_tok_raw == 0 {
+        return None;
+    }
+
+    closes.sort_by(|a, b| a.total_cmp(b));
+    // Lower median on even counts prevents 50% wash-spike candles from lifting the reference.
+    let median_close = closes[(closes.len() - 1) / 2];
+
+    let tok_scale = 10f64.powi(token_precision as i32);
+    let total_hive = (total_hive_raw as f64) / 1_000.0;
+    let total_tok = (total_tok_raw as f64) / tok_scale;
+    if !total_tok.is_finite() || total_tok <= 0.0 {
+        return None;
+    }
+    let vwap = total_hive / total_tok;
+    if !vwap.is_finite() || vwap <= 0.0 {
+        return None;
+    }
+    Some(median_close.min(vwap))
 }
 
 /// Cap an L2 fee token sell amount so a single sweep tick never exceeds `max_hive_raw` at `ref_price`.
@@ -2532,7 +2658,7 @@ async fn sweep_l2_fee_tokens_to_hive(
                 .json::<CandlesResp>()
                 .await
                 .ok()
-                .and_then(|cr| compute_buyback_candle_reference(&cr.candles)),
+                .and_then(|cr| compute_buyback_candle_reference(&cr.candles, status.synced_block, prec)),
             _ => None,
         };
 
@@ -2784,14 +2910,19 @@ async fn run_buyback_tick(
         if st.ledger.is_buyback_claim_paid(claim.claim_id)? {
             return Ok(());
         }
+        let today = format_utc_date(now);
         let memo = format!("hivedex:fill:{}", claim.claim_id);
         if let Some(existing_tx) = st
             .hive
             .find_sent_transfer_by_memo(&st.account, &claim.seller, &memo, 500)
             .await?
         {
-            st.ledger
-                .mark_buyback_claim_paid(claim.claim_id, &existing_tx)?;
+            st.ledger.mark_buyback_claim_paid_existing(
+                claim.claim_id,
+                &existing_tx,
+                &today,
+                claim.expected_hive,
+            )?;
             return Ok(());
         }
         if st.dry_run {
@@ -2804,8 +2935,13 @@ async fn run_buyback_tick(
             return Ok(());
         }
         if let Some(key) = st.active_key.as_ref() {
-            // Pre-commit pending record BEFORE L1 broadcast to eliminate crash/timeout double-pay.
-            st.ledger.mark_buyback_claim_pending(claim.claim_id, now)?;
+            // Pre-commit pending record + daily spend floor BEFORE L1 broadcast to eliminate crash/timeout double-pay.
+            let added_floor_spend = st.ledger.mark_buyback_claim_pending_with_spend_floor(
+                claim.claim_id,
+                &today,
+                now,
+                claim.expected_hive,
+            )?;
             let op = HiveOperation::Transfer {
                 from: st.account.clone(),
                 to: claim.seller.clone(),
@@ -2818,7 +2954,11 @@ async fn run_buyback_tick(
                     return Err(e);
                 }
                 Err(e) => {
-                    let _ = st.ledger.clear_buyback_claim_pending(claim.claim_id);
+                    let _ = st.ledger.rollback_buyback_claim_pending(
+                        claim.claim_id,
+                        &today,
+                        added_floor_spend,
+                    );
                     return Err(e);
                 }
             };
@@ -3480,7 +3620,11 @@ async fn run_buyback_tick(
         {
             if resp.status().is_success() {
                 if let Ok(parsed) = resp.json::<CandlesResp>().await {
-                    candle_ref = compute_buyback_candle_reference(&parsed.candles);
+                    candle_ref = compute_buyback_candle_reference(
+                        &parsed.candles,
+                        status.synced_block,
+                        prec,
+                    );
                 }
             }
         }
@@ -3493,7 +3637,7 @@ async fn run_buyback_tick(
         } else if max_allowed.is_none() {
             warn!(
                 token = %bb.token,
-                "skipping TWAP buyback: fewer than 2 corroborated 1h candles and no absolute MM_BUYBACK_MAX_PRICE_HIVE set"
+                "skipping TWAP buyback: insufficient fresh/liquid 1h candles (>= 4 within 24h, newest <= 3h, >= 1.000 HIVE vol) and no absolute MM_BUYBACK_MAX_PRICE_HIVE set"
             );
             return Ok(());
         }
@@ -3551,19 +3695,22 @@ async fn run_buyback_tick(
             amount_hive_raw: lock_fee,
             memo,
         };
-        // Pre-commit the interval so a failed/ambiguous broadcast is not retried on the next 3s tick.
-        st.ledger.set_last_buyback_unix(now)?;
+        // Atomically pre-commit BOTH the buyback interval AND the daily HIVE commitment BEFORE
+        // broadcast so a crash or BroadcastOutcomeUnknown never drops daily-cap accounting.
+        st.ledger
+            .begin_buyback_claim_open_pending(&today, now, commit_hive)?;
         let tx_id = match st.hive.broadcast_ops(&[op], key).await {
             Ok(tx_id) => tx_id,
+            Err(e) if e.is::<BroadcastOutcomeUnknown>() => {
+                // The claim may have opened on-chain: keep daily spend committed conservatively.
+                return Err(e);
+            }
             Err(e) => {
-                if e.is::<BroadcastOutcomeUnknown>() {
-                    // The claim may have opened on-chain: count it against the daily cap conservatively.
-                    st.ledger.record_buyback_spend(&today, commit_hive)?;
-                }
+                // Definitive non-send rejection: roll back daily spend while keeping cooldown.
+                let _ = st.ledger.rollback_buyback_spend(&today, commit_hive);
                 return Err(e);
             }
         };
-        st.ledger.record_buyback_spend(&today, commit_hive)?;
         info!(
             token = %bb.token,
             order_id = best_ord.order_id,
@@ -4048,8 +4195,19 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             .await
         {
             Ok(Some(existing_tx)) => {
-                st.ledger
-                    .mark_intent_paid_existing(intent.intent_id, &existing_tx)?;
+                // Account for the recovered L1 transfer atomically (daily caps, budget/flow/CB, custom bids).
+                st.ledger.record_intent_fill_atomic(&IntentFillCommit {
+                    intent_id: intent.intent_id,
+                    tx_id: &existing_tx,
+                    token: &intent.token,
+                    utc_date: &today,
+                    hive_spent_raw: intent.min_hive,
+                    custom_bid_consumptions: &matched.custom_consumptions,
+                    updated_token_state: updated_tok_state.as_ref(),
+                })?;
+                if matched.used_strategy_ladder {
+                    filled_strategy_tokens.insert(intent.token.clone());
+                }
                 continue;
             }
             Ok(None) => {}
@@ -4084,8 +4242,19 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             "broadcasting native L1 HIVE fill_intent transfer"
         );
 
-        // Pre-commit pending record to redb BEFORE L1 broadcast so timeout/crash can never double-pay!
-        st.ledger.mark_intent_pending(intent.intent_id, now)?;
+        // Atomically pre-commit pending marker + daily caps + per-token budget/flow/circuit-breaker
+        // + custom Limit Bid consumption BEFORE L1 broadcast so crash or BroadcastOutcomeUnknown
+        // can never double-pay or bypass risk caps.
+        let pending_marker = format!("pending:{now}");
+        let rollback_snap = st.ledger.begin_intent_fill_pending(&IntentFillCommit {
+            intent_id: intent.intent_id,
+            tx_id: &pending_marker,
+            token: &intent.token,
+            utc_date: &today,
+            hive_spent_raw: intent.min_hive,
+            custom_bid_consumptions: &matched.custom_consumptions,
+            updated_token_state: updated_tok_state.as_ref(),
+        })?;
         let op = HiveOperation::Transfer {
             from: st.account.clone(),
             to: intent.seller.clone(),
@@ -4093,34 +4262,37 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             memo,
         };
         let tx_id = match st.hive.broadcast_ops(&[op], key).await {
-            Ok(tx_id) => tx_id,
+            Ok(tx_id) => {
+                st.ledger.finalize_intent_fill(intent.intent_id, &tx_id)?;
+                tx_id
+            }
             Err(e) if e.is::<BroadcastOutcomeUnknown>() => {
-                // The transfer may have been relayed. Record the spend as if it happened (daily caps, budget,
-                // circuit breaker, bid consumption); the pending marker stays so the intent is never paid twice.
+                // The transfer may have been relayed: keep the pre-committed pending marker and
+                // all daily-cap / budget / flow / circuit-breaker / custom-bid mutations intact.
                 warn!(
                     intent_id = intent.intent_id,
                     error = %e,
-                    "fill_intent broadcast outcome unknown; recording spend conservatively"
+                    "fill_intent broadcast outcome unknown; keeping pre-committed spend & pending marker"
                 );
-                format!("pending:{now}")
+                if matched.used_strategy_ladder {
+                    filled_strategy_tokens.insert(intent.token.clone());
+                }
+                continue;
             }
             Err(e) => {
-                // Transaction was definitively not sent/accepted; clear pending marker so a future tick can retry.
-                let _ = st.ledger.clear_intent_pending(intent.intent_id);
-                warn!(intent_id = intent.intent_id, error = %e, "fill_intent broadcast definitively failed; cleared pending marker for retry");
+                // Transaction was definitively not sent/accepted; roll back pending marker and spend/state.
+                if let Err(rb_err) = st.ledger.rollback_intent_fill_pending(&rollback_snap) {
+                    error!(
+                        intent_id = intent.intent_id,
+                        error = %rb_err,
+                        "failed to roll back pending intent fill after definitive broadcast error"
+                    );
+                }
+                warn!(intent_id = intent.intent_id, error = %e, "fill_intent broadcast definitively failed; rolled back pending commit");
                 continue;
             }
         };
 
-        st.ledger.record_intent_fill_atomic(&IntentFillCommit {
-            intent_id: intent.intent_id,
-            tx_id: &tx_id,
-            token: &intent.token,
-            utc_date: &today,
-            hive_spent_raw: intent.min_hive,
-            custom_bid_consumptions: &matched.custom_consumptions,
-            updated_token_state: updated_tok_state.as_ref(),
-        })?;
         if matched.used_strategy_ladder {
             filled_strategy_tokens.insert(intent.token.clone());
         }
@@ -4192,13 +4364,23 @@ async fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("invalid MM_AUTO_SEED_HIVE: {e}"))?;
 
     let mut markets: BTreeMap<String, ResolvedMarketConfig> = BTreeMap::new();
+    let mut toml_market_symbols: BTreeSet<String> = BTreeSet::new();
+    let mut disabled_market_symbols: BTreeSet<String> = BTreeSet::new();
     let mut config_mtime = None;
 
     if let Some(ref cfg_path) = args.config {
         if cfg_path.exists() {
-            markets = load_markets_from_toml(cfg_path)?;
+            let (enabled, disabled) = load_markets_from_toml_with_disabled(cfg_path)?;
+            toml_market_symbols = enabled.keys().cloned().collect();
+            disabled_market_symbols = disabled;
+            markets = enabled;
             config_mtime = std::fs::metadata(cfg_path).ok().and_then(|m| m.modified().ok());
-            info!(path = %cfg_path.display(), markets = markets.len(), "loaded multi-token mm.toml");
+            info!(
+                path = %cfg_path.display(),
+                markets = markets.len(),
+                disabled = disabled_market_symbols.len(),
+                "loaded multi-token mm.toml"
+            );
         }
     }
 
@@ -4236,6 +4418,7 @@ async fn main() -> Result<()> {
         markets.insert(resolved.symbol.clone(), resolved);
     }
 
+    let mut static_allowed_tokens = BTreeSet::new();
     let mut allowed_tokens = BTreeSet::new();
     let mut allow_all_tokens = false;
     for sym in markets.keys() {
@@ -4247,8 +4430,20 @@ async fn main() -> Result<()> {
         } else {
             let sym = Symbol::parse(&raw_tok.to_ascii_uppercase())
                 .map_err(|e| anyhow::anyhow!("invalid symbol in MM_TOKENS ({raw_tok}): {e}"))?;
+            static_allowed_tokens.insert(sym.as_str().to_string());
             allowed_tokens.insert(sym.as_str().to_string());
         }
+    }
+    let mut fund_allowlist = BTreeSet::new();
+    for raw_acct in args
+        .fund_allowlist
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let acct = AccountName::parse(raw_acct.trim_start_matches('@'))
+            .map_err(|e| anyhow::anyhow!("invalid account in MM_FUND_ALLOWLIST ({raw_acct}): {e}"))?;
+        fund_allowlist.insert(acct.as_str().to_string());
     }
     let buyback = if !args.buyback_token.trim().is_empty() {
         let sym = Symbol::parse(&args.buyback_token.trim().to_ascii_uppercase())
@@ -4369,8 +4564,12 @@ async fn main() -> Result<()> {
         config_path: args.config,
         config_mtime: RwLock::new(config_mtime),
         markets: RwLock::new(markets),
+        toml_market_symbols: RwLock::new(toml_market_symbols),
+        disabled_market_symbols: RwLock::new(disabled_market_symbols),
+        static_allowed_tokens,
         allowed_tokens: RwLock::new(allowed_tokens),
         allow_all_tokens,
+        fund_allowlist,
         curve_enabled: args.curve_enabled,
         limit_bids_enabled: args.limit_bids_enabled,
         buyback,
@@ -4572,12 +4771,22 @@ mod tests {
     }
 
     #[test]
-    fn fund_memo_and_effective_budget_scaling() {
+    fn fund_memo_allowlist_and_unscaled_risk_caps() {
         assert_eq!(parse_fund_memo("mm:fund:SWAP"), Some("SWAP".into()));
         assert_eq!(parse_fund_memo("  MM:FUND:pizza  "), Some("PIZZA".into()));
         assert_eq!(parse_fund_memo("mm:fund:HIVE"), None); // reserved symbol
         assert_eq!(parse_fund_memo("mm:fund:"), None);
         assert_eq!(parse_fund_memo("hello"), None);
+
+        // Sender allowlist: operator itself is always allowed; strangers rejected unless explicitly allowlisted.
+        let mut allowlist = BTreeSet::new();
+        assert!(is_fund_sender_allowed("hive-swap.com", "hive-swap.com", &allowlist));
+        assert!(!is_fund_sender_allowed("mallory", "hive-swap.com", &allowlist));
+        assert!(!is_fund_sender_allowed("", "hive-swap.com", &allowlist));
+        allowlist.insert("crypt0gnome".into());
+        assert!(is_fund_sender_allowed("crypt0gnome", "hive-swap.com", &allowlist));
+        assert!(is_fund_sender_allowed("@Crypt0Gnome", "hive-swap.com", &allowlist));
+        assert!(!is_fund_sender_allowed("mallory", "hive-swap.com", &allowlist));
 
         let base = ResolvedMarketConfig {
             symbol: "PIZZA".into(),
@@ -4607,16 +4816,17 @@ mod tests {
         let ts = TokenMarketState {
             fair_price_hive: 0.001,
             net_hive_spent_raw: 0,
-            extra_hive_budget_raw: 150_000, // +150 HIVE -> 200 HIVE total (4x)
+            extra_hive_budget_raw: 150_000, // +150 HIVE -> 200 HIVE total
             circuit_breaker_until_unix: 0,
             recent_flows: vec![],
             hp_vests_samples: vec![],
         };
         let eff = effective_market_config(&base, &ts);
+        // Budget grows with authorized deposits, but risk caps MUST NOT scale upward!
         assert_eq!(eff.hive_budget_raw, 200_000);
-        assert_eq!(eff.max_single_buy_hive_raw, 40_000);
-        assert_eq!(eff.daily_buy_cap_hive_raw, 100_000);
-        assert_eq!(eff.circuit_breaker_15m_hive_raw, 60_000);
+        assert_eq!(eff.max_single_buy_hive_raw, 10_000);
+        assert_eq!(eff.daily_buy_cap_hive_raw, 25_000);
+        assert_eq!(eff.circuit_breaker_15m_hive_raw, 15_000);
     }
 
     #[test]
@@ -4776,30 +4986,110 @@ mod tests {
 
     #[test]
     fn buyback_candle_reference_resists_wash_spikes_and_fails_closed() {
-        let mk_c = |close: f64| CandleRecord {
-            bucket_block: 1,
-            timestamp: "2026-12-17T00:00:00".into(),
-            open: close,
-            high: close,
-            low: close,
-            close,
-            volume_token: 1_000,
-            volume_hive: 100,
-            trades: 1,
+        let synced = 112_640_000u64;
+        // Helper producing a 1h candle with exact trade VWAP == price (prec = 3).
+        let mk_c = |bucket_block: u64, close: f64, vol_hive_raw: u128, trade_price: f64| {
+            let vol_tok_raw = (((vol_hive_raw as f64) / 1_000.0) / trade_price * 1_000.0).round() as u128;
+            CandleRecord {
+                bucket_block,
+                timestamp: "2026-12-17T00:00:00".into(),
+                open: trade_price,
+                high: close.max(trade_price),
+                low: close.min(trade_price),
+                close,
+                volume_token: vol_tok_raw.max(1),
+                volume_hive: vol_hive_raw,
+                trades: 1,
+            }
         };
-        // 0 or 1 candle fails closed (None).
-        assert_eq!(compute_buyback_candle_reference(&[]), None);
-        assert_eq!(compute_buyback_candle_reference(&[mk_c(50_000_000.0)]), None);
-        // 2 candles uses conservative min so 1 spike candle cannot lift the ceiling.
+
+        // Fewer than 4 distinct valid candles fails closed.
+        assert_eq!(compute_buyback_candle_reference(&[], synced, 3), None);
         assert_eq!(
-            compute_buyback_candle_reference(&[mk_c(0.0002), mk_c(50_000_000.0)]),
-            Some(0.0002)
+            compute_buyback_candle_reference(
+                &[
+                    mk_c(synced - 2_400, 0.01, 500, 0.01),
+                    mk_c(synced - 1_200, 0.01, 500, 0.01),
+                    mk_c(synced, 0.01, 500, 0.01),
+                ],
+                synced,
+                3
+            ),
+            None
         );
-        // 3+ candles uses median, immune to an isolated wash-trade spike.
+
+        // Duplicate bucket_block entries cannot fake >= 4 candles.
         assert_eq!(
-            compute_buyback_candle_reference(&[mk_c(0.0002), mk_c(0.00022), mk_c(50_000_000.0)]),
-            Some(0.00022)
+            compute_buyback_candle_reference(
+                &[
+                    mk_c(synced, 0.01, 500, 0.01),
+                    mk_c(synced, 0.01, 500, 0.01),
+                    mk_c(synced, 0.01, 500, 0.01),
+                    mk_c(synced, 0.01, 500, 0.01),
+                ],
+                synced,
+                3
+            ),
+            None
         );
+
+        // Stale newest candle (> 3h = 3,600 blocks behind synced_block) fails closed.
+        assert_eq!(
+            compute_buyback_candle_reference(
+                &[
+                    mk_c(synced - 7_200, 0.01, 500, 0.01),
+                    mk_c(synced - 6_000, 0.01, 500, 0.01),
+                    mk_c(synced - 4_800, 0.01, 500, 0.01),
+                    mk_c(synced - 3_601, 0.01, 500, 0.01),
+                ],
+                synced,
+                3
+            ),
+            None
+        );
+
+        // Cumulative volume below 1.000 HIVE (1_000 raw) fails closed.
+        assert_eq!(
+            compute_buyback_candle_reference(
+                &[
+                    mk_c(synced - 3_600, 0.01, 200, 0.01),
+                    mk_c(synced - 2_400, 0.01, 200, 0.01),
+                    mk_c(synced - 1_200, 0.01, 200, 0.01),
+                    mk_c(synced, 0.01, 200, 0.01),
+                ],
+                synced,
+                3
+            ),
+            None
+        );
+
+        // 1 huge wash-spike candle raises VWAP, but min(median_close, vwap) stays anchored at median_close!
+        let wash_ref = compute_buyback_candle_reference(
+            &[
+                mk_c(synced - 3_600, 0.01, 1_000, 0.01),
+                mk_c(synced - 2_400, 0.01, 1_000, 0.01),
+                mk_c(synced - 1_200, 0.012, 1_000, 0.012),
+                mk_c(synced, 100.0, 500_000, 100.0),
+            ],
+            synced,
+            3,
+        )
+        .expect("4 valid fresh liquid candles");
+        assert!((wash_ref - 0.01).abs() < 1e-9, "got {wash_ref}");
+
+        // End-of-hour close painting across all 4 candles raises median_close, but min(median_close, vwap) stays anchored at VWAP!
+        let paint_ref = compute_buyback_candle_reference(
+            &[
+                mk_c(synced - 3_600, 1.0, 1_000, 0.01),
+                mk_c(synced - 2_400, 1.0, 1_000, 0.01),
+                mk_c(synced - 1_200, 1.0, 1_000, 0.01),
+                mk_c(synced, 1.0, 1_000, 0.01),
+            ],
+            synced,
+            3,
+        )
+        .expect("4 valid fresh liquid candles");
+        assert!((paint_ref - 0.01).abs() < 1e-6, "got {paint_ref}");
     }
 
     #[test]
@@ -4986,5 +5276,221 @@ mod tests {
 
         // Insufficient for every rung -> empty (zero wasted order.create broadcasts).
         assert!(select_affordable_missing_rungs(&missing, 9, 5).is_empty());
+    }
+
+    #[test]
+    fn atomic_pre_broadcast_commit_and_definitive_rollback() {
+        let dir = std::env::temp_dir().join(format!(
+            "hivedex_mm_atomic_precommit_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ledger = MmLedger::open(&dir).unwrap();
+
+        // Seed an initial token state and a custom Limit Bid.
+        let mut init_ts = ledger.load_or_init_token_state("SCRAP", 0.0001).unwrap();
+        init_ts.net_hive_spent_raw = 5_000;
+        ledger.save_token_state("SCRAP", &init_ts).unwrap();
+        let bid_id = ledger
+            .insert_limit_bid(
+                "SCRAP".to_string(),
+                3,
+                100_000,
+                10_000,
+                1_700_000_000,
+                1_700_003_600,
+            )
+            .unwrap()
+            .bid_id;
+
+        // 1. Pre-commit pending intent fill -> spend, token state, CB, and custom bid are ALL
+        //    immediately persisted BEFORE broadcast.
+        let mut next_ts = init_ts.clone();
+        next_ts.net_hive_spent_raw = 15_000;
+        next_ts.circuit_breaker_until_unix = 1_700_000_900;
+        let snap = ledger
+            .begin_intent_fill_pending(&IntentFillCommit {
+                intent_id: 501,
+                tx_id: "pending:1700000000",
+                token: "SCRAP",
+                utc_date: "2026-12-18",
+                hive_spent_raw: 10_000,
+                custom_bid_consumptions: &[(bid_id, 100_000, 10_000)],
+                updated_token_state: Some(&next_ts),
+            })
+            .unwrap();
+        assert!(ledger.is_intent_paid(501).unwrap());
+        assert_eq!(ledger.daily_spent_hive("2026-12-18").unwrap(), 10_000);
+        assert_eq!(
+            ledger.token_daily_spent_hive("SCRAP", "2026-12-18").unwrap(),
+            10_000
+        );
+        assert!(ledger
+            .list_open_limit_bids(Some("SCRAP"), 1_700_000_000)
+            .unwrap()
+            .is_empty());
+        let ts_after = ledger.load_or_init_token_state("SCRAP", 0.0001).unwrap();
+        assert_eq!(ts_after.net_hive_spent_raw, 15_000);
+        assert_eq!(ts_after.circuit_breaker_until_unix, 1_700_000_900);
+
+        // 2. Definitive non-send failure -> rollback restores exact pre-broadcast state.
+        assert!(ledger.rollback_intent_fill_pending(&snap).unwrap());
+        assert!(!ledger.is_intent_paid(501).unwrap());
+        assert_eq!(ledger.daily_spent_hive("2026-12-18").unwrap(), 0);
+        assert_eq!(
+            ledger.token_daily_spent_hive("SCRAP", "2026-12-18").unwrap(),
+            0
+        );
+        let restored_bids = ledger
+            .list_open_limit_bids(Some("SCRAP"), 1_700_000_000)
+            .unwrap();
+        assert_eq!(restored_bids.len(), 1);
+        assert_eq!(restored_bids[0].remaining_hive_raw, 10_000);
+        let ts_restored = ledger.load_or_init_token_state("SCRAP", 0.0001).unwrap();
+        assert_eq!(ts_restored.net_hive_spent_raw, 5_000);
+        assert_eq!(ts_restored.circuit_breaker_until_unix, 0);
+
+        // 3. Re-commit and finalize -> rollback MUST refuse to touch a finalized tx!
+        let snap2 = ledger
+            .begin_intent_fill_pending(&IntentFillCommit {
+                intent_id: 502,
+                tx_id: "pending:1700000010",
+                token: "SCRAP",
+                utc_date: "2026-12-18",
+                hive_spent_raw: 10_000,
+                custom_bid_consumptions: &[(bid_id, 100_000, 10_000)],
+                updated_token_state: Some(&next_ts),
+            })
+            .unwrap();
+        ledger.finalize_intent_fill(502, "confirmedtx502").unwrap();
+        assert!(!ledger.rollback_intent_fill_pending(&snap2).unwrap());
+        assert!(ledger.is_intent_paid(502).unwrap());
+        assert_eq!(ledger.daily_spent_hive("2026-12-18").unwrap(), 10_000);
+
+        // 4. Buyback Step D pre-commit + rollback, and Step B floor recovery (no double-count).
+        ledger
+            .begin_buyback_claim_open_pending("2026-12-18", 1_700_000_100, 5_050)
+            .unwrap();
+        assert_eq!(ledger.last_buyback_unix().unwrap(), 1_700_000_100);
+        assert_eq!(ledger.buyback_daily_spent_hive("2026-12-18").unwrap(), 5_050);
+        // Step B payment floor sees 5_050 >= 5_000 -> adds 0 delta (no double-count).
+        let delta = ledger
+            .mark_buyback_claim_pending_with_spend_floor(77, "2026-12-18", 1_700_000_105, 5_000)
+            .unwrap();
+        assert_eq!(delta, 0);
+        assert_eq!(ledger.buyback_daily_spent_hive("2026-12-18").unwrap(), 5_050);
+        ledger.rollback_buyback_spend("2026-12-18", 5_050).unwrap();
+        assert_eq!(ledger.buyback_daily_spent_hive("2026-12-18").unwrap(), 0);
+        // On a wiped/empty spend day, Step B floor adds expected_hive and rolls it back on definitive failure.
+        let delta2 = ledger
+            .mark_buyback_claim_pending_with_spend_floor(78, "2026-12-18", 1_700_000_110, 5_000)
+            .unwrap();
+        assert_eq!(delta2, 5_000);
+        assert_eq!(ledger.buyback_daily_spent_hive("2026-12-18").unwrap(), 5_000);
+        assert!(ledger
+            .rollback_buyback_claim_pending(78, "2026-12-18", delta2)
+            .unwrap());
+        assert!(!ledger.is_buyback_claim_paid(78).unwrap());
+        assert_eq!(ledger.buyback_daily_spent_hive("2026-12-18").unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hot_reload_prunes_disabled_and_deleted_markets_and_reconciles_allowed_tokens() {
+        let mk_cfg = |sym: &str| ResolvedMarketConfig {
+            symbol: sym.into(),
+            initial_price_hive: 0.01,
+            hive_budget_raw: 50_000,
+            token_budget_str: "0".into(),
+            ladder_levels: 5,
+            min_spread_bps: 100,
+            max_range_bps: 2_000,
+            max_spread_bps: 500,
+            size_curve_power: 1.0,
+            inventory_skew_bps: 200,
+            reprice_drift_bps: 100,
+            velocity_window_secs: 900,
+            circuit_breaker_15m_hive_raw: 10_000,
+            circuit_cooldown_secs: 300,
+            max_single_buy_hive_raw: 10_000,
+            daily_buy_cap_hive_raw: 25_000,
+            post_ask_ladder: true,
+            post_bid_ladder: true,
+            hp_adaptive_floor: false,
+            hp_curation_apr_bps: 800,
+            hp_floor_discount_ratio: 0.5,
+            min_price_hive: 0.001,
+            max_price_hive: 0.0,
+        };
+        let empty_ladder = LadderPlan {
+            fair_price_hive: 0.01,
+            reservation_price_hive: 0.01,
+            inventory_ratio: 0.5,
+            skew_bps: 0.0,
+            realized_vol_bps: 0.0,
+            velocity_sell_15m_hive_raw: 0,
+            effective_min_spread_bps: 100,
+            circuit_breaker_active: false,
+            bid_rungs: vec![],
+            ask_rungs: vec![],
+        };
+
+        let mut cur_markets = BTreeMap::new();
+        cur_markets.insert("SWAP".into(), mk_cfg("SWAP"));
+        cur_markets.insert("OLD".into(), mk_cfg("OLD"));
+        cur_markets.insert("SCAM".into(), mk_cfg("SCAM"));
+        cur_markets.insert("AUTO".into(), mk_cfg("AUTO"));
+
+        let mut cur_ladders = BTreeMap::new();
+        for s in ["SWAP", "OLD", "SCAM", "AUTO"] {
+            cur_ladders.insert(s.to_string(), empty_ladder.clone());
+        }
+
+        let mut cur_allowed: BTreeSet<String> =
+            ["SWAP", "OLD", "SCAM", "AUTO", "STATIC"]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+        let mut prev_toml: BTreeSet<String> = ["SWAP", "OLD"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut disabled = BTreeSet::new();
+        let static_allowed: BTreeSet<String> = ["STATIC", "OLD"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+
+        // Reload: OLD deleted from toml, SCAM explicitly marked enabled=false, NEW added.
+        let mut new_enabled = BTreeMap::new();
+        new_enabled.insert("SWAP".into(), mk_cfg("SWAP"));
+        new_enabled.insert("NEW".into(), mk_cfg("NEW"));
+        let new_disabled: BTreeSet<String> = ["SCAM".to_string()].into_iter().collect();
+
+        let (active_toml, removed) = reconcile_hot_reloaded_markets(
+            &mut cur_markets,
+            &mut cur_ladders,
+            &mut cur_allowed,
+            &mut prev_toml,
+            &mut disabled,
+            new_enabled,
+            new_disabled,
+            &static_allowed,
+        );
+        assert_eq!(active_toml, 2);
+        assert_eq!(removed, 2); // OLD + SCAM
+        assert!(!cur_markets.contains_key("OLD"));
+        assert!(!cur_markets.contains_key("SCAM"));
+        assert!(!cur_ladders.contains_key("OLD"));
+        assert!(!cur_ladders.contains_key("SCAM"));
+        assert!(cur_markets.contains_key("SWAP"));
+        assert!(cur_markets.contains_key("NEW"));
+        assert!(cur_markets.contains_key("AUTO")); // auto-listed non-disabled preserved
+        assert!(cur_allowed.contains("NEW"));
+        assert!(cur_allowed.contains("OLD")); // preserved because in static MM_TOKENS
+        assert!(cur_allowed.contains("STATIC"));
+        assert!(!cur_allowed.contains("SCAM")); // pruned from allowed_tokens
+        assert!(disabled.contains("SCAM"));
     }
 }

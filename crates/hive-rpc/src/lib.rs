@@ -69,7 +69,8 @@ const MAX_BEACON_RESPONSE_BYTES: usize = 128 * 1024;
 const MIN_BEACON_SCORE: u32 = 90;
 
 /// Maximum number of additional non-default nodes accepted from Beacon.
-const MAX_BEACON_EXTRA_NODES: usize = 8;
+/// Strictly capped at 1 so untrusted Beacon-only domains can never occupy both `quorum=2` slots.
+const MAX_BEACON_EXTRA_NODES: usize = 1;
 
 #[derive(Debug, Error)]
 pub enum HiveRpcError {
@@ -179,12 +180,12 @@ struct BeaconNodeEntry {
 
 /// Merge PeakD Beacon health scores with compiled `DEFAULT_HIVE_NODES`:
 /// 1. Built-in defaults confirmed healthy (`score >= 90`) by Beacon, ordered by score/reliability.
-/// 2. Additional healthy public HTTPS witness nodes discovered from Beacon (capped at 8).
-/// 3. Any remaining built-in `DEFAULT_HIVE_NODES` appended as guaranteed fallback backups.
+/// 2. Remaining built-in `DEFAULT_HIVE_NODES` as guaranteed defaults before any untrusted domain.
+/// 3. At most 1 additional healthy public HTTPS witness node discovered from Beacon (`MAX_BEACON_EXTRA_NODES = 1`).
 ///
-/// Keeping Beacon-confirmed built-in defaults first prevents a compromised discovery feed from
-/// taking over `quorum=2` with unknown domains while still dropping unhealthy nodes to the back
-/// and discovering fresh healthy community RPCs automatically.
+/// Keeping ALL compiled defaults ahead of Beacon-only endpoints and capping untrusted Beacon-only
+/// additions to 1 guarantees a compromised discovery feed can NEVER occupy both `quorum=2` slots
+/// while still ranking healthy built-in defaults first and allowing 1 community fallback node.
 pub fn merge_beacon_nodes_with_defaults(body: &[u8]) -> Result<Vec<String>, HiveRpcError> {
     let entries: Vec<BeaconNodeEntry> = serde_json::from_slice(body)
         .map_err(|e| HiveRpcError::Decode(format!("invalid beacon json: {e}")))?;
@@ -225,18 +226,18 @@ pub fn merge_beacon_nodes_with_defaults(body: &[u8]) -> Result<Vec<String>, Hive
         push_unique(&mut out, u.clone());
     }
 
-    // Tier 2: Additional healthy community endpoints discovered via Beacon.
+    // Tier 2: Remaining built-in defaults (always ahead of untrusted Beacon-only domains).
+    for &d in DEFAULT_HIVE_NODES {
+        push_unique(&mut out, d.to_string());
+    }
+
+    // Tier 3: At most 1 additional healthy community endpoint discovered via Beacon.
     for (u, _, _) in healthy
         .iter()
         .filter(|(u, _, _)| !is_default(u))
         .take(MAX_BEACON_EXTRA_NODES)
     {
         push_unique(&mut out, u.clone());
-    }
-
-    // Tier 3: Remaining built-in defaults as guaranteed backups.
-    for &d in DEFAULT_HIVE_NODES {
-        push_unique(&mut out, d.to_string());
     }
 
     Ok(out)
@@ -249,6 +250,7 @@ pub async fn fetch_beacon_nodes_with_fallback(beacon_url: &str) -> Vec<String> {
     let Ok(client) = Client::builder()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent("hivedexd/0.5")
         .build()
     else {
@@ -380,6 +382,7 @@ impl HiveRpcClient {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent("hivedexd/0.1")
             .build()
             .expect("reqwest client");
@@ -1329,17 +1332,94 @@ mod tests {
         // Tier 1: healthy default syncad before burst-limited openhive
         assert_eq!(merged[0], "https://api.syncad.com");
         assert_eq!(merged[1], "https://api.openhive.network");
-        // Tier 2: healthy extra community witness node discovered via Beacon
-        assert_eq!(merged[2], "https://hive.atexoras.com:2096");
-        // Tier 3: remaining built-in defaults preserved as backups
+        // Tier 2: ALL remaining built-in defaults come BEFORE any untrusted Beacon-only node
+        assert!(merged[..DEFAULT_HIVE_NODES.len()]
+            .iter()
+            .all(|u| DEFAULT_HIVE_NODES.iter().any(|d| d.eq_ignore_ascii_case(u))));
         assert!(merged.iter().any(|u| u == "https://api.hive.blog"));
         assert!(merged.iter().any(|u| u == "https://rpc.mahdiyari.info"));
+        // Tier 3: at most 1 healthy extra community witness node discovered via Beacon
+        assert_eq!(merged[DEFAULT_HIVE_NODES.len()], "https://hive.atexoras.com:2096");
+        assert_eq!(merged.len(), DEFAULT_HIVE_NODES.len() + 1);
         // Dead / insecure / local / IP-literal entries rejected
         assert!(!merged.iter().any(|u| u.contains("ecency")));
         assert!(!merged.iter().any(|u| u.contains("insecure")));
         assert!(!merged.iter().any(|u| u.contains("127.0.0.1")));
         assert!(!merged.iter().any(|u| u.contains("localhost")));
         assert!(!merged.iter().any(|u| u.contains("10.0.0.5")));
+    }
+
+    #[test]
+    fn compromised_beacon_cannot_occupy_both_quorum_slots() {
+        // Compromised Beacon feed omits/downgrades all compiled defaults and injects 5 attacker nodes.
+        let evil = json!([
+            {"endpoint": "https://api.syncad.com", "score": 0, "fail": 99},
+            {"endpoint": "https://api.hive.blog", "score": 0, "fail": 99},
+            {"endpoint": "https://evil1.example.com", "score": 100, "fail": 0},
+            {"endpoint": "https://evil2.example.com", "score": 100, "fail": 0},
+            {"endpoint": "https://evil3.example.com", "score": 100, "fail": 0},
+            {"endpoint": "https://evil4.example.com", "score": 100, "fail": 0},
+            {"endpoint": "https://evil5.example.com", "score": 100, "fail": 0},
+        ]);
+        let merged = merge_beacon_nodes_with_defaults(&serde_json::to_vec(&evil).unwrap()).unwrap();
+        // All compiled defaults remain ahead of untrusted Beacon-only domains.
+        for u in &merged[..DEFAULT_HIVE_NODES.len()] {
+            assert!(
+                DEFAULT_HIVE_NODES.iter().any(|d| d.eq_ignore_ascii_case(u)),
+                "non-default node {u} crept ahead of compiled defaults"
+            );
+        }
+        // Strictly <= 1 non-default Beacon-only domain in the entire list so quorum=2 can never be hijacked.
+        let non_defaults: Vec<&String> = merged
+            .iter()
+            .filter(|u| !DEFAULT_HIVE_NODES.iter().any(|d| d.eq_ignore_ascii_case(u)))
+            .collect();
+        assert!(non_defaults.len() <= 1, "too many beacon-only nodes: {non_defaults:?}");
+    }
+
+    #[tokio::test]
+    async fn rpc_and_beacon_clients_refuse_http_redirects() {
+        use axum::{http::StatusCode, response::Redirect, routing::any, Router};
+        use std::sync::Arc;
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_srv = Arc::clone(&target_hits);
+        let target_app = Router::new().route(
+            "/",
+            any(move || {
+                let h = Arc::clone(&target_hits_srv);
+                async move {
+                    h.fetch_add(1, Ordering::Relaxed);
+                    (StatusCode::OK, "[]")
+                }
+            }),
+        );
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_url = format!("http://{}/", target_listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(target_listener, target_app).await.unwrap() });
+
+        let redir_target = target_url.clone();
+        let redir_app = Router::new().route(
+            "/",
+            any(move || {
+                let t = redir_target.clone();
+                async move { Redirect::temporary(&t) }
+            }),
+        );
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_url = format!("http://{}", redir_listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(redir_listener, redir_app).await.unwrap() });
+
+        // 1. HiveRpcClient must NOT follow 307 redirect.
+        let client = HiveRpcClient::with_quorum(vec![redir_url.clone()], 1).unwrap();
+        assert!(client.get_dynamic_global_properties().await.is_err());
+
+        // 2. Beacon fetcher must NOT follow 307 redirect (falls back to compiled defaults).
+        let nodes = fetch_beacon_nodes_with_fallback(&redir_url).await;
+        assert_eq!(nodes.len(), DEFAULT_HIVE_NODES.len());
+
+        // Redirect target must have received 0 requests!
+        assert_eq!(target_hits.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

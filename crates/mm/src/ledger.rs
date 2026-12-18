@@ -80,6 +80,18 @@ pub struct IntentFillCommit<'a> {
     pub updated_token_state: Option<&'a TokenMarketState>,
 }
 
+/// Snapshot captured during `begin_intent_fill_pending` so a definitive pre-send/rejected L1
+/// broadcast can atomically restore exact pre-broadcast state without losing or double-counting spend.
+#[derive(Debug, Clone)]
+pub struct IntentFillRollbackSnapshot {
+    pub intent_id: u64,
+    pub token: String,
+    pub utc_date: String,
+    pub hive_spent_raw: u128,
+    pub prev_limit_bids: Vec<(u64, Option<String>)>,
+    pub prev_token_state: Option<Option<String>>,
+}
+
 impl MmLedger {
     pub fn open(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir)
@@ -156,7 +168,9 @@ impl MmLedger {
         Ok(())
     }
 
-    /// Pre-commit an intent as pending BEFORE broadcasting native L1 HIVE (prevents double-pay on timeout/crash).
+    /// Pre-commit an intent as pending BEFORE broadcasting native L1 HIVE (test helper; production
+    /// callers use `begin_intent_fill_pending` so caps/budget/bids commit atomically).
+    #[cfg(test)]
     pub fn mark_intent_pending(&self, intent_id: u64, now_unix: u64) -> Result<()> {
         let w = self.db.begin_write()?;
         {
@@ -168,7 +182,8 @@ impl MmLedger {
         Ok(())
     }
 
-    /// Pre-commit a buyback claim as pending BEFORE broadcasting native L1 HIVE.
+    /// Pre-commit a buyback claim as pending BEFORE broadcasting native L1 HIVE (test helper).
+    #[cfg(test)]
     pub fn mark_buyback_claim_pending(&self, claim_id: u64, now_unix: u64) -> Result<()> {
         let w = self.db.begin_write()?;
         {
@@ -226,13 +241,36 @@ impl MmLedger {
         self.daily_spent_hive(&format!("buyback:{utc_date}"))
     }
 
-    pub fn record_buyback_spend(&self, utc_date: &str, hive_raw: u128) -> Result<()> {
+    /// Atomically pre-commit the buyback cooldown timestamp AND daily HIVE commitment BEFORE
+    /// broadcasting `hivedex:claim:...` so a crash or `BroadcastOutcomeUnknown` never loses spend.
+    pub fn begin_buyback_claim_open_pending(
+        &self,
+        utc_date: &str,
+        now_unix: u64,
+        commit_hive_raw: u128,
+    ) -> Result<()> {
+        let key = format!("buyback:{utc_date}");
+        let w = self.db.begin_write()?;
+        {
+            let mut meta = w.open_table(META_U64)?;
+            meta.insert(KEY_LAST_BUYBACK_UNIX, now_unix)?;
+            let mut daily = w.open_table(DAILY_SPENT_HIVE)?;
+            let prev = daily.get(key.as_str())?.map(|v| v.value()).unwrap_or(0);
+            daily.insert(key.as_str(), prev.saturating_add(commit_hive_raw))?;
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Roll back a pre-committed buyback daily spend ONLY after a definitive non-send rejection
+    /// (keeps `last_buyback_unix` intact so failed claims are not retried every 3s).
+    pub fn rollback_buyback_spend(&self, utc_date: &str, commit_hive_raw: u128) -> Result<()> {
         let key = format!("buyback:{utc_date}");
         let w = self.db.begin_write()?;
         {
             let mut daily = w.open_table(DAILY_SPENT_HIVE)?;
             let prev = daily.get(key.as_str())?.map(|v| v.value()).unwrap_or(0);
-            daily.insert(key.as_str(), prev.saturating_add(hive_raw))?;
+            daily.insert(key.as_str(), prev.saturating_sub(commit_hive_raw))?;
         }
         w.commit()?;
         Ok(())
@@ -369,6 +407,160 @@ impl MmLedger {
         Ok(true)
     }
 
+    /// Atomically pre-commit a pending intent fill (`pending:<now>`) TOGETHER with global & per-token
+    /// daily spend, custom Limit Bid consumptions, and updated per-token budget/flow/circuit-breaker
+    /// state BEFORE broadcasting native L1 HIVE. Returns a snapshot for exact rollback on definitive
+    /// non-send rejection (never rolled back on `BroadcastOutcomeUnknown` or crash).
+    pub fn begin_intent_fill_pending(
+        &self,
+        commit: &IntentFillCommit<'_>,
+    ) -> Result<IntentFillRollbackSnapshot> {
+        anyhow::ensure!(
+            commit.tx_id.starts_with("pending:"),
+            "begin_intent_fill_pending requires a pending:* marker"
+        );
+        let tok_day_key = format!("{}:{}", commit.token, commit.utc_date);
+        let mut prev_limit_bids = Vec::with_capacity(commit.custom_bid_consumptions.len());
+        let mut prev_token_state = None;
+
+        let w = self.db.begin_write()?;
+        {
+            let mut paid = w.open_table(PAID_INTENTS)?;
+            paid.insert(commit.intent_id, commit.tx_id)?;
+
+            let mut daily = w.open_table(DAILY_SPENT_HIVE)?;
+            let prev = daily.get(commit.utc_date)?.map(|v| v.value()).unwrap_or(0);
+            daily.insert(commit.utc_date, prev.saturating_add(commit.hive_spent_raw))?;
+
+            let mut tok_daily = w.open_table(TOKEN_DAILY_SPENT_HIVE)?;
+            let prev_tok = tok_daily
+                .get(tok_day_key.as_str())?
+                .map(|v| v.value())
+                .unwrap_or(0);
+            tok_daily.insert(
+                tok_day_key.as_str(),
+                prev_tok.saturating_add(commit.hive_spent_raw),
+            )?;
+
+            if !commit.custom_bid_consumptions.is_empty() {
+                let mut bids = w.open_table(LIMIT_BIDS)?;
+                for &(bid_id, tok_taken, hive_taken) in commit.custom_bid_consumptions {
+                    let existing_json = bids.get(bid_id)?.map(|v| v.value().to_string());
+                    prev_limit_bids.push((bid_id, existing_json.clone()));
+                    if let Some(raw_json) = existing_json {
+                        if let Ok(mut rec) = serde_json::from_str::<LimitBidRecord>(&raw_json) {
+                            rec.remaining_tokens_raw =
+                                rec.remaining_tokens_raw.saturating_sub(tok_taken);
+                            rec.remaining_hive_raw =
+                                rec.remaining_hive_raw.saturating_sub(hive_taken);
+                            if rec.remaining_tokens_raw == 0 || rec.remaining_hive_raw < 100 {
+                                bids.remove(bid_id)?;
+                            } else {
+                                let updated = serde_json::to_string(&rec)?;
+                                bids.insert(bid_id, updated.as_str())?;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(st) = commit.updated_token_state {
+                let mut ts = w.open_table(TOKEN_STATE)?;
+                let existing_ts = ts.get(commit.token)?.map(|v| v.value().to_string());
+                prev_token_state = Some(existing_ts);
+                let encoded = serde_json::to_string(st)?;
+                ts.insert(commit.token, encoded.as_str())?;
+            }
+        }
+        w.commit()?;
+
+        Ok(IntentFillRollbackSnapshot {
+            intent_id: commit.intent_id,
+            token: commit.token.to_string(),
+            utc_date: commit.utc_date.to_string(),
+            hive_spent_raw: commit.hive_spent_raw,
+            prev_limit_bids,
+            prev_token_state,
+        })
+    }
+
+    /// Upgrade a pre-committed `pending:*` intent fill record to its confirmed L1 `tx_id` without
+    /// double-counting spend/budget/bid mutations.
+    pub fn finalize_intent_fill(&self, intent_id: u64, tx_id: &str) -> Result<()> {
+        let w = self.db.begin_write()?;
+        {
+            let mut paid = w.open_table(PAID_INTENTS)?;
+            paid.insert(intent_id, tx_id)?;
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Atomically roll back a pre-committed `pending:*` intent fill (marker, global/per-token daily
+    /// spend, custom Limit Bids, and per-token state) ONLY on definitive pre-send/rejected errors.
+    /// Refuses to roll back an already-finalized transaction ID.
+    pub fn rollback_intent_fill_pending(
+        &self,
+        snap: &IntentFillRollbackSnapshot,
+    ) -> Result<bool> {
+        let tok_day_key = format!("{}:{}", snap.token, snap.utc_date);
+        let w = self.db.begin_write()?;
+        let rolled_back = {
+            let mut paid = w.open_table(PAID_INTENTS)?;
+            let is_pending = paid
+                .get(snap.intent_id)?
+                .is_some_and(|v| v.value().starts_with("pending:"));
+            if !is_pending {
+                false
+            } else {
+                paid.remove(snap.intent_id)?;
+
+                let mut daily = w.open_table(DAILY_SPENT_HIVE)?;
+                let prev = daily.get(snap.utc_date.as_str())?.map(|v| v.value()).unwrap_or(0);
+                daily.insert(snap.utc_date.as_str(), prev.saturating_sub(snap.hive_spent_raw))?;
+
+                let mut tok_daily = w.open_table(TOKEN_DAILY_SPENT_HIVE)?;
+                let prev_tok = tok_daily
+                    .get(tok_day_key.as_str())?
+                    .map(|v| v.value())
+                    .unwrap_or(0);
+                tok_daily.insert(
+                    tok_day_key.as_str(),
+                    prev_tok.saturating_sub(snap.hive_spent_raw),
+                )?;
+
+                if !snap.prev_limit_bids.is_empty() {
+                    let mut bids = w.open_table(LIMIT_BIDS)?;
+                    for (bid_id, prev_opt) in snap.prev_limit_bids.iter().rev() {
+                        match prev_opt {
+                            Some(raw) => {
+                                bids.insert(*bid_id, raw.as_str())?;
+                            }
+                            None => {
+                                bids.remove(*bid_id)?;
+                            }
+                        }
+                    }
+                }
+
+                if let Some(prev_ts_opt) = &snap.prev_token_state {
+                    let mut ts = w.open_table(TOKEN_STATE)?;
+                    match prev_ts_opt {
+                        Some(raw) => {
+                            ts.insert(snap.token.as_str(), raw.as_str())?;
+                        }
+                        None => {
+                            ts.remove(snap.token.as_str())?;
+                        }
+                    }
+                }
+                true
+            }
+        };
+        w.commit()?;
+        Ok(rolled_back)
+    }
+
     /// Atomically record an intent fill (global + per-token daily spend, custom bid consumptions, and updated token state).
     pub fn record_intent_fill_atomic(&self, commit: &IntentFillCommit<'_>) -> Result<()> {
         let tok_day_key = format!("{}:{}", commit.token, commit.utc_date);
@@ -422,7 +614,9 @@ impl MmLedger {
         Ok(())
     }
 
-    /// Record an already-paid intent discovered in Hive L1 history.
+    /// Record an already-paid intent discovered in Hive L1 history (test helper; production callers
+    /// use `record_intent_fill_atomic` so daily caps, budget/flow/CB, and custom bids are accounted).
+    #[cfg(test)]
     pub fn mark_intent_paid_existing(&self, intent_id: u64, tx_id: &str) -> Result<()> {
         let w = self.db.begin_write()?;
         {
@@ -433,7 +627,8 @@ impl MmLedger {
         Ok(())
     }
 
-    /// Clear a pre-committed `pending:*` intent marker after a definitive pre-send/rejected error.
+    /// Clear a pre-committed `pending:*` intent marker after a definitive pre-send/rejected error (test helper).
+    #[cfg(test)]
     pub fn clear_intent_pending(&self, intent_id: u64) -> Result<()> {
         let w = self.db.begin_write()?;
         {
@@ -455,6 +650,92 @@ impl MmLedger {
         Ok(t.get(claim_id)?.is_some())
     }
 
+    /// Pre-commit a buyback claim payment as `pending:*` AND ensure today's buyback daily spend
+    /// reflects at least `expected_hive_raw` (no-op when Step D already committed `commit_hive`).
+    /// Returns the extra delta added to `buyback:{utc_date}` so definitive non-send rollback is exact.
+    pub fn mark_buyback_claim_pending_with_spend_floor(
+        &self,
+        claim_id: u64,
+        utc_date: &str,
+        now_unix: u64,
+        expected_hive_raw: u128,
+    ) -> Result<u128> {
+        let key = format!("buyback:{utc_date}");
+        let w = self.db.begin_write()?;
+        let added_delta = {
+            let mut t = w.open_table(PAID_BUYBACK_CLAIMS)?;
+            let val = format!("pending:{now_unix}");
+            t.insert(claim_id, val.as_str())?;
+
+            let mut daily = w.open_table(DAILY_SPENT_HIVE)?;
+            let prev = daily.get(key.as_str())?.map(|v| v.value()).unwrap_or(0);
+            if prev < expected_hive_raw {
+                daily.insert(key.as_str(), expected_hive_raw)?;
+                expected_hive_raw - prev
+            } else {
+                0
+            }
+        };
+        w.commit()?;
+        Ok(added_delta)
+    }
+
+    /// Atomically roll back a pre-committed `pending:*` buyback claim marker (and any floor delta
+    /// added during pre-commit) ONLY after a definitive non-send rejection.
+    pub fn rollback_buyback_claim_pending(
+        &self,
+        claim_id: u64,
+        utc_date: &str,
+        added_spend_raw: u128,
+    ) -> Result<bool> {
+        let key = format!("buyback:{utc_date}");
+        let w = self.db.begin_write()?;
+        let rolled_back = {
+            let mut t = w.open_table(PAID_BUYBACK_CLAIMS)?;
+            let is_pending = t
+                .get(claim_id)?
+                .is_some_and(|v| v.value().starts_with("pending:"));
+            if !is_pending {
+                false
+            } else {
+                t.remove(claim_id)?;
+                if added_spend_raw > 0 {
+                    let mut daily = w.open_table(DAILY_SPENT_HIVE)?;
+                    let prev = daily.get(key.as_str())?.map(|v| v.value()).unwrap_or(0);
+                    daily.insert(key.as_str(), prev.saturating_sub(added_spend_raw))?;
+                }
+                true
+            }
+        };
+        w.commit()?;
+        Ok(rolled_back)
+    }
+
+    /// Atomically record an already-paid buyback claim discovered on Hive L1 history and ensure
+    /// today's buyback daily spend is at least `expected_hive_raw`.
+    pub fn mark_buyback_claim_paid_existing(
+        &self,
+        claim_id: u64,
+        tx_id: &str,
+        utc_date: &str,
+        expected_hive_raw: u128,
+    ) -> Result<()> {
+        let key = format!("buyback:{utc_date}");
+        let w = self.db.begin_write()?;
+        {
+            let mut t = w.open_table(PAID_BUYBACK_CLAIMS)?;
+            t.insert(claim_id, tx_id)?;
+
+            let mut daily = w.open_table(DAILY_SPENT_HIVE)?;
+            let prev = daily.get(key.as_str())?.map(|v| v.value()).unwrap_or(0);
+            if prev < expected_hive_raw {
+                daily.insert(key.as_str(), expected_hive_raw)?;
+            }
+        }
+        w.commit()?;
+        Ok(())
+    }
+
     pub fn mark_buyback_claim_paid(&self, claim_id: u64, tx_id: &str) -> Result<()> {
         let w = self.db.begin_write()?;
         {
@@ -465,7 +746,8 @@ impl MmLedger {
         Ok(())
     }
 
-    /// Clear a pre-committed `pending:*` buyback claim marker after a definitive pre-send/rejected error.
+    /// Clear a pre-committed `pending:*` buyback claim marker after a definitive pre-send/rejected error (test helper).
+    #[cfg(test)]
     pub fn clear_buyback_claim_pending(&self, claim_id: u64) -> Result<()> {
         let w = self.db.begin_write()?;
         {
@@ -485,16 +767,6 @@ impl MmLedger {
         let r = self.db.begin_read()?;
         let t = r.open_table(META_U64)?;
         Ok(t.get(KEY_LAST_BUYBACK_UNIX)?.map(|v| v.value()).unwrap_or(0))
-    }
-
-    pub fn set_last_buyback_unix(&self, ts: u64) -> Result<()> {
-        let w = self.db.begin_write()?;
-        {
-            let mut t = w.open_table(META_U64)?;
-            t.insert(KEY_LAST_BUYBACK_UNIX, ts)?;
-        }
-        w.commit()?;
-        Ok(())
     }
 
     /// Replay-protection nonce check (rejects reused nonces and prunes nonces older than 10 min).

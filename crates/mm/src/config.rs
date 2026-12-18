@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -291,18 +291,33 @@ impl ResolvedMarketConfig {
     }
 }
 
-pub fn load_markets_from_toml(path: &Path) -> Result<BTreeMap<String, ResolvedMarketConfig>> {
+pub fn load_markets_from_toml_with_disabled(
+    path: &Path,
+) -> Result<(BTreeMap<String, ResolvedMarketConfig>, BTreeSet<String>)> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read MM config {}", path.display()))?;
     let parsed: MmFileConfig = toml::from_str(&raw)
         .with_context(|| format!("invalid TOML in {}", path.display()))?;
-    let mut map = BTreeMap::new();
+    let mut enabled = BTreeMap::new();
+    let mut disabled = BTreeSet::new();
     for m in &parsed.markets {
+        let sym = Symbol::parse(&m.symbol.trim().to_ascii_uppercase())
+            .map_err(|e| anyhow::anyhow!("invalid market symbol {}: {e}", m.symbol))?
+            .as_str()
+            .to_string();
         if !m.enabled {
+            enabled.remove(&sym);
+            disabled.insert(sym);
             continue;
         }
+        disabled.remove(&sym);
         let resolved = ResolvedMarketConfig::from_file_entry(m, &parsed.defaults)?;
-        map.insert(resolved.symbol.clone(), resolved);
+        enabled.insert(resolved.symbol.clone(), resolved);
     }
-    Ok(map)
+    Ok((enabled, disabled))
+}
+
+#[allow(dead_code)]
+pub fn load_markets_from_toml(path: &Path) -> Result<BTreeMap<String, ResolvedMarketConfig>> {
+    Ok(load_markets_from_toml_with_disabled(path)?.0)
 }
