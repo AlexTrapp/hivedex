@@ -12,7 +12,8 @@ use thiserror::Error;
 use crate::state::*;
 use crate::store::*;
 
-const MAX_EVENT_SCAN: usize = 2_000;
+const MAX_EVENT_SCAN: usize = 10_000;
+const EVENT_INDEX_VERSION: u64 = 1;
 const MAX_HISTORY_SCAN: usize = 2_000;
 const MAX_L1_EXPLORER_EVENTS_PER_BLOCK: usize = 64;
 const MAX_PRUNE_PER_BLOCK: usize = 2_000;
@@ -1371,19 +1372,50 @@ impl Engine {
         before_event_id: Option<u64>,
         limit: usize,
     ) -> Result<Vec<EventRecord>, EngineError> {
+        self.list_events_query(EventsFilter {
+            account,
+            to,
+            block_num,
+            kind,
+            token: None,
+            tx_id,
+            before_event_id,
+            limit,
+        })
+    }
+
+    pub fn list_events_query(&self, filter: EventsFilter<'_>) -> Result<Vec<EventRecord>, EngineError> {
+        let account = filter.account.map(str::trim).filter(|s| !s.is_empty());
+        let to = filter.to.map(str::trim).filter(|s| !s.is_empty());
+        let kind = filter.kind.map(str::trim).filter(|s| !s.is_empty());
+        let token_owned = filter
+            .token
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
+        let token = token_owned.as_deref();
+        let tx_id = filter.tx_id.map(str::trim).filter(|s| !s.is_empty());
+        let cap = filter.limit.clamp(1, 200);
+        let max_id = match filter.before_event_id {
+            Some(0) => return Ok(Vec::new()),
+            Some(c) => c - 1,
+            None => u64::MAX,
+        };
+
         let r = self.begin_read()?;
         let t = r.open_table(EVENTS)?;
         let mut out = Vec::new();
-        let cap = limit.clamp(1, 200);
         let matches = |rec: &EventRecord| -> bool {
             if let Some(acct) = account {
-                if rec.actor != acct {
+                if !rec.actor.eq_ignore_ascii_case(acct) {
                     return false;
                 }
             }
             if let Some(recipient) = to {
-                let single_match =
-                    rec.details.get("to").and_then(|v| v.as_str()) == Some(recipient);
+                let single_match = rec
+                    .details
+                    .get("to")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(recipient));
                 let batch_match = !single_match
                     && rec
                         .details
@@ -1394,7 +1426,7 @@ impl Engine {
                                 item.as_array()
                                     .and_then(|pair| pair.first())
                                     .and_then(|v| v.as_str())
-                                    == Some(recipient)
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(recipient))
                             })
                         });
                 if !single_match && !batch_match {
@@ -1406,6 +1438,11 @@ impl Engine {
                     return false;
                 }
             }
+            if let Some(tok) = token {
+                if event_token_symbol(&rec.details).as_deref() != Some(tok) {
+                    return false;
+                }
+            }
             if let Some(tid) = tx_id {
                 if rec.tx_id != tid {
                     return false;
@@ -1414,55 +1451,228 @@ impl Engine {
             true
         };
 
-        if let Some(bn) = block_num {
+        let push_if_match = |ev_id: u64, out: &mut Vec<EventRecord>| -> Result<bool, EngineError> {
+            let Some(v) = t.get(ev_id)? else {
+                return Ok(false);
+            };
+            let rec: EventRecord = serde_json::from_slice(v.value())
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+            if matches(&rec) {
+                out.push(rec);
+            }
+            Ok(out.len() >= cap)
+        };
+
+        // 1. Block filter (ascending within block, matching historical behavior).
+        if let Some(bn) = filter.block_num {
             let idx = r.open_table(EVENTS_BY_BLOCK)?;
-            for entry in idx.range((bn, 0)..=(bn, u64::MAX))? {
+            for entry in idx.range((bn, 0u64)..=(bn, max_id))? {
                 let (k, _) = entry?;
                 let (_, ev_id) = k.value();
-                if let Some(cursor) = before_event_id {
-                    if ev_id >= cursor {
-                        continue;
-                    }
-                }
-                let Some(v) = t.get(ev_id)? else { continue };
-                let rec: EventRecord = serde_json::from_slice(v.value())
-                    .map_err(|e| EngineError::Storage(e.to_string()))?;
-                if !matches(&rec) {
-                    continue;
-                }
-                out.push(rec);
-                if out.len() >= cap {
+                if push_if_match(ev_id, &mut out)? {
                     break;
                 }
             }
             return Ok(out);
         }
 
-        let mut scanned = 0usize;
-        if let Some(cursor) = before_event_id {
-            if cursor == 0 {
-                return Ok(out);
-            }
-            for entry in t.range(0..cursor)?.rev() {
+        // 2. Exact tx_id filter.
+        if let Some(tid) = tx_id {
+            let idx = r.open_table(EVENTS_BY_TX)?;
+            let mut scanned = 0usize;
+            for entry in idx.range((tid, 0u64)..=(tid, max_id))?.rev() {
                 scanned += 1;
                 if scanned > MAX_EVENT_SCAN {
                     break;
                 }
-                let (_, v) = entry?;
-                let rec: EventRecord = serde_json::from_slice(v.value())
-                    .map_err(|e| EngineError::Storage(e.to_string()))?;
-                if !matches(&rec) {
-                    continue;
-                }
-                out.push(rec);
-                if out.len() >= cap {
+                let (k, _) = entry?;
+                if push_if_match(k.value().1, &mut out)? {
                     break;
                 }
             }
             return Ok(out);
         }
 
-        for entry in t.iter()?.rev() {
+        // 3. Composite token + kind index (prefix-aware k-way descending merge).
+        if let (Some(tok), Some(k)) = (token, kind) {
+            let idx = r.open_table(EVENTS_BY_TOKEN_KIND)?;
+            let matching_kinds = matching_kinds_for_pair_prefix(&idx, tok, k)?;
+            let mut iters = Vec::with_capacity(matching_kinds.len());
+            for mk in &matching_kinds {
+                iters.push(idx.range((tok, mk.as_str(), 0u64)..=(tok, mk.as_str(), max_id))?.rev());
+            }
+            let mut heads: Vec<Option<u64>> = Vec::with_capacity(iters.len());
+            for it in &mut iters {
+                let next_id = match it.next() {
+                    Some(Ok((key, _))) => Some(key.value().2),
+                    Some(Err(e)) => return Err(e.into()),
+                    None => None,
+                };
+                heads.push(next_id);
+            }
+            let mut scanned = 0usize;
+            while scanned < MAX_EVENT_SCAN {
+                let Some((best_i, best_id)) = heads
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| v.map(|id| (i, id)))
+                    .max_by_key(|&(_, id)| id)
+                else {
+                    break;
+                };
+                heads[best_i] = match iters[best_i].next() {
+                    Some(Ok((key, _))) => Some(key.value().2),
+                    Some(Err(e)) => return Err(e.into()),
+                    None => None,
+                };
+                scanned += 1;
+                if push_if_match(best_id, &mut out)? {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+
+        // 4. Composite actor + kind index (prefix-aware k-way descending merge).
+        if let (Some(acct), Some(k)) = (account, kind) {
+            let acct_low = acct.to_ascii_lowercase();
+            let idx = r.open_table(EVENTS_BY_ACTOR_KIND)?;
+            let matching_kinds = matching_kinds_for_pair_prefix(&idx, &acct_low, k)?;
+            let mut iters = Vec::with_capacity(matching_kinds.len());
+            for mk in &matching_kinds {
+                iters.push(
+                    idx.range((acct_low.as_str(), mk.as_str(), 0u64)..=(acct_low.as_str(), mk.as_str(), max_id))?
+                        .rev(),
+                );
+            }
+            let mut heads: Vec<Option<u64>> = Vec::with_capacity(iters.len());
+            for it in &mut iters {
+                let next_id = match it.next() {
+                    Some(Ok((key, _))) => Some(key.value().2),
+                    Some(Err(e)) => return Err(e.into()),
+                    None => None,
+                };
+                heads.push(next_id);
+            }
+            let mut scanned = 0usize;
+            while scanned < MAX_EVENT_SCAN {
+                let Some((best_i, best_id)) = heads
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| v.map(|id| (i, id)))
+                    .max_by_key(|&(_, id)| id)
+                else {
+                    break;
+                };
+                heads[best_i] = match iters[best_i].next() {
+                    Some(Ok((key, _))) => Some(key.value().2),
+                    Some(Err(e)) => return Err(e.into()),
+                    None => None,
+                };
+                scanned += 1;
+                if push_if_match(best_id, &mut out)? {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+
+        // 5. Recipient (`to`) index.
+        if let Some(recipient) = to {
+            let rec_low = recipient.to_ascii_lowercase();
+            let idx = r.open_table(EVENTS_BY_RECIPIENT)?;
+            let mut scanned = 0usize;
+            for entry in idx.range((rec_low.as_str(), 0u64)..=(rec_low.as_str(), max_id))?.rev() {
+                scanned += 1;
+                if scanned > MAX_EVENT_SCAN {
+                    break;
+                }
+                let (k, _) = entry?;
+                if push_if_match(k.value().1, &mut out)? {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+
+        // 6. Token index.
+        if let Some(tok) = token {
+            let idx = r.open_table(EVENTS_BY_TOKEN)?;
+            let mut scanned = 0usize;
+            for entry in idx.range((tok, 0u64)..=(tok, max_id))?.rev() {
+                scanned += 1;
+                if scanned > MAX_EVENT_SCAN {
+                    break;
+                }
+                let (k, _) = entry?;
+                if push_if_match(k.value().1, &mut out)? {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+
+        // 7. Actor (`account`) index.
+        if let Some(acct) = account {
+            let acct_low = acct.to_ascii_lowercase();
+            let idx = r.open_table(EVENTS_BY_ACTOR)?;
+            let mut scanned = 0usize;
+            for entry in idx.range((acct_low.as_str(), 0u64)..=(acct_low.as_str(), max_id))?.rev() {
+                scanned += 1;
+                if scanned > MAX_EVENT_SCAN {
+                    break;
+                }
+                let (k, _) = entry?;
+                if push_if_match(k.value().1, &mut out)? {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+
+        // 8. Kind index (prefix-aware k-way descending merge).
+        if let Some(k) = kind {
+            let idx = r.open_table(EVENTS_BY_KIND)?;
+            let matching_kinds = matching_kinds_for_prefix(&idx, k)?;
+            let mut iters = Vec::with_capacity(matching_kinds.len());
+            for mk in &matching_kinds {
+                iters.push(idx.range((mk.as_str(), 0u64)..=(mk.as_str(), max_id))?.rev());
+            }
+            let mut heads: Vec<Option<u64>> = Vec::with_capacity(iters.len());
+            for it in &mut iters {
+                let next_id = match it.next() {
+                    Some(Ok((key, _))) => Some(key.value().1),
+                    Some(Err(e)) => return Err(e.into()),
+                    None => None,
+                };
+                heads.push(next_id);
+            }
+            let mut scanned = 0usize;
+            while scanned < MAX_EVENT_SCAN {
+                let Some((best_i, best_id)) = heads
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| v.map(|id| (i, id)))
+                    .max_by_key(|&(_, id)| id)
+                else {
+                    break;
+                };
+                heads[best_i] = match iters[best_i].next() {
+                    Some(Ok((key, _))) => Some(key.value().1),
+                    Some(Err(e)) => return Err(e.into()),
+                    None => None,
+                };
+                scanned += 1;
+                if push_if_match(best_id, &mut out)? {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+
+        // 9. Unfiltered scan from head (or cursor).
+        let mut scanned = 0usize;
+        for entry in t.range(0u64..=max_id)?.rev() {
             scanned += 1;
             if scanned > MAX_EVENT_SCAN {
                 break;
@@ -1499,7 +1709,7 @@ impl Engine {
         let from_block = synced_block.saturating_sub(window);
         let cap = limit.clamp(1, 100);
 
-        let idx = r.open_table(EVENTS_BY_BLOCK)?;
+        let kind_idx = r.open_table(EVENTS_BY_KIND)?;
         let events_tbl = r.open_table(EVENTS)?;
         let claims_tbl = r.open_table(CLAIMS)?;
         let intents_tbl = r.open_table(INTENTS)?;
@@ -1549,20 +1759,30 @@ impl Engine {
         let mut totals: BTreeMap<String, (u128, u64)> = BTreeMap::new();
         let mut scanned = 0usize;
 
-        for entry in idx.range((from_block, 0)..=(synced_block, u64::MAX))?.rev() {
-            scanned += 1;
-            if scanned > MAX_LEADERBOARD_EVENTS_SCAN {
-                break;
-            }
-            let (k, _) = entry?;
-            let (_, ev_id) = k.value();
-            let Some(v) = events_tbl.get(ev_id)? else {
-                continue;
-            };
-            let rec: EventRecord =
-                serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
+        'kinds: for scored_kind in ["order.filled", "intent.filled", "l1.swap"] {
+            for entry in kind_idx
+                .range((scored_kind, 0u64)..=(scored_kind, u64::MAX))?
+                .rev()
+            {
+                let (k, _) = entry?;
+                let (_, ev_id) = k.value();
+                let Some(v) = events_tbl.get(ev_id)? else {
+                    continue;
+                };
+                let rec: EventRecord = serde_json::from_slice(v.value())
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                if rec.block_num > synced_block {
+                    continue;
+                }
+                if rec.block_num < from_block {
+                    break;
+                }
+                scanned += 1;
+                if scanned > MAX_LEADERBOARD_EVENTS_SCAN {
+                    break 'kinds;
+                }
 
-            let scored: Option<(&str, u128)> = match rec.kind.as_str() {
+                let scored: Option<(&str, u128)> = match rec.kind.as_str() {
                 "order.filled" => {
                     let buyer = rec.actor.as_str();
                     let seller = rec.details.get("seller").and_then(|v| v.as_str()).unwrap_or("");
@@ -1710,6 +1930,7 @@ impl Engine {
                 let entry = totals.entry(acct.to_string()).or_insert((0, 0));
                 entry.0 = entry.0.saturating_add(vol_raw);
                 entry.1 = entry.1.saturating_add(1);
+            }
             }
         }
 
@@ -2319,6 +2540,13 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
         let _ = w.open_table(ACCOUNT_OPEN_INTENTS)?;
         let _ = w.open_table(EVENTS)?;
         let _ = w.open_table(EVENTS_BY_BLOCK)?;
+        let _ = w.open_table(EVENTS_BY_TX)?;
+        let _ = w.open_table(EVENTS_BY_ACTOR)?;
+        let _ = w.open_table(EVENTS_BY_RECIPIENT)?;
+        let _ = w.open_table(EVENTS_BY_KIND)?;
+        let _ = w.open_table(EVENTS_BY_TOKEN)?;
+        let _ = w.open_table(EVENTS_BY_TOKEN_KIND)?;
+        let _ = w.open_table(EVENTS_BY_ACTOR_KIND)?;
         let _ = w.open_table(TX_RESULTS)?;
         let _ = w.open_table(TX_RESULTS_BY_BLOCK)?;
         let _ = w.open_table(CANDLES)?;
@@ -2370,6 +2598,7 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
             cli_genesis
         }
     };
+    backfill_event_indexes_if_needed(&w)?;
     w.commit()?;
     Ok(persisted_genesis)
 }
@@ -2659,9 +2888,14 @@ fn prune_old_history(
     if !stale_events.is_empty() {
         let mut idx = w.open_table(EVENTS_BY_BLOCK)?;
         let mut ev_tbl = w.open_table(EVENTS)?;
+        let mut sec_idx = EventIndexWriters::open(w)?;
         for (b, ev_id) in stale_events {
             idx.remove((b, ev_id))?;
-            ev_tbl.remove(ev_id)?;
+            if let Some(val) = ev_tbl.remove(ev_id)? {
+                if let Ok(rec) = serde_json::from_slice::<EventRecord>(val.value()) {
+                    sec_idx.remove(&rec)?;
+                }
+            }
         }
     }
 
@@ -4322,6 +4556,7 @@ fn append_non_consensus_event(
     let mut next_ev = read_meta_u64_w(w, "next_event_id")?;
     let mut ev_tbl = w.open_table(EVENTS)?;
     let mut ev_idx = w.open_table(EVENTS_BY_BLOCK)?;
+    let mut sec_idx = EventIndexWriters::open(w)?;
     let rec = EventRecord {
         event_id: next_ev,
         block_num,
@@ -4334,6 +4569,7 @@ fn append_non_consensus_event(
     let b = serde_json::to_vec(&rec).map_err(|e| EngineError::Storage(e.to_string()))?;
     ev_tbl.insert(next_ev, b.as_slice())?;
     ev_idx.insert((block_num, next_ev), ())?;
+    sec_idx.insert(&rec)?;
     let ev_id = next_ev;
     next_ev += 1;
     let mut meta = w.open_table(META)?;
@@ -5063,6 +5299,7 @@ fn apply_mutations(
         let mut next_ev = read_meta_u64_w(w, "next_event_id")?;
         let mut ev_tbl = w.open_table(EVENTS)?;
         let mut ev_idx = w.open_table(EVENTS_BY_BLOCK)?;
+        let mut sec_idx = EventIndexWriters::open(w)?;
         for (kind, actor, details) in &m.events {
             let rec = EventRecord {
                 event_id: next_ev,
@@ -5076,6 +5313,7 @@ fn apply_mutations(
             let b = serde_json::to_vec(&rec).map_err(|e| EngineError::Storage(e.to_string()))?;
             ev_tbl.insert(next_ev, b.as_slice())?;
             ev_idx.insert((block_num, next_ev), ())?;
+            sec_idx.insert(&rec)?;
             event_ids.push(next_ev);
             next_ev += 1;
         }
@@ -5852,6 +6090,216 @@ fn execute_l1_delegate_vests(
     } else {
         Ok(None)
     }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct EventsFilter<'a> {
+    pub account: Option<&'a str>,
+    pub to: Option<&'a str>,
+    pub block_num: Option<u64>,
+    pub kind: Option<&'a str>,
+    pub token: Option<&'a str>,
+    pub tx_id: Option<&'a str>,
+    pub before_event_id: Option<u64>,
+    pub limit: usize,
+}
+
+fn event_token_symbol(details: &serde_json::Value) -> Option<String> {
+    details
+        .get("token")
+        .or_else(|| details.get("symbol"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn event_recipients(details: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(to) = details.get("to").and_then(|v| v.as_str()) {
+        let low = to.trim().to_ascii_lowercase();
+        if !low.is_empty() {
+            out.push(low);
+        }
+    }
+    if let Some(arr) = details.get("recipients").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(acct) = item
+                .as_array()
+                .and_then(|pair| pair.first())
+                .and_then(|v| v.as_str())
+            {
+                let low = acct.trim().to_ascii_lowercase();
+                if !low.is_empty() && !out.contains(&low) {
+                    out.push(low);
+                }
+            }
+        }
+    }
+    out
+}
+
+struct EventIndexWriters<'txn> {
+    by_tx: redb::Table<'txn, (&'static str, u64), ()>,
+    by_actor: redb::Table<'txn, (&'static str, u64), ()>,
+    by_recipient: redb::Table<'txn, (&'static str, u64), ()>,
+    by_kind: redb::Table<'txn, (&'static str, u64), ()>,
+    by_token: redb::Table<'txn, (&'static str, u64), ()>,
+    by_token_kind: redb::Table<'txn, (&'static str, &'static str, u64), ()>,
+    by_actor_kind: redb::Table<'txn, (&'static str, &'static str, u64), ()>,
+}
+
+impl<'txn> EventIndexWriters<'txn> {
+    fn open(w: &'txn WriteTransaction) -> Result<Self, EngineError> {
+        Ok(Self {
+            by_tx: w.open_table(EVENTS_BY_TX)?,
+            by_actor: w.open_table(EVENTS_BY_ACTOR)?,
+            by_recipient: w.open_table(EVENTS_BY_RECIPIENT)?,
+            by_kind: w.open_table(EVENTS_BY_KIND)?,
+            by_token: w.open_table(EVENTS_BY_TOKEN)?,
+            by_token_kind: w.open_table(EVENTS_BY_TOKEN_KIND)?,
+            by_actor_kind: w.open_table(EVENTS_BY_ACTOR_KIND)?,
+        })
+    }
+
+    fn insert(&mut self, rec: &EventRecord) -> Result<(), EngineError> {
+        let ev_id = rec.event_id;
+        let actor = rec.actor.to_ascii_lowercase();
+        let kind = rec.kind.to_ascii_lowercase();
+        if !rec.tx_id.is_empty() {
+            self.by_tx.insert((rec.tx_id.as_str(), ev_id), ())?;
+        }
+        if !actor.is_empty() {
+            self.by_actor.insert((actor.as_str(), ev_id), ())?;
+            if !kind.is_empty() {
+                self.by_actor_kind
+                    .insert((actor.as_str(), kind.as_str(), ev_id), ())?;
+            }
+        }
+        if !kind.is_empty() {
+            self.by_kind.insert((kind.as_str(), ev_id), ())?;
+        }
+        for recipient in event_recipients(&rec.details) {
+            self.by_recipient.insert((recipient.as_str(), ev_id), ())?;
+        }
+        if let Some(tok) = event_token_symbol(&rec.details) {
+            self.by_token.insert((tok.as_str(), ev_id), ())?;
+            if !kind.is_empty() {
+                self.by_token_kind
+                    .insert((tok.as_str(), kind.as_str(), ev_id), ())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, rec: &EventRecord) -> Result<(), EngineError> {
+        let ev_id = rec.event_id;
+        let actor = rec.actor.to_ascii_lowercase();
+        let kind = rec.kind.to_ascii_lowercase();
+        if !rec.tx_id.is_empty() {
+            self.by_tx.remove((rec.tx_id.as_str(), ev_id))?;
+        }
+        if !actor.is_empty() {
+            self.by_actor.remove((actor.as_str(), ev_id))?;
+            if !kind.is_empty() {
+                self.by_actor_kind
+                    .remove((actor.as_str(), kind.as_str(), ev_id))?;
+            }
+        }
+        if !kind.is_empty() {
+            self.by_kind.remove((kind.as_str(), ev_id))?;
+        }
+        for recipient in event_recipients(&rec.details) {
+            self.by_recipient.remove((recipient.as_str(), ev_id))?;
+        }
+        if let Some(tok) = event_token_symbol(&rec.details) {
+            self.by_token.remove((tok.as_str(), ev_id))?;
+            if !kind.is_empty() {
+                self.by_token_kind
+                    .remove((tok.as_str(), kind.as_str(), ev_id))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn backfill_event_indexes_if_needed(w: &WriteTransaction) -> Result<(), EngineError> {
+    let current = {
+        let meta = w.open_table(META)?;
+        let v = match meta.get("event_index_version")? {
+            Some(v) => v
+                .value()
+                .try_into()
+                .map(u64::from_be_bytes)
+                .unwrap_or(0),
+            None => 0,
+        };
+        v
+    };
+    if current >= EVENT_INDEX_VERSION {
+        return Ok(());
+    }
+    {
+        let ev_tbl = w.open_table(EVENTS)?;
+        let mut sec_idx = EventIndexWriters::open(w)?;
+        for entry in ev_tbl.iter()? {
+            let (_, val) = entry?;
+            if let Ok(rec) = serde_json::from_slice::<EventRecord>(val.value()) {
+                sec_idx.insert(&rec)?;
+            }
+        }
+    }
+    let mut meta = w.open_table(META)?;
+    meta.insert(
+        "event_index_version",
+        EVENT_INDEX_VERSION.to_be_bytes().as_slice(),
+    )?;
+    Ok(())
+}
+
+fn matching_kinds_for_prefix(
+    tbl: &redb::ReadOnlyTable<(&str, u64), ()>,
+    prefix: &str,
+) -> Result<Vec<String>, EngineError> {
+    let mut kinds = Vec::new();
+    let mut seek = prefix.to_string();
+    loop {
+        let Some(entry) = tbl.range((seek.as_str(), 0u64)..)?.next() else {
+            break;
+        };
+        let (k, _) = entry?;
+        let kind_str = k.value().0;
+        if !kind_str.starts_with(prefix) {
+            break;
+        }
+        kinds.push(kind_str.to_string());
+        seek = format!("{kind_str}\0");
+    }
+    Ok(kinds)
+}
+
+fn matching_kinds_for_pair_prefix(
+    tbl: &redb::ReadOnlyTable<(&str, &str, u64), ()>,
+    primary: &str,
+    prefix: &str,
+) -> Result<Vec<String>, EngineError> {
+    let mut kinds = Vec::new();
+    let mut seek = prefix.to_string();
+    loop {
+        let Some(entry) = tbl
+            .range((primary, seek.as_str(), 0u64)..=(primary, "\u{10ffff}", u64::MAX))?
+            .next()
+        else {
+            break;
+        };
+        let (k, _) = entry?;
+        let (p, kind_str, _) = k.value();
+        if p != primary || !kind_str.starts_with(prefix) {
+            break;
+        }
+        kinds.push(kind_str.to_string());
+        seek = format!("{kind_str}\0");
+    }
+    Ok(kinds)
 }
 
 #[cfg(test)]

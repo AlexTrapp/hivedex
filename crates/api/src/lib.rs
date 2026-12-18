@@ -1189,6 +1189,8 @@ struct EventsQuery {
     #[serde(default)]
     kind: Option<String>,
     #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
     tx_id: Option<String>,
     #[serde(default)]
     before_event_id: Option<u64>,
@@ -1197,23 +1199,40 @@ struct EventsQuery {
 }
 
 async fn list_events(State(st): State<AppState>, Query(q): Query<EventsQuery>) -> Response {
-    let acct = q.account.map(|s| s.to_ascii_lowercase());
-    let to = q.to.map(|s| s.to_ascii_lowercase());
-    let kind = q.kind.map(|s| s.to_ascii_lowercase());
-    let tx_id = q.tx_id;
+    let acct = q
+        .account
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let to = q
+        .to
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let kind = q
+        .kind
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let token = q
+        .token
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    let tx_id = q
+        .tx_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let before_event_id = q.before_event_id;
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let block = q.block;
     match run_engine("list_events", &st, move |e| {
-        e.list_events_filtered_paged(
-            acct.as_deref(),
-            to.as_deref(),
-            block,
-            kind.as_deref(),
-            tx_id.as_deref(),
+        e.list_events_query(hivedex_engine::EventsFilter {
+            account: acct.as_deref(),
+            to: to.as_deref(),
+            block_num: block,
+            kind: kind.as_deref(),
+            token: token.as_deref(),
+            tx_id: tx_id.as_deref(),
             before_event_id,
             limit,
-        )
+        })
     })
     .await
     {

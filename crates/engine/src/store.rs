@@ -68,6 +68,18 @@ pub const ACCOUNT_OPEN_INTENTS: TableDefinition<&str, u64> =
 pub const EVENTS: TableDefinition<u64, &[u8]> = TableDefinition::new("events");
 pub const EVENTS_BY_BLOCK: TableDefinition<(u64, u64), ()> =
     TableDefinition::new("events_by_block");
+pub const EVENTS_BY_TX: TableDefinition<(&str, u64), ()> = TableDefinition::new("events_by_tx");
+pub const EVENTS_BY_ACTOR: TableDefinition<(&str, u64), ()> =
+    TableDefinition::new("events_by_actor");
+pub const EVENTS_BY_RECIPIENT: TableDefinition<(&str, u64), ()> =
+    TableDefinition::new("events_by_recipient");
+pub const EVENTS_BY_KIND: TableDefinition<(&str, u64), ()> = TableDefinition::new("events_by_kind");
+pub const EVENTS_BY_TOKEN: TableDefinition<(&str, u64), ()> =
+    TableDefinition::new("events_by_token");
+pub const EVENTS_BY_TOKEN_KIND: TableDefinition<(&str, &str, u64), ()> =
+    TableDefinition::new("events_by_token_kind");
+pub const EVENTS_BY_ACTOR_KIND: TableDefinition<(&str, &str, u64), ()> =
+    TableDefinition::new("events_by_actor_kind");
 pub const TX_RESULTS: TableDefinition<&str, &[u8]> = TableDefinition::new("tx_results");
 pub const TX_RESULTS_BY_BLOCK: TableDefinition<(u64, &str), ()> =
     TableDefinition::new("tx_results_by_block");

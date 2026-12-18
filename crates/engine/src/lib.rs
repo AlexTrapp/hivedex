@@ -1279,4 +1279,192 @@ mod tests {
             "expected legacy unverified resync reason, got {legacy_unverified:?}"
         );
     }
+
+    #[test]
+    fn event_secondary_indexes_survive_deep_spam_and_backfill_losslessly() {
+        let mk_tx = |tx_id: &str, operations: Vec<HiveOperation>| HiveTransaction {
+            tx_id: tx_id.into(),
+            operations,
+        };
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("idx.redb");
+        let b0 = BATCH_TOKEN_OPS_ACTIVATION_BLOCK;
+        let e = Engine::open(&db_path, b0).unwrap();
+
+        // Create FLUX + SPAM tokens and execute an early FLUX transfer & batch transfer
+        e.apply_block(&mk_block(
+            b0,
+            vec![
+                mk_tx("tx-res-flux", vec![l1_hive("alice", TOKEN_CREATE_FEE_ACCOUNT, 50_000, "hivedex:reserve:FLUX")]),
+                mk_tx("tx-res-spam", vec![l1_hive("bob", TOKEN_CREATE_FEE_ACCOUNT, 50_000, "hivedex:reserve:SPAM")]),
+            ],
+        ))
+        .unwrap();
+        e.apply_block(&mk_block(
+            b0 + 1,
+            vec![
+                mk_tx(
+                    "tx-create-flux",
+                    vec![cj(
+                        "alice",
+                        serde_json::json!({
+                            "op": "token.create",
+                            "symbol": "FLUX",
+                            "precision": 3,
+                            "max_supply": "1000000000",
+                            "initial_supply": "1000000",
+                            "mintable": true
+                        }),
+                    )],
+                ),
+                mk_tx(
+                    "tx-create-spam",
+                    vec![cj(
+                        "bob",
+                        serde_json::json!({
+                            "op": "token.create",
+                            "symbol": "SPAM",
+                            "precision": 3,
+                            "max_supply": "100000000000",
+                            "initial_supply": "1000",
+                            "mintable": true
+                        }),
+                    )],
+                ),
+            ],
+        ))
+        .unwrap();
+        e.apply_block(&mk_block(
+            b0 + 2,
+            vec![
+                mk_tx(
+                    "tx-flux-t1",
+                    vec![cj(
+                        "alice",
+                        serde_json::json!({
+                            "op": "token.transfer",
+                            "symbol": "FLUX",
+                            "to": "carol",
+                            "amount": "1000",
+                            "memo": "HiveSwap verified node reward"
+                        }),
+                    )],
+                ),
+                mk_tx(
+                    "tx-flux-tm",
+                    vec![cj(
+                        "alice",
+                        serde_json::json!({
+                            "op": "token.transfer_many",
+                            "symbol": "FLUX",
+                            "recipients": [["carol", "2000"], ["dave", "3000"]],
+                            "memo": "HiveSwap verified node reward"
+                        }),
+                    )],
+                ),
+            ],
+        ))
+        .unwrap();
+
+        // Bury those early FLUX events under 2,500 unrelated SPAM `token.issued` events (> old MAX_EVENT_SCAN=2000).
+        for step in 0..25u64 {
+            let mut ops = Vec::with_capacity(100);
+            for _ in 0..100 {
+                ops.push(cj(
+                    "bob",
+                    serde_json::json!({
+                        "op": "token.issue",
+                        "symbol": "SPAM",
+                        "to": "bob",
+                        "amount": "1"
+                    }),
+                ));
+            }
+            e.apply_block(&mk_block(
+                b0 + 3 + step,
+                vec![mk_tx(&format!("tx-spam-{step}"), ops)],
+            ))
+            .unwrap();
+        }
+
+        let root_before = e.status().unwrap().state_root;
+
+        let check_queries = |eng: &Engine| {
+            // 1. Token + kind query finds FLUX events buried >2,500 events behind head.
+            let flux_tr = eng
+                .list_events_query(EventsFilter {
+                    token: Some("flux"),
+                    kind: Some("token.transferred"),
+                    limit: 50,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(flux_tr.len(), 2);
+            assert_eq!(flux_tr[0].kind, "token.transferred_many");
+            assert_eq!(flux_tr[1].kind, "token.transferred");
+            assert!(flux_tr[0].event_id > flux_tr[1].event_id);
+
+            // 2. Cursor pagination on prefix kind returns strictly older item.
+            let page2 = eng
+                .list_events_query(EventsFilter {
+                    account: Some("alice"),
+                    kind: Some("token.transferred"),
+                    before_event_id: Some(flux_tr[0].event_id),
+                    limit: 50,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(page2.len(), 1);
+            assert_eq!(page2[0].event_id, flux_tr[1].event_id);
+
+            // 3. Recipient (`to`) query finds both single & batch transfers buried deep.
+            let to_dave = eng
+                .list_events_query(EventsFilter {
+                    to: Some("dave"),
+                    limit: 50,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(to_dave.len(), 1);
+            assert_eq!(to_dave[0].tx_id, "tx-flux-tm");
+
+            // 4. Exact `tx_id` lookup succeeds past >2,500 events.
+            let by_tx = eng
+                .list_events_query(EventsFilter {
+                    tx_id: Some("tx-flux-t1"),
+                    limit: 50,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(by_tx.len(), 1);
+            assert_eq!(by_tx[0].kind, "token.transferred");
+        };
+
+        check_queries(&e);
+        drop(e);
+
+        // Simulate upgrading an existing pre-index DB: wipe all 7 secondary index tables and
+        // remove `event_index_version`, then reopen Engine -> must auto-backfill cleanly with
+        // identical `state_root`.
+        {
+            let db = redb::Database::open(&db_path).unwrap();
+            let w = db.begin_write().unwrap();
+            w.delete_table(crate::store::EVENTS_BY_TX).unwrap();
+            w.delete_table(crate::store::EVENTS_BY_ACTOR).unwrap();
+            w.delete_table(crate::store::EVENTS_BY_RECIPIENT).unwrap();
+            w.delete_table(crate::store::EVENTS_BY_KIND).unwrap();
+            w.delete_table(crate::store::EVENTS_BY_TOKEN).unwrap();
+            w.delete_table(crate::store::EVENTS_BY_TOKEN_KIND).unwrap();
+            w.delete_table(crate::store::EVENTS_BY_ACTOR_KIND).unwrap();
+            {
+                let mut meta = w.open_table(crate::store::META).unwrap();
+                meta.remove("event_index_version").unwrap();
+            }
+            w.commit().unwrap();
+        }
+
+        let reopened = Engine::open(&db_path, b0).unwrap();
+        assert_eq!(reopened.status().unwrap().state_root, root_before);
+        check_queries(&reopened);
+    }
 }
