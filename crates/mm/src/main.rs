@@ -63,6 +63,10 @@ const DIST_CHUNK_SLEEP_SECS: u64 = 4;
 const DIST_FAILURE_BACKOFF_SECS: u64 = 60;
 const MIN_HBD_CONVERT_RAW: u128 = 1_000; // 1.000 HBD
 const MAX_HBD_CONVERT_PER_TICK_RAW: u128 = 50_000; // 50.000 HBD max slice per tick
+const L2_FEE_SWEEP_INTERVAL_SECS: u64 = 300; // Poll solver quotes for non-SWAP L2 fee tokens at most every 5 min
+const MAX_L2_FEE_SWEEP_HIVE_RAW: u128 = 50_000; // 50.000 HIVE max L2 fee token slice per tick
+const L2_FEE_SWEEP_SLIPPAGE_BPS: u128 = 100; // 1.00% slippage tolerance on solver quote
+const L2_FEE_SWEEP_MIN_CANDLE_RATIO: f64 = 0.60; // Reject rogue solver quotes < 60% of 1h median close
 const OFFICIAL_RPC_HOST: &str = "rpc.hive-swap.com";
 const OFFICIAL_RPC_ACCOUNT: &str = "hive-swap.com";
 const MIN_NODE_REWARD_STAKE_WHOLE: u128 = 100; // 100 SWAP minimum staked to qualify for verified node rewards
@@ -314,6 +318,7 @@ struct SharedState {
     last_refund_scan_unix: RwLock<u64>,
     last_token_sync_unix: RwLock<u64>,
     last_dist_attempt_unix: RwLock<u64>,
+    last_l2_fee_sweep_unix: RwLock<u64>,
     last_announce_tokens: RwLock<Vec<String>>,
     last_announce_attempt_unix: RwLock<u64>,
     last_poll_unix: AtomicU64,
@@ -369,7 +374,29 @@ struct SolversListResp {
 struct SolverApiItem {
     account: String,
     #[serde(default)]
+    url: String,
+    #[serde(default)]
     tokens: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct SolverQuoteEnvelope {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    quote: Option<SolverQuoteRespItem>,
+}
+
+#[derive(Deserialize)]
+struct SolverQuoteRespItem {
+    #[serde(default)]
+    solver: String,
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    hive_out_raw: String,
+    #[serde(default)]
+    ttl_blocks: u64,
 }
 
 #[derive(Deserialize)]
@@ -1779,6 +1806,71 @@ fn compute_buyback_candle_reference(candles: &[CandleRecord]) -> Option<f64> {
     }
 }
 
+/// Cap an L2 fee token sell amount so a single sweep tick never exceeds `max_hive_raw` at `ref_price`.
+fn cap_l2_fee_sell_slice_raw(
+    gross_raw: u128,
+    precision: u8,
+    candle_ref_hive: Option<f64>,
+    max_hive_raw: u128,
+) -> u128 {
+    if gross_raw == 0 {
+        return 0;
+    }
+    let Some(ref_price) = candle_ref_hive.filter(|p| p.is_finite() && *p > 0.0) else {
+        return gross_raw;
+    };
+    let tok_scale = 10f64.powi(precision as i32);
+    let max_hive = (max_hive_raw as f64) / 1_000.0;
+    let max_tokens_raw_f = (max_hive / ref_price) * tok_scale;
+    if !max_tokens_raw_f.is_finite() || max_tokens_raw_f <= 0.0 || max_tokens_raw_f >= gross_raw as f64 {
+        return gross_raw;
+    }
+    (max_tokens_raw_f.floor() as u128).max(1)
+}
+
+/// Choose the highest valid solver quote for sweeping an L2 fee token to HIVE.
+/// - Rejects dust quotes below `MIN_INTENT_HIVE_RAW` (0.100 HIVE).
+/// - When a 1h candle reference exists, rejects rogue/lowball quotes below `L2_FEE_SWEEP_MIN_CANDLE_RATIO` (60%).
+/// - When no candle history exists yet, only trusts quotes from `OFFICIAL_RPC_ACCOUNT` (`hive-swap.com`).
+fn select_best_l2_fee_sweep_quote(
+    quotes: &[(String, u128, u64)],
+    net_sell_raw: u128,
+    precision: u8,
+    candle_ref_hive: Option<f64>,
+) -> Option<(String, u128, u64)> {
+    if net_sell_raw == 0 {
+        return None;
+    }
+    let net_tokens = (net_sell_raw as f64) / 10f64.powi(precision as i32);
+    if !net_tokens.is_finite() || net_tokens <= 0.0 {
+        return None;
+    }
+    let mut best: Option<(String, u128, u64)> = None;
+    for (solver, hive_out_raw, ttl_blocks) in quotes {
+        if *hive_out_raw < MIN_INTENT_HIVE_RAW {
+            continue;
+        }
+        let eff_price = ((*hive_out_raw as f64) / 1_000.0) / net_tokens;
+        if !eff_price.is_finite() || eff_price <= 0.0 {
+            continue;
+        }
+        if let Some(ref_p) = candle_ref_hive.filter(|p| p.is_finite() && *p > 0.0) {
+            if eff_price < ref_p * L2_FEE_SWEEP_MIN_CANDLE_RATIO {
+                continue;
+            }
+        } else if solver != OFFICIAL_RPC_ACCOUNT {
+            continue;
+        }
+        if best
+            .as_ref()
+            .map_or(true, |(_, bh, _)| *hive_out_raw > *bh)
+        {
+            best = Some((solver.clone(), *hive_out_raw, *ttl_blocks));
+        }
+    }
+    best
+}
+
 /// Returns `Some((root, count))` if at least 2 distinct staked peers at our exact `synced_block`
 /// agree on a different `state_root` AND outnumber peers matching our own node's `state_root`.
 fn has_peer_consensus_divergence(
@@ -2758,6 +2850,195 @@ async fn run_buyback_tick(
         }
     }
 
+    // ── Step C2: Auto-convert non-SWAP L2 fee tokens -> HIVE via best live solver quote ──
+    let l2_fee_candidates: Vec<(String, u128)> = bal_map
+        .iter()
+        .filter_map(|(sym, raw_s)| {
+            if sym.eq_ignore_ascii_case(&bb.token) {
+                return None;
+            }
+            let raw = raw_s.parse::<u128>().ok()?;
+            (raw > 0).then(|| (sym.to_ascii_uppercase(), raw))
+        })
+        .collect();
+    let last_l2_sweep = *st.last_l2_fee_sweep_unix.read().await;
+    if !l2_fee_candidates.is_empty()
+        && now >= last_l2_sweep.saturating_add(L2_FEE_SWEEP_INTERVAL_SECS)
+    {
+        *st.last_l2_fee_sweep_unix.write().await = now;
+        let open_intent_tokens: BTreeSet<String> = match st
+            .rpc_client
+            .get(format!("{}/v1/intents?status=open&limit=200", st.hivedex_rpc_url))
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r
+                .json::<IntentsResp>()
+                .await
+                .map(|ir| {
+                    ir.intents
+                        .into_iter()
+                        .filter(|i| i.status == hivedex_engine::IntentStatus::Open && i.seller == st.account)
+                        .map(|i| i.token.to_ascii_uppercase())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => BTreeSet::new(),
+        };
+        let solvers: Vec<SolverApiItem> = match st
+            .rpc_client
+            .get(format!("{}/v1/solvers", st.hivedex_rpc_url))
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r
+                .json::<SolversListResp>()
+                .await
+                .map(|sr| sr.solvers)
+                .unwrap_or_default(),
+            _ => vec![],
+        };
+
+        for (sym, gross_raw) in l2_fee_candidates {
+            if open_intent_tokens.contains(&sym) {
+                continue;
+            }
+            let Ok(prec) = fetch_token_precision(st, &sym).await else {
+                continue;
+            };
+            let candle_ref: Option<f64> = match st
+                .rpc_client
+                .get(format!(
+                    "{}/v1/markets/{}/candles?interval=1h&limit=24",
+                    st.hivedex_rpc_url, sym
+                ))
+                .timeout(Duration::from_secs(4))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r
+                    .json::<CandlesResp>()
+                    .await
+                    .ok()
+                    .and_then(|cr| compute_buyback_candle_reference(&cr.candles)),
+                _ => None,
+            };
+
+            let sell_gross_raw = cap_l2_fee_sell_slice_raw(
+                gross_raw,
+                prec,
+                candle_ref,
+                MAX_L2_FEE_SWEEP_HIVE_RAW,
+            );
+            let proto_fee = compute_bps_ceil(sell_gross_raw, PROTOCOL_TRADE_FEE_BPS)
+                .unwrap_or(0)
+                .min(sell_gross_raw.saturating_sub(1));
+            let net_sell_raw = sell_gross_raw.saturating_sub(proto_fee);
+            if net_sell_raw == 0 {
+                continue;
+            }
+
+            let mut candidate_quotes: Vec<(String, u128, u64)> = Vec::new();
+            for solver in &solvers {
+                if solver.account == st.account || solver.url.trim().is_empty() {
+                    continue;
+                }
+                if !solver.tokens.is_empty()
+                    && !solver.tokens.iter().any(|t| t.eq_ignore_ascii_case(&sym))
+                {
+                    continue;
+                }
+                let base_url = solver.url.trim().trim_end_matches('/');
+                let Some((host, port, ip)) = resolve_safe_https_host(base_url).await else {
+                    continue;
+                };
+                let Some(client) = build_pinned_probe_client(&host, port, ip) else {
+                    continue;
+                };
+                let quote_url = format!("{base_url}/quote?token={sym}&sell_amount={net_sell_raw}");
+                let env_opt = match client
+                    .get(&quote_url)
+                    .timeout(Duration::from_secs(3))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        read_bounded_json::<SolverQuoteEnvelope>(resp, MAX_HEALTH_PROBE_BYTES).await
+                    }
+                    _ => None,
+                };
+                let Some(q) = env_opt.filter(|e| e.ok).and_then(|e| e.quote) else {
+                    continue;
+                };
+                if q.solver != solver.account || !q.token.eq_ignore_ascii_case(&sym) {
+                    continue;
+                }
+                let Ok(hive_out_raw) = q.hive_out_raw.trim().parse::<u128>() else {
+                    continue;
+                };
+                candidate_quotes.push((solver.account.clone(), hive_out_raw, q.ttl_blocks));
+            }
+
+            if let Some((best_solver, best_hive_raw, ttl_blocks)) = select_best_l2_fee_sweep_quote(
+                &candidate_quotes,
+                net_sell_raw,
+                prec,
+                candle_ref,
+            ) {
+                let min_hive = best_hive_raw
+                    .saturating_mul(10_000 - L2_FEE_SWEEP_SLIPPAGE_BPS)
+                    / 10_000;
+                let min_hive = min_hive.max(MIN_INTENT_HIVE_RAW);
+                let expiry_block = status.synced_block.saturating_add(ttl_blocks.clamp(10, 40));
+                if st.dry_run {
+                    info!(
+                        token = %sym,
+                        sell_gross_raw,
+                        best_solver = %best_solver,
+                        est_hive = %format_hive_l1(best_hive_raw),
+                        min_hive = %format_hive_l1(min_hive),
+                        "[DRY-RUN] would sweep L2 fee token to HIVE via solver intent"
+                    );
+                    return Ok(());
+                } else if let Some(key) = st.active_key.as_ref() {
+                    let payload = json!({
+                        "op": "intent.sell",
+                        "token": sym,
+                        "sell_amount": sell_gross_raw.to_string(),
+                        "min_hive": min_hive.to_string(),
+                        "solver": best_solver,
+                        "expiry_block": expiry_block,
+                    });
+                    let op = HiveOperation::CustomJson {
+                        required_auths: vec![st.account.clone()],
+                        required_posting_auths: vec![],
+                        id: PROTOCOL_ID.to_string(),
+                        json: payload.to_string(),
+                    };
+                    match st.hive.broadcast_ops(&[op], key).await {
+                        Ok(tx_id) => {
+                            info!(
+                                token = %sym,
+                                sell_gross_raw,
+                                solver = %best_solver,
+                                est_hive = %format_hive_l1(best_hive_raw),
+                                min_hive = %format_hive_l1(min_hive),
+                                tx_id = %tx_id,
+                                "swept L2 fee token to HIVE via solver intent"
+                            );
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            warn!(token = %sym, error = %e, "L2 fee token sweep broadcast failed; continuing");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // ── Step D: Periodic 1% TWAP Buyback Claim against cheapest Ask ──
     let last_ts = st.ledger.last_buyback_unix()?;
     if now < last_ts.saturating_add(bb.interval_secs) {
@@ -3670,6 +3951,7 @@ async fn main() -> Result<()> {
         last_refund_scan_unix: RwLock::new(0),
         last_token_sync_unix: RwLock::new(0),
         last_dist_attempt_unix: RwLock::new(0),
+        last_l2_fee_sweep_unix: RwLock::new(0),
         last_announce_tokens: RwLock::new(Vec::new()),
         last_announce_attempt_unix: RwLock::new(0),
         last_poll_unix: AtomicU64::new(0),
@@ -4118,5 +4400,45 @@ mod tests {
         assert!(ledger.is_intent_paid(31).unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l2_fee_sweep_caps_slices_and_rejects_lowball_or_untrusted_quotes() {
+        // 1. Slice cap: 1,000 tokens @ 0.25 HIVE each = 250 HIVE -> capped to 50 HIVE = 200 tokens.
+        assert_eq!(
+            cap_l2_fee_sell_slice_raw(1_000_000, 3, Some(0.25), 50_000),
+            200_000
+        );
+        // Smaller than 50 HIVE cap -> unchanged.
+        assert_eq!(
+            cap_l2_fee_sell_slice_raw(10_000, 3, Some(0.25), 50_000),
+            10_000
+        );
+
+        // 2. With candle reference (1.0 HIVE/tok), 10 tokens (10_000 raw, prec=3):
+        //    - rogue solver quoting 4.0 HIVE (40% of ref) is rejected (<60% floor)
+        //    - dust quote (<100 raw = 0.100 HIVE) is rejected
+        //    - highest fair solver wins (9.5 HIVE beats 8.8 HIVE)
+        let quotes = vec![
+            ("rogue".to_string(), 4_000, 20),
+            ("dust".to_string(), 99, 20),
+            ("hive-swap.com".to_string(), 8_800, 20),
+            ("hashscore-market".to_string(), 9_500, 25),
+        ];
+        assert_eq!(
+            select_best_l2_fee_sweep_quote(&quotes, 10_000, 3, Some(1.0)),
+            Some(("hashscore-market".to_string(), 9_500, 25))
+        );
+
+        // 3. Without candle history (brand-new token), untrusted third-party solvers are ignored;
+        //    official solver quote >= 0.100 HIVE is accepted.
+        let new_tok_quotes = vec![
+            ("unknown-solver".to_string(), 5_000, 20),
+            ("hive-swap.com".to_string(), 2_000, 20),
+        ];
+        assert_eq!(
+            select_best_l2_fee_sweep_quote(&new_tok_quotes, 10_000, 3, None),
+            Some(("hive-swap.com".to_string(), 2_000, 20))
+        );
     }
 }
