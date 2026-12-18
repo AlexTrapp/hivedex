@@ -206,9 +206,58 @@ services:
         max-size: "25m"
         max-file: "3"
 
+  # Dedicated Frontend/Partner Fee Sweeper & HIVE Forwarder (e.g. `@crypt0gnome-fees` -> HIVE -> `@crypt0gnome`).
+  # Start with: docker compose --profile mm --profile buyback --profile fee-sweeper up -d
+  fee-sweeper:
+    build: .
+    image: hivedex-mm-bot:latest
+    entrypoint: ["/usr/local/bin/hivedex-mm"]
+    container_name: hivedex-fee-sweeper
+    profiles: ["fee-sweeper"]
+    restart: unless-stopped
+    environment:
+      HIVEDEX_RPC_URL: http://hivedexd:8081
+      HIVE_API_NODES: ${HIVE_API_NODES:-https://api.hive.blog,https://api.deathwing.me,https://api.openhive.network}
+      MM_ACCOUNT: ${FEE_SWEEPER_ACCOUNT:-}
+      MM_ACTIVE_KEY: ${FEE_SWEEPER_ACTIVE_KEY:-}
+      MM_ACTIVE_KEY_FILE: ${FEE_SWEEPER_ACTIVE_KEY_FILE:-}
+      MM_CURVE_ENABLED: "false"
+      MM_FEE_SWEEP_FORWARD_TO: ${FEE_SWEEPER_FORWARD_TO:-}
+      MM_FEE_SWEEP_MIN_FORWARD_HIVE: ${FEE_SWEEPER_MIN_FORWARD_HIVE:-1.000}
+      MM_FEE_SWEEP_RESERVE_HIVE: ${FEE_SWEEPER_RESERVE_HIVE:-0.000}
+      MM_FEE_SWEEP_FORWARD_INTERVAL_SECS: ${FEE_SWEEPER_FORWARD_INTERVAL_SECS:-300}
+      MM_FEE_SWEEP_EXCLUDE_TOKENS: ${FEE_SWEEPER_EXCLUDE_TOKENS:-}
+      MM_DRY_RUN: ${FEE_SWEEPER_DRY_RUN:-false}
+      MM_PORT: 8092
+      MM_STATE_DIR: /mm-state
+    ports:
+      - "127.0.0.1:8092:8092"
+    volumes:
+      - fee_sweeper_state:/mm-state
+      - ./secrets:/run/secrets:ro
+    depends_on:
+      - hivedexd
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8092/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    mem_limit: 64m
+    pids_limit: 64
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "25m"
+        max-file: "3"
+
 volumes:
   hivedex_data:
   caddy_data:
   caddy_config:
   mm_bot_state:
   buyback_bot_state:
+  fee_sweeper_state:
