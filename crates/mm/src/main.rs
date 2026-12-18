@@ -2229,12 +2229,22 @@ async fn convert_l1_hbd_to_hive(st: &Arc<SharedState>, hbd_raw: u128, now: u64) 
     false
 }
 
+/// Anchor an automated sweep `intent.sell` expiry to live Hive L1 `head_block` (+55..=80 blocks)
+/// so the intent still has `>= 25` blocks of runway AFTER ~20 blocks of LIB confirmation, while
+/// staying well inside `MAX_INTENT_TTL_BLOCKS` (120).
+fn compute_sweep_intent_expiry_block(head_block: u64, synced_block: u64, ttl_blocks: u64) -> u64 {
+    head_block
+        .max(synced_block)
+        .saturating_add(ttl_blocks.clamp(55, 80))
+}
+
 /// Auto-convert liquid L2 fee tokens (except `exclude_tokens`) to native HIVE by polling live
 /// solver quotes (`>= 0.100 HIVE` net) and submitting at most one bounded `intent.sell` per tick.
 /// Returns `true` if a sweep intent was broadcast (or logged in dry-run).
 async fn sweep_l2_fee_tokens_to_hive(
     st: &Arc<SharedState>,
     status: &StatusResp,
+    head_block: u64,
     bal_map: &BTreeMap<String, String>,
     exclude_tokens: &BTreeSet<String>,
     now: u64,
@@ -2385,7 +2395,8 @@ async fn sweep_l2_fee_tokens_to_hive(
                 .saturating_mul(10_000 - L2_FEE_SWEEP_SLIPPAGE_BPS)
                 / 10_000;
             let min_hive = min_hive.max(MIN_INTENT_HIVE_RAW);
-            let expiry_block = status.synced_block.saturating_add(ttl_blocks.clamp(10, 40));
+            let expiry_block =
+                compute_sweep_intent_expiry_block(head_block, status.synced_block, ttl_blocks);
             if st.dry_run {
                 info!(
                     token = %sym,
@@ -2455,6 +2466,7 @@ async fn run_fee_sweeper_tick(
     st: &Arc<SharedState>,
     fs: &FeeSweeperConfig,
     status: &StatusResp,
+    head_block: u64,
     bal_map: &BTreeMap<String, String>,
     now: u64,
 ) -> Result<()> {
@@ -2465,7 +2477,7 @@ async fn run_fee_sweeper_tick(
     }
 
     // 2. Sweep liquid L2 fee tokens -> HIVE via best live solver quote
-    if sweep_l2_fee_tokens_to_hive(st, status, bal_map, &fs.exclude_tokens, now).await {
+    if sweep_l2_fee_tokens_to_hive(st, status, head_block, bal_map, &fs.exclude_tokens, now).await {
         return Ok(());
     }
 
@@ -3194,7 +3206,7 @@ async fn run_buyback_tick(
     // ── Step C2: Auto-convert non-SWAP L2 fee tokens -> HIVE via best live solver quote ──
     let mut exclude_tokens = BTreeSet::new();
     exclude_tokens.insert(bb.token.to_ascii_uppercase());
-    if sweep_l2_fee_tokens_to_hive(st, status, bal_map, &exclude_tokens, now).await {
+    if sweep_l2_fee_tokens_to_hive(st, status, head_block, bal_map, &exclude_tokens, now).await {
         return Ok(());
     }
 
@@ -3615,7 +3627,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
 
     // 1c. Optional Fee-Sweeper & HIVE Forwarding Engine (e.g. @crypt0gnome-fees -> HIVE -> @crypt0gnome)
     if let Some(ref fs) = st.fee_sweeper {
-        if let Err(e) = run_fee_sweeper_tick(st, fs, &status, &bal_map, now).await {
+        if let Err(e) = run_fee_sweeper_tick(st, fs, &status, head_block, &bal_map, now).await {
             warn!(forward_to = %fs.forward_to, error = %e, "fee-sweeper tick error");
         }
     }
@@ -4655,5 +4667,17 @@ mod tests {
         assert_eq!(compute_forwardable_hive_raw(5_500, 1_000, 1_000), Some(4_500));
         assert_eq!(compute_forwardable_hive_raw(1_500, 1_000, 1_000), None);
         assert_eq!(compute_forwardable_hive_raw(500, 1_000, 1_000), None);
+    }
+
+    #[test]
+    fn sweep_intent_expiry_anchors_to_live_head_with_solver_runway() {
+        // LIB trails head by 21 blocks; even if solver quotes ttl=20, expiry must clear ~20 LIB
+        // blocks + 25-block solver safety margin while staying <= MAX_INTENT_TTL_BLOCKS (120).
+        let exp = compute_sweep_intent_expiry_block(112_637_055, 112_637_034, 20);
+        assert_eq!(exp, 112_637_055 + 55);
+        assert_eq!(
+            compute_sweep_intent_expiry_block(112_637_055, 112_637_034, 120),
+            112_637_055 + 80
+        );
     }
 }
