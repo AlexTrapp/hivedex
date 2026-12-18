@@ -422,6 +422,14 @@ struct NodeHealthProbe {
 }
 
 #[derive(Deserialize)]
+struct StateRootAtResp {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    state_root: String,
+}
+
+#[derive(Deserialize)]
 struct ChallengeCheckpointsResp {
     #[serde(default)]
     checkpoints: Vec<u64>,
@@ -2244,6 +2252,7 @@ async fn run_buyback_tick(
                 let mut seen_ips = BTreeSet::new();
                 let mut matching_peers = 0usize;
                 let mut divergent_roots: BTreeMap<String, usize> = BTreeMap::new();
+                let mut own_roots_cache: BTreeMap<u64, Option<String>> = BTreeMap::new();
                 let mut probe_budget = 0usize;
                 let probe_started = Instant::now();
                 for (weight, node) in eligible_nodes {
@@ -2281,18 +2290,168 @@ async fn run_buyback_tick(
                         _ => None,
                     };
                     let live_ok = match probe {
-                        Some(p) if p.ok && p.blocks_behind <= 20 && !status.state_root.is_empty() => {
-                            if p.state_root == status.state_root {
-                                matching_peers += 1;
-                                true
-                            } else {
-                                if p.synced_block == status.synced_block && !p.state_root.is_empty() {
-                                    *divergent_roots.entry(p.state_root).or_insert(0) += 1;
-                                }
+                        Some(p)
+                            if p.ok
+                                && p.blocks_behind <= 20
+                                && p.synced_block > 0
+                                && !p.state_root.is_empty()
+                                && !status.state_root.is_empty() =>
+                        {
+                            if status.synced_block.abs_diff(p.synced_block) > 20 {
+                                warn!(
+                                    account = %node.account,
+                                    url = %base_url,
+                                    peer_block = p.synced_block,
+                                    own_block = status.synced_block,
+                                    "node synced_block differs by >20 blocks from local node; no reward this round"
+                                );
                                 false
+                            } else if p.synced_block == status.synced_block {
+                                if p.state_root == status.state_root {
+                                    matching_peers += 1;
+                                    true
+                                } else {
+                                    *divergent_roots.entry(p.state_root.clone()).or_insert(0) += 1;
+                                    warn!(
+                                        account = %node.account,
+                                        url = %base_url,
+                                        block = p.synced_block,
+                                        peer_root = %p.state_root,
+                                        own_root = %status.state_root,
+                                        "node state_root mismatch at synced_block; no reward this round"
+                                    );
+                                    false
+                                }
+                            } else if p.synced_block < status.synced_block {
+                                // Peer is 1..=20 blocks behind our snapshot: compare against our node's root at peer's block.
+                                let own_root_at_peer = if let Some(cached) =
+                                    own_roots_cache.get(&p.synced_block)
+                                {
+                                    cached.clone()
+                                } else {
+                                    let url = format!(
+                                        "{}/v1/state-root/{}",
+                                        st.hivedex_rpc_url, p.synced_block
+                                    );
+                                    let fetched = match st
+                                        .rpc_client
+                                        .get(&url)
+                                        .timeout(Duration::from_secs(3))
+                                        .send()
+                                        .await
+                                    {
+                                        Ok(r) if r.status().is_success() => {
+                                            read_bounded_json::<StateRootAtResp>(
+                                                r,
+                                                MAX_HEALTH_PROBE_BYTES,
+                                            )
+                                            .await
+                                            .filter(|sr| sr.ok && !sr.state_root.is_empty())
+                                            .map(|sr| sr.state_root)
+                                        }
+                                        _ => None,
+                                    };
+                                    own_roots_cache.insert(p.synced_block, fetched.clone());
+                                    fetched
+                                };
+                                match own_root_at_peer {
+                                    Some(expected) if expected == p.state_root => {
+                                        matching_peers += 1;
+                                        true
+                                    }
+                                    Some(expected) => {
+                                        warn!(
+                                            account = %node.account,
+                                            url = %base_url,
+                                            block = p.synced_block,
+                                            peer_root = %p.state_root,
+                                            own_root = %expected,
+                                            "node state_root mismatch at peer synced_block; no reward this round"
+                                        );
+                                        false
+                                    }
+                                    None => {
+                                        warn!(
+                                            account = %node.account,
+                                            url = %base_url,
+                                            block = p.synced_block,
+                                            "could not fetch local state_root at peer synced_block; no reward this round"
+                                        );
+                                        false
+                                    }
+                                }
+                            } else {
+                                // Peer is 1..=20 blocks ahead of our pre-loop snapshot: ask peer for its root at our synced_block.
+                                let peer_root_url = format!(
+                                    "{base_url}/v1/state-root/{}",
+                                    status.synced_block
+                                );
+                                let peer_root_at_own = match peer_client
+                                    .get(&peer_root_url)
+                                    .timeout(Duration::from_secs(3))
+                                    .send()
+                                    .await
+                                {
+                                    Ok(r) if r.status().is_success() => {
+                                        read_bounded_json::<StateRootAtResp>(
+                                            r,
+                                            MAX_HEALTH_PROBE_BYTES,
+                                        )
+                                        .await
+                                        .filter(|sr| sr.ok && !sr.state_root.is_empty())
+                                        .map(|sr| sr.state_root)
+                                    }
+                                    _ => None,
+                                };
+                                match peer_root_at_own {
+                                    Some(pr) if pr == status.state_root => {
+                                        matching_peers += 1;
+                                        true
+                                    }
+                                    Some(pr) => {
+                                        *divergent_roots.entry(pr.clone()).or_insert(0) += 1;
+                                        warn!(
+                                            account = %node.account,
+                                            url = %base_url,
+                                            block = status.synced_block,
+                                            peer_root = %pr,
+                                            own_root = %status.state_root,
+                                            "node state_root mismatch at local synced_block; no reward this round"
+                                        );
+                                        false
+                                    }
+                                    None => {
+                                        warn!(
+                                            account = %node.account,
+                                            url = %base_url,
+                                            block = status.synced_block,
+                                            peer_block = p.synced_block,
+                                            "peer did not return state_root at local synced_block; no reward this round"
+                                        );
+                                        false
+                                    }
+                                }
                             }
                         }
-                        _ => false,
+                        Some(p) => {
+                            warn!(
+                                account = %node.account,
+                                url = %base_url,
+                                ok = p.ok,
+                                blocks_behind = p.blocks_behind,
+                                peer_block = p.synced_block,
+                                "node failed health check; no reward this round"
+                            );
+                            false
+                        }
+                        None => {
+                            warn!(
+                                account = %node.account,
+                                url = %base_url,
+                                "node /health probe unreachable or non-200; no reward this round"
+                            );
+                            false
+                        }
                     };
                     if !live_ok || own_checkpoints.is_empty() {
                         continue;
