@@ -4,8 +4,12 @@ import {
   HIVEDEX_CLAIM_FEE_ACCOUNT,
   HIVEDEX_MAX_BATCH_RECIPIENTS,
   HIVEDEX_MAX_MEMO_BYTES,
+  HIVEDEX_MAX_META_DESCRIPTION_BYTES,
+  HIVEDEX_MAX_META_NAME_BYTES,
+  HIVEDEX_MAX_META_URL_BYTES,
   HIVEDEX_MAX_PARTNER_FEE_BPS,
   HIVEDEX_MAX_PAYLOAD_BYTES,
+  HIVEDEX_MAX_SUPPLY_CAP_RAW,
   HIVEDEX_MAX_UNSTAKE_COOLDOWN_BLOCKS,
   HIVEDEX_MIN_CLAIM_BURN_RAW,
   HIVEDEX_MIN_ORDER_HIVE_RAW,
@@ -24,6 +28,15 @@ import {
 const MAX_U128 = BigInt('340282366920938463463374607431768211455');
 const SYMBOL_RE = /^[A-Z][A-Z0-9]{1,9}$/;
 const HIVE_ACCOUNT_LABEL_RE = /^[a-z][a-z0-9-]*[a-z0-9]$/;
+// Character classes of crates/protocol/src/types.rs: `has_unsafe_text_chars`, `is_invisible_format_char`
+// and `is_combining_mark`.
+const UNSAFE_TEXT_RE = /[\p{Cc}\u200E\u200F\u202A-\u202E\u2066-\u2069]/u;
+const INVISIBLE_FORMAT_RE =
+  /[\u00AD\u0600-\u0605\u061C\u06DD\u070F\u0890\u0891\u08E2\u115F\u1160\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\u3164\uFEFF\uFFA0\uFFF9-\uFFFB\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0001}\u{E0020}-\u{E007F}]/u;
+const COMBINING_MARK = String.raw`\u0300-\u036F\u0483-\u0489\u1AB0-\u1AFF\u1DC0-\u1DFF\u20D0-\u20FF\uFE00-\uFE0F\uFE20-\uFE2F\u{E0100}-\u{E01EF}`;
+/** At least one combining mark and nothing else but combining marks and whitespace. */
+const COMBINING_ONLY_RE = new RegExp(String.raw`^\p{White_Space}*[${COMBINING_MARK}][${COMBINING_MARK}\p{White_Space}]*$`, 'u');
+const LONE_SURROGATE_RE = /\p{Cs}/u;
 
 export function assertValidPrecision(precision: number): void {
   if (!Number.isInteger(precision) || precision < 0 || precision > 8) {
@@ -117,6 +130,45 @@ export function computeRequiredClaimBurn(l1AmountRaw: string | bigint): string {
   return (scaled > minBurn ? scaled : minBurn).toString();
 }
 
+/**
+ * Mirrors `TokenMetadata::validate` and `validate_v3` (crates/protocol/src/types.rs), which consensus
+ * applies to the metadata of `token.create` and `token.set_meta`.
+ */
+function assertValidTokenMetadata(meta: TokenMetadata): void {
+  const fields: [label: string, value: string, maxBytes: number, schemes?: string[]][] = [
+    ['name', meta.name, HIVEDEX_MAX_META_NAME_BYTES],
+    ['description', meta.description, HIVEDEX_MAX_META_DESCRIPTION_BYTES],
+    ['icon_url', meta.icon_url, HIVEDEX_MAX_META_URL_BYTES, ['https://', 'ipfs://']],
+    ['website', meta.website, HIVEDEX_MAX_META_URL_BYTES, ['https://']],
+    ['metadata_uri', meta.metadata_uri ?? '', HIVEDEX_MAX_META_URL_BYTES, ['https://', 'ipfs://']],
+  ];
+  for (const [label, value, maxBytes, schemes] of fields) {
+    // A lone surrogate cannot be encoded as UTF-8, so the op JSON would not parse.
+    if (LONE_SURROGATE_RE.test(value)) {
+      throw new Error(`metadata.${label} is not well-formed Unicode`);
+    }
+    const bytes = new TextEncoder().encode(value).length;
+    if (bytes > maxBytes) {
+      throw new Error(`metadata.${label} (${bytes} bytes) exceeds ${maxBytes}-byte limit`);
+    }
+    if (UNSAFE_TEXT_RE.test(value) || INVISIBLE_FORMAT_RE.test(value)) {
+      throw new Error(`metadata.${label} contains control or invisible format characters`);
+    }
+    // URL fields may be empty; otherwise no ASCII whitespace and an allowed scheme.
+    if (schemes && value) {
+      if (/[\t\n\f\r ]/.test(value)) {
+        throw new Error(`metadata.${label} cannot contain whitespace`);
+      }
+      if (!schemes.some((scheme) => value.startsWith(scheme))) {
+        throw new Error(`metadata.${label} must start with ${schemes.join(' or ')}`);
+      }
+    }
+  }
+  if (COMBINING_ONLY_RE.test(meta.name)) {
+    throw new Error('metadata.name cannot consist only of combining marks');
+  }
+}
+
 function makeCustomJson(sender: string, payload: Record<string, unknown>): HiveCustomJsonTuple {
   const cleanSender = assertValidHiveAccount(sender);
   return [
@@ -151,10 +203,10 @@ function makeHiveTransfer(
 }
 
 /**
- * Batches the 50.000 HIVE symbol reservation (`hivedex:reserve:<SYMBOL>` -> `@hive-swap.com`)
- * plus `token.create` in one atomic Hive L1 transaction (Active key).
+ * `token.create` alone (Active key), for a sender that already holds a live reservation of the symbol.
+ * Use `buildTokenReserveAndCreate` to pay the reservation in the same transaction.
  */
-export function buildTokenReserveAndCreate(params: {
+export function buildTokenCreate(params: {
   sender: string;
   symbol: string;
   precision: number;
@@ -163,13 +215,16 @@ export function buildTokenReserveAndCreate(params: {
   unstakeCooldownBlocks?: number;
   mintable: boolean;
   metadata?: TokenMetadata;
-}): HiveOpTuple[] {
+}): HiveCustomJsonTuple {
   const sender = assertValidHiveAccount(params.sender);
   const symbol = assertValidSymbol(params.symbol);
   assertValidPrecision(params.precision);
   const maxSupply = parseU128(params.maxSupplyRaw, 'maxSupplyRaw');
   if (maxSupply === BigInt(0)) {
     throw new Error('maxSupplyRaw must be > 0');
+  }
+  if (maxSupply > BigInt(HIVEDEX_MAX_SUPPLY_CAP_RAW)) {
+    throw new Error('maxSupplyRaw exceeds the 10^27 raw-unit supply cap');
   }
   const initSup = params.initialSupplyRaw ? parseU128(params.initialSupplyRaw, 'initialSupplyRaw') : BigInt(0);
   if (initSup > maxSupply) {
@@ -183,12 +238,6 @@ export function buildTokenReserveAndCreate(params: {
     throw new Error(`unstakeCooldownBlocks must be 0 or ${HIVEDEX_MIN_UNSTAKE_COOLDOWN_BLOCKS}..=${HIVEDEX_MAX_UNSTAKE_COOLDOWN_BLOCKS}`);
   }
 
-  const reserveOp = makeHiveTransfer(
-    sender,
-    HIVEDEX_TOKEN_CREATE_FEE_ACCOUNT,
-    HIVEDEX_RESERVE_HIVE_RAW,
-    `hivedex:reserve:${symbol}`,
-  );
   const payload: Record<string, unknown> = {
     op: 'token.create',
     symbol,
@@ -203,6 +252,7 @@ export function buildTokenReserveAndCreate(params: {
     payload.unstake_cooldown_blocks = cd;
   }
   if (params.metadata) {
+    assertValidTokenMetadata(params.metadata);
     payload.metadata = {
       name: params.metadata.name,
       icon_url: params.metadata.icon_url,
@@ -211,7 +261,22 @@ export function buildTokenReserveAndCreate(params: {
       metadata_uri: params.metadata.metadata_uri ?? '',
     };
   }
-  return [reserveOp, makeCustomJson(sender, payload)];
+  return makeCustomJson(sender, payload);
+}
+
+/**
+ * Batches the 50.000 HIVE symbol reservation (`hivedex:reserve:<SYMBOL>` -> `@hive-swap.com`)
+ * plus `token.create` in one atomic Hive L1 transaction (Active key).
+ */
+export function buildTokenReserveAndCreate(params: Parameters<typeof buildTokenCreate>[0]): HiveOpTuple[] {
+  const createOp = buildTokenCreate(params);
+  const reserveOp = makeHiveTransfer(
+    params.sender,
+    HIVEDEX_TOKEN_CREATE_FEE_ACCOUNT,
+    HIVEDEX_RESERVE_HIVE_RAW,
+    `hivedex:reserve:${assertValidSymbol(params.symbol)}`,
+  );
+  return [reserveOp, createOp];
 }
 
 export function buildTokenIssue(params: {
@@ -259,6 +324,9 @@ function assertPayloadFits(op: HiveCustomJsonTuple, memo?: string): HiveCustomJs
     const memoBytes = enc.encode(memo).length;
     if (memoBytes > HIVEDEX_MAX_MEMO_BYTES) {
       throw new Error(`memo (${memoBytes} bytes) exceeds ${HIVEDEX_MAX_MEMO_BYTES}-byte limit`);
+    }
+    if (UNSAFE_TEXT_RE.test(memo)) {
+      throw new Error('memo contains control or bidirectional formatting characters');
     }
   }
   const bytes = enc.encode(op[1].json).length;
@@ -315,6 +383,7 @@ export function buildTokenSetMeta(params: {
   symbol: string;
   metadata: TokenMetadata;
 }): HiveCustomJsonTuple {
+  assertValidTokenMetadata(params.metadata);
   return makeCustomJson(params.issuer, {
     op: 'token.set_meta',
     symbol: assertValidSymbol(params.symbol),
@@ -342,6 +411,25 @@ export function buildTokenStake(params: {
     amount: amt.toString(),
     ...(params.to ? { to: assertValidHiveAccount(params.to) } : {}),
   });
+}
+
+/** Batch-stake liquid tokens to 1..=200 recipients (the sender included) in one atomic Active-key custom_json op. */
+export function buildTokenStakeMany(params: {
+  sender: string;
+  symbol: string;
+  recipients: readonly BatchRecipientInput[];
+  memo?: string;
+}): HiveCustomJsonTuple {
+  const encoded = encodeBatchRecipients(params.recipients);
+  return assertPayloadFits(
+    makeCustomJson(params.sender, {
+      op: 'token.stake_many',
+      symbol: assertValidSymbol(params.symbol),
+      recipients: encoded,
+      ...(params.memo ? { memo: params.memo } : {}),
+    }),
+    params.memo,
+  );
 }
 
 export function buildTokenUnstake(params: {

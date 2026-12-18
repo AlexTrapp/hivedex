@@ -16,6 +16,88 @@ const USED_NONCES: TableDefinition<&str, u64> = TableDefinition::new("used_nonce
 const FUNDED_TRANSFERS: TableDefinition<&str, u128> = TableDefinition::new("funded_transfers");
 const PROCESSED_ASK_FILLS: TableDefinition<u64, u128> = TableDefinition::new("processed_ask_fills");
 const REFUNDED_FILLS: TableDefinition<u64, &str> = TableDefinition::new("refunded_fills");
+// Keyed by the L1 transfer (`"{tx_id}:{op_index}"`), which every node reports identically. The two
+// event-id tables above are read-only history from earlier releases.
+const REFUNDED_FILLS_BY_TX: TableDefinition<&str, &str> =
+    TableDefinition::new("refunded_fills_by_tx");
+const PROCESSED_ASK_FILLS_BY_TX: TableDefinition<&str, u128> =
+    TableDefinition::new("processed_ask_fills_by_tx");
+
+/// A `pending:*` marker older than this is left alone: recent account history may no longer cover it.
+pub const PENDING_RECONCILE_MAX_AGE_SECS: u64 = 3_600;
+
+/// Whether a `pending:<unix>[:...]` marker is old enough that a transaction signed for it has
+/// expired on chain, and recent enough to be checked against account history.
+pub fn pending_ready(marker: &str, now_unix: u64) -> bool {
+    pending_since(marker).is_some_and(|since| in_reconcile_window(since, now_unix))
+}
+
+/// When a `pending:<unix>[:...]` marker was written.
+pub fn pending_since(marker: &str) -> Option<u64> {
+    marker
+        .strip_prefix("pending:")?
+        .split(':')
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn in_reconcile_window(since_unix: u64, now_unix: u64) -> bool {
+    (since_unix.saturating_add(crate::hive_tx::PENDING_SETTLE_SECS)
+        ..=since_unix.saturating_add(PENDING_RECONCILE_MAX_AGE_SECS))
+        .contains(&now_unix)
+}
+
+/// `pending:*` marker for an intent fill, carrying what `release_pending_intent_fill` needs.
+pub fn intent_pending_marker(
+    now_unix: u64,
+    utc_date: &str,
+    token: &str,
+    hive_spent_raw: u128,
+    budget_charged: bool,
+    seller: &str,
+) -> String {
+    format!(
+        "pending:{now_unix}:{utc_date}:{token}:{hive_spent_raw}:{}:{seller}",
+        u8::from(budget_charged)
+    )
+}
+
+/// A pre-committed intent fill whose L1 transfer is not confirmed yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingIntentFill {
+    pub intent_id: u64,
+    pub since_unix: u64,
+    pub utc_date: String,
+    pub token: String,
+    pub hive_spent_raw: u128,
+    /// Whether the fill was added to the token's `net_hive_spent_raw`.
+    pub budget_charged: bool,
+    pub seller: String,
+}
+
+impl PendingIntentFill {
+    /// See [`pending_ready`].
+    pub fn ready(&self, now_unix: u64) -> bool {
+        in_reconcile_window(self.since_unix, now_unix)
+    }
+
+    fn parse(intent_id: u64, marker: &str) -> Option<Self> {
+        let parts: Vec<&str> = marker.split(':').collect();
+        let ["pending", since, utc_date, token, hive, charged, seller] = parts[..] else {
+            return None;
+        };
+        Some(Self {
+            intent_id,
+            since_unix: since.parse().ok()?,
+            utc_date: utc_date.to_string(),
+            token: token.to_string(),
+            hive_spent_raw: hive.parse().ok()?,
+            budget_charged: charged == "1",
+            seller: seller.to_string(),
+        })
+    }
+}
 
 const KEY_NEXT_BID_ID: &str = "next_bid_id";
 const KEY_LAST_BUYBACK_UNIX: &str = "last_buyback_unix";
@@ -112,6 +194,8 @@ impl MmLedger {
             let _ = w.open_table(FUNDED_TRANSFERS)?;
             let _ = w.open_table(PROCESSED_ASK_FILLS)?;
             let _ = w.open_table(REFUNDED_FILLS)?;
+            let _ = w.open_table(REFUNDED_FILLS_BY_TX)?;
+            let _ = w.open_table(PROCESSED_ASK_FILLS_BY_TX)?;
         }
         w.commit()?;
         Ok(Self { db })
@@ -123,45 +207,51 @@ impl MmLedger {
         Ok(t.get(intent_id)?.is_some())
     }
 
-    pub fn is_fill_refunded(&self, event_id: u64) -> Result<bool> {
+    /// Refund marker (`pending:<unix>` or the refund's tx id) for the unmatched fill transfer
+    /// `tx_key`, falling back to a marker an earlier release stored under `legacy_event_id`.
+    pub fn fill_refund_marker(&self, tx_key: &str, legacy_event_id: u64) -> Result<Option<String>> {
         let r = self.db.begin_read()?;
-        let t = r.open_table(REFUNDED_FILLS)?;
-        Ok(t.get(event_id)?.is_some())
+        if let Some(v) = r.open_table(REFUNDED_FILLS_BY_TX)?.get(tx_key)? {
+            return Ok(Some(v.value().to_string()));
+        }
+        Ok(r.open_table(REFUNDED_FILLS)?
+            .get(legacy_event_id)?
+            .map(|v| v.value().to_string()))
     }
 
     /// Pre-commit an unmatched fill refund as pending BEFORE broadcasting L1 HIVE (prevents double-refund on crash).
-    pub fn mark_fill_refund_pending(&self, event_id: u64, now_unix: u64) -> Result<()> {
+    pub fn mark_fill_refund_pending(&self, tx_key: &str, now_unix: u64) -> Result<()> {
         let w = self.db.begin_write()?;
         {
-            let mut t = w.open_table(REFUNDED_FILLS)?;
+            let mut t = w.open_table(REFUNDED_FILLS_BY_TX)?;
             let val = format!("pending:{now_unix}");
-            t.insert(event_id, val.as_str())?;
+            t.insert(tx_key, val.as_str())?;
         }
         w.commit()?;
         Ok(())
     }
 
-    pub fn mark_fill_refund_sent(&self, event_id: u64, tx_id: &str) -> Result<()> {
+    pub fn mark_fill_refund_sent(&self, tx_key: &str, tx_id: &str) -> Result<()> {
         let w = self.db.begin_write()?;
         {
-            let mut t = w.open_table(REFUNDED_FILLS)?;
-            t.insert(event_id, tx_id)?;
+            let mut t = w.open_table(REFUNDED_FILLS_BY_TX)?;
+            t.insert(tx_key, tx_id)?;
         }
         w.commit()?;
         Ok(())
     }
 
-    /// Clear a pre-committed `pending:*` refund marker after a definitive pre-send/rejected error.
+    /// Clear a pre-committed `pending:*` refund marker when nothing was signed for it.
     /// Never removes a confirmed transaction ID.
-    pub fn clear_fill_refund_pending(&self, event_id: u64) -> Result<()> {
+    pub fn clear_fill_refund_pending(&self, tx_key: &str) -> Result<()> {
         let w = self.db.begin_write()?;
         {
-            let mut t = w.open_table(REFUNDED_FILLS)?;
+            let mut t = w.open_table(REFUNDED_FILLS_BY_TX)?;
             let is_pending = t
-                .get(event_id)?
+                .get(tx_key)?
                 .is_some_and(|v| v.value().starts_with("pending:"));
             if is_pending {
-                t.remove(event_id)?;
+                t.remove(tx_key)?;
             }
         }
         w.commit()?;
@@ -366,11 +456,13 @@ impl MmLedger {
         Ok(Some(new_extra))
     }
 
-    /// Atomically replenish `net_hive_spent_raw` from an ask-ladder sale (`order.filled` event_id).
-    /// Returns `true` if newly applied, `false` if already processed.
+    /// Atomically replenish `net_hive_spent_raw` from an ask-ladder sale (`order.filled`), once per
+    /// L1 transfer `tx_key`. Returns `true` if newly applied, `false` if already processed (also
+    /// under `legacy_event_id` by an earlier release).
     pub fn credit_ask_fill_proceeds(
         &self,
-        event_id: u64,
+        tx_key: &str,
+        legacy_event_id: u64,
         token: &str,
         hive_raw: u128,
         fallback_initial_price: f64,
@@ -380,11 +472,13 @@ impl MmLedger {
         }
         let w = self.db.begin_write()?;
         {
-            let mut fills = w.open_table(PROCESSED_ASK_FILLS)?;
-            if fills.get(event_id)?.is_some() {
+            let mut fills = w.open_table(PROCESSED_ASK_FILLS_BY_TX)?;
+            if fills.get(tx_key)?.is_some()
+                || w.open_table(PROCESSED_ASK_FILLS)?.get(legacy_event_id)?.is_some()
+            {
                 return Ok(false);
             }
-            fills.insert(event_id, hive_raw)?;
+            fills.insert(tx_key, hive_raw)?;
 
             let mut ts = w.open_table(TOKEN_STATE)?;
             let existing = ts
@@ -559,6 +653,64 @@ impl MmLedger {
         };
         w.commit()?;
         Ok(rolled_back)
+    }
+
+    /// Pre-committed intent fills still marked `pending:*`, newest first, among the most recent
+    /// 2,000 intents this bot has paid.
+    pub fn pending_intent_fills(&self) -> Result<Vec<PendingIntentFill>> {
+        let r = self.db.begin_read()?;
+        let t = r.open_table(PAID_INTENTS)?;
+        let mut out = Vec::new();
+        for item in t.iter()?.rev().take(2_000) {
+            let (k, v) = item?;
+            if let Some(p) = PendingIntentFill::parse(k.value(), v.value()) {
+                out.push(p);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Atomically undo a pre-committed intent fill whose transfer can no longer land: drop the marker
+    /// and subtract its HIVE from the daily totals and, if it was charged, the token budget. Later
+    /// state is kept as is. Returns `false` (and changes nothing) unless the marker is still pending.
+    pub fn release_pending_intent_fill(&self, p: &PendingIntentFill) -> Result<bool> {
+        let tok_day_key = format!("{}:{}", p.token, p.utc_date);
+        let w = self.db.begin_write()?;
+        let released = {
+            let mut paid = w.open_table(PAID_INTENTS)?;
+            let is_pending = paid
+                .get(p.intent_id)?
+                .is_some_and(|v| v.value().starts_with("pending:"));
+            if is_pending {
+                paid.remove(p.intent_id)?;
+
+                let mut daily = w.open_table(DAILY_SPENT_HIVE)?;
+                let prev = daily.get(p.utc_date.as_str())?.map(|v| v.value()).unwrap_or(0);
+                daily.insert(p.utc_date.as_str(), prev.saturating_sub(p.hive_spent_raw))?;
+
+                let mut tok_daily = w.open_table(TOKEN_DAILY_SPENT_HIVE)?;
+                let prev_tok = tok_daily
+                    .get(tok_day_key.as_str())?
+                    .map(|v| v.value())
+                    .unwrap_or(0);
+                tok_daily.insert(tok_day_key.as_str(), prev_tok.saturating_sub(p.hive_spent_raw))?;
+
+                if p.budget_charged {
+                    let mut ts = w.open_table(TOKEN_STATE)?;
+                    let existing = ts
+                        .get(p.token.as_str())?
+                        .and_then(|v| serde_json::from_str::<TokenMarketState>(v.value()).ok());
+                    if let Some(mut st) = existing {
+                        st.net_hive_spent_raw = st.net_hive_spent_raw.saturating_sub(p.hive_spent_raw);
+                        let encoded = serde_json::to_string(&st)?;
+                        ts.insert(p.token.as_str(), encoded.as_str())?;
+                    }
+                }
+            }
+            is_pending
+        };
+        w.commit()?;
+        Ok(released)
     }
 
     /// Atomically record an intent fill (global + per-token daily spend, custom bid consumptions, and updated token state).
@@ -923,9 +1075,149 @@ mod tests {
             0
         );
 
-        // Ask-ladder sales replenish net_hive_spent_raw exactly once per event_id.
-        assert!(ledger.credit_ask_fill_proceeds(99, "TOKA", 2_000, 1.0).unwrap());
-        assert!(!ledger.credit_ask_fill_proceeds(99, "TOKA", 2_000, 1.0).unwrap());
+        // Ask-ladder sales replenish net_hive_spent_raw exactly once per L1 transfer.
+        assert!(ledger.credit_ask_fill_proceeds("tx9:0", 99, "TOKA", 2_000, 1.0).unwrap());
+        assert!(!ledger.credit_ask_fill_proceeds("tx9:0", 99, "TOKA", 2_000, 1.0).unwrap());
         assert_eq!(ledger.load_or_init_token_state("TOKA", 1.0).unwrap().net_hive_spent_raw, 3_000);
+    }
+
+    #[test]
+    fn refund_and_ask_fill_markers_key_on_l1_tx_and_honor_legacy_event_ids() {
+        let dir = tempdir().unwrap();
+        let ledger = MmLedger::open(dir.path()).unwrap();
+        // Rows written by an earlier release, keyed by event id.
+        {
+            let w = ledger.db.begin_write().unwrap();
+            {
+                let mut refunds = w.open_table(REFUNDED_FILLS).unwrap();
+                refunds.insert(41u64, "legacytx").unwrap();
+                let mut fills = w.open_table(PROCESSED_ASK_FILLS).unwrap();
+                fills.insert(77u64, 1_000u128).unwrap();
+            }
+            w.commit().unwrap();
+        }
+
+        assert_eq!(ledger.fill_refund_marker("aa:0", 1).unwrap(), None);
+        assert_eq!(ledger.fill_refund_marker("aa:0", 41).unwrap().as_deref(), Some("legacytx"));
+
+        // A marker keyed by L1 tx is found whatever event id the node reports for it.
+        ledger.mark_fill_refund_pending("bb:1", 1_700_000_000).unwrap();
+        for event_id in [5, 999] {
+            assert_eq!(
+                ledger.fill_refund_marker("bb:1", event_id).unwrap().as_deref(),
+                Some("pending:1700000000")
+            );
+        }
+        // Another op of the same transaction is a different transfer.
+        assert_eq!(ledger.fill_refund_marker("bb:2", 5).unwrap(), None);
+
+        ledger.clear_fill_refund_pending("bb:1").unwrap();
+        assert_eq!(ledger.fill_refund_marker("bb:1", 5).unwrap(), None);
+        ledger.mark_fill_refund_sent("bb:1", "deadbeef").unwrap();
+        ledger.clear_fill_refund_pending("bb:1").unwrap();
+        assert_eq!(ledger.fill_refund_marker("bb:1", 5).unwrap().as_deref(), Some("deadbeef"));
+
+        // Ask fills: a legacy event id stays processed; a tx key is processed once under any event id.
+        assert!(!ledger.credit_ask_fill_proceeds("cc:0", 77, "TOKA", 2_000, 1.0).unwrap());
+        assert!(ledger.credit_ask_fill_proceeds("dd:0", 78, "TOKA", 2_000, 1.0).unwrap());
+        assert!(!ledger.credit_ask_fill_proceeds("dd:0", 500, "TOKA", 2_000, 1.0).unwrap());
+    }
+
+    #[test]
+    fn pending_marker_is_ready_only_inside_the_reconcile_window() {
+        let settle = crate::hive_tx::PENDING_SETTLE_SECS;
+        assert!(!pending_ready("pending:1000", 1_000 + settle - 1));
+        assert!(pending_ready("pending:1000", 1_000 + settle));
+        assert!(pending_ready("pending:1000", 1_000 + PENDING_RECONCILE_MAX_AGE_SECS));
+        assert!(!pending_ready("pending:1000", 1_000 + PENDING_RECONCILE_MAX_AGE_SECS + 1));
+        assert!(!pending_ready("pending:1000", 999));
+        assert!(pending_ready(
+            &intent_pending_marker(1_000, "2026-12-15", "TOKA", 5, true, "bob"),
+            1_000 + settle
+        ));
+        // A confirmed tx id or a malformed marker is never ready.
+        assert!(!pending_ready("deadbeef", 1_000 + settle));
+        assert!(!pending_ready("pending:soon", 1_000 + settle));
+    }
+
+    #[test]
+    fn pending_intent_fill_is_listed_and_released_once_with_exact_compensation() {
+        let dir = tempdir().unwrap();
+        let ledger = MmLedger::open(dir.path()).unwrap();
+        let day = "2026-12-15";
+        let commit = |intent_id: u64, marker: &str, hive: u128, st: Option<&TokenMarketState>| {
+            ledger
+                .begin_intent_fill_pending(&IntentFillCommit {
+                    intent_id,
+                    tx_id: marker,
+                    token: "TOKA",
+                    utc_date: day,
+                    hive_spent_raw: hive,
+                    custom_bid_consumptions: &[],
+                    updated_token_state: st,
+                })
+                .unwrap();
+        };
+
+        let mut st = ledger.load_or_init_token_state("TOKA", 0.01).unwrap();
+        st.net_hive_spent_raw = 2_000;
+        commit(10, &intent_pending_marker(1_000, day, "TOKA", 2_000, true, "bob"), 2_000, Some(&st));
+        // Later activity on the same token and day must survive the release untouched.
+        st.net_hive_spent_raw = 3_500;
+        st.fair_price_hive = 0.02;
+        commit(11, &intent_pending_marker(1_100, day, "TOKA", 1_500, true, "carol"), 1_500, Some(&st));
+        ledger.finalize_intent_fill(11, "tx11").unwrap();
+        // Not charged to the per-token budget, and an old-format marker.
+        commit(12, &intent_pending_marker(1_200, day, "TOKA", 700, false, "dave"), 700, None);
+        ledger.mark_intent_pending(13, 900).unwrap();
+
+        let pending = ledger.pending_intent_fills().unwrap();
+        assert_eq!(pending.iter().map(|p| p.intent_id).collect::<Vec<_>>(), vec![12, 10]);
+        let p10 = pending.iter().find(|p| p.intent_id == 10).unwrap();
+        assert_eq!(
+            (p10.since_unix, p10.seller.as_str(), p10.hive_spent_raw, p10.budget_charged),
+            (1_000, "bob", 2_000, true)
+        );
+
+        assert!(ledger.release_pending_intent_fill(p10).unwrap());
+        assert!(!ledger.is_intent_paid(10).unwrap());
+        assert_eq!(ledger.daily_spent_hive(day).unwrap(), 2_200);
+        assert_eq!(ledger.token_daily_spent_hive("TOKA", day).unwrap(), 2_200);
+        let after = ledger.load_or_init_token_state("TOKA", 1.0).unwrap();
+        assert_eq!(after.net_hive_spent_raw, 1_500);
+        assert_eq!(after.fair_price_hive, 0.02);
+
+        // Releasing twice, or releasing a fill that was confirmed meanwhile, changes nothing.
+        assert!(!ledger.release_pending_intent_fill(p10).unwrap());
+        let p12 = pending.iter().find(|p| p.intent_id == 12).unwrap();
+        ledger.finalize_intent_fill(12, "tx12").unwrap();
+        assert!(!ledger.release_pending_intent_fill(p12).unwrap());
+        assert!(ledger.is_intent_paid(12).unwrap());
+        assert_eq!(ledger.daily_spent_hive(day).unwrap(), 2_200);
+        assert_eq!(ledger.load_or_init_token_state("TOKA", 1.0).unwrap().net_hive_spent_raw, 1_500);
+    }
+
+    #[test]
+    fn releasing_an_uncharged_pending_intent_fill_leaves_the_token_budget_alone() {
+        let dir = tempdir().unwrap();
+        let ledger = MmLedger::open(dir.path()).unwrap();
+        let day = "2026-12-15";
+        let mut st = ledger.load_or_init_token_state("TOKA", 0.01).unwrap();
+        st.net_hive_spent_raw = 900;
+        ledger
+            .begin_intent_fill_pending(&IntentFillCommit {
+                intent_id: 20,
+                tx_id: &intent_pending_marker(1_000, day, "TOKA", 700, false, "dave"),
+                token: "TOKA",
+                utc_date: day,
+                hive_spent_raw: 700,
+                custom_bid_consumptions: &[],
+                updated_token_state: Some(&st),
+            })
+            .unwrap();
+        let pending = ledger.pending_intent_fills().unwrap();
+        assert!(ledger.release_pending_intent_fill(&pending[0]).unwrap());
+        assert_eq!(ledger.daily_spent_hive(day).unwrap(), 0);
+        assert_eq!(ledger.load_or_init_token_state("TOKA", 1.0).unwrap().net_hive_spent_raw, 900);
     }
 }

@@ -48,8 +48,13 @@ or memo parses, any validation rule, or what goes into `state_root` / `checkpoin
   below the height must reproduce state roots recorded from the code *before* the change.
 - Never edit recorded golden roots to make a test pass. If a fixture must move, re-record its roots
   by running the same fixture on the commit before the consensus change.
-- Non-consensus data (events, candles, tx receipts, challenge digests) must never enter the
-  mutation set that feeds `state_root`, and needs no activation gate.
+- Non-consensus data (candles, tx receipts, challenge digests, and events written with
+  `append_non_consensus_event`) must never enter the mutation set that feeds `state_root`, and
+  needs no activation gate.
+- Events an op stages in `OpMutations.events` are part of that mutation set: their kind, actor and
+  details are hashed into `state_root`. Adding, removing or changing one is a consensus change and
+  needs an activation gate. Only the `EVENTS` table they are stored in is non-consensus: it is
+  pruned, and `event_id` values are local to a node.
 - To prove a change is not consensus: build `hivedexd`, sync a fresh data dir from genesis, and
   compare `GET /v1/state-root/{block}` at several blocks with a node on the previous release.
 - Document every activation in SPEC.md and in the "Network Upgrades" table in CONTRIBUTING.md.

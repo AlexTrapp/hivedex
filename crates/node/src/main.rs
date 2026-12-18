@@ -443,6 +443,13 @@ async fn main() -> Result<()> {
                                                  last applied block (local state is on a non-canonical chain). \
                                                  Stop the node and resync the data dir from genesis; /health reports 503"
                                             );
+                                        } else if let EngineError::CheckpointMismatch { block_num } = &e {
+                                            error!(
+                                                block = block_num,
+                                                consecutive_failures = fails,
+                                                "SYNC HALTED: local state root differs from the canonical mainnet checkpoint. \
+                                                 Stop the node and resync the data dir from genesis; /health reports 503"
+                                            );
                                         } else {
                                             error!(error = %e, consecutive_failures = fails, "engine apply_block error");
                                         }

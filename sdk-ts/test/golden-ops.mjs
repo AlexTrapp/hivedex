@@ -15,6 +15,7 @@ import {
   buildTokenReserveAndCreate,
   buildTokenSetMeta,
   buildTokenStake,
+  buildTokenStakeMany,
   buildTokenTransfer,
   buildTokenTransferIssuer,
   buildTokenTransferMany,
@@ -81,6 +82,15 @@ export function goldenOps() {
         { to: 'carol', amountRaw: '750' },
       ],
       memo: 'rewards',
+    }),
+    token_stake_many: buildTokenStakeMany({
+      sender: 'alice',
+      symbol: 'PIZZA',
+      recipients: [
+        { to: 'bob', amountRaw: '500' },
+        { to: 'carol', amountRaw: '750' },
+      ],
+      memo: 'migration stake',
     }),
     token_burn: buildTokenBurn({ sender: 'bob', symbol: 'PIZZA', amountRaw: '1000' }),
     order_create: buildOrderCreate({

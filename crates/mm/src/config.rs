@@ -207,6 +207,15 @@ impl ResolvedMarketConfig {
         }
         let hive_budget_raw = parse_decimal_to_raw(&entry.hive_budget, 3)
             .map_err(|e| anyhow::anyhow!("market {sym} hive_budget: {e}"))?;
+        // Empty counts as "0" (the single-token env fallback passes it through unset).
+        let token_budget = match entry.token_budget.trim() {
+            "" => "0",
+            tb => tb,
+        };
+        // Token precision is not known here: 18 places accepts any amount a token can have.
+        let token_budget_is_zero = parse_decimal_to_raw(token_budget, 18)
+            .map_err(|e| anyhow::anyhow!("market {sym} token_budget: {e}"))?
+            == 0;
         let ladder_levels = entry.ladder_levels.unwrap_or(d.ladder_levels).clamp(1, 20);
         let min_spread_bps = entry.min_spread_bps.unwrap_or(d.min_spread_bps).clamp(25, 2_000);
         let max_range_bps = entry
@@ -258,7 +267,7 @@ impl ResolvedMarketConfig {
             symbol: sym,
             initial_price_hive: entry.initial_price_hive,
             hive_budget_raw,
-            token_budget_str: entry.token_budget.trim().to_string(),
+            token_budget_str: token_budget.to_string(),
             ladder_levels,
             min_spread_bps,
             max_range_bps,
@@ -271,7 +280,7 @@ impl ResolvedMarketConfig {
             circuit_cooldown_secs: d.circuit_cooldown_secs.clamp(30, 3_600),
             max_single_buy_hive_raw,
             daily_buy_cap_hive_raw,
-            post_ask_ladder: entry.post_ask_ladder,
+            post_ask_ladder: entry.post_ask_ladder && !token_budget_is_zero,
             post_bid_ladder: entry.post_bid_ladder,
             hp_adaptive_floor: entry.hp_adaptive_floor,
             hp_curation_apr_bps: entry.hp_curation_apr_bps.unwrap_or(800).clamp(100, 2_000),

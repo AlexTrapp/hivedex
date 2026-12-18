@@ -493,7 +493,11 @@ async fn ws_upgrade(
         }
     };
     let guard = WsClientGuard(Arc::clone(&st.ws_clients));
-    ws.max_message_size(4096).on_upgrade(move |socket| async move {
+    // Bound single frames and the read buffer as well as whole messages.
+    ws.max_message_size(4096)
+        .max_frame_size(4096)
+        .read_buffer_size(4096)
+        .on_upgrade(move |socket| async move {
         // Per-IP slot lives exactly as long as the socket task.
         let _ip_guard = ip_guard;
         handle_ws(socket, st, guard, active_now).await
@@ -1740,5 +1744,57 @@ mod tests {
         .await;
         assert_eq!(code, StatusCode::NOT_FOUND);
         assert_eq!(v["error"]["code"], "CHECKPOINT_NOT_AVAILABLE");
+    }
+
+    /// Opens `/v1/ws` over real TCP, sends `frame_header` (no payload) and reports whether the
+    /// server hangs up within two seconds.
+    async fn ws_server_hangs_up_after(frame_header: &[u8]) -> bool {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_d, st) = empty_state(100);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, build_internal_router(st)).await.unwrap();
+        });
+
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        sock.write_all(
+            b"GET /v1/ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+              Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap();
+        assert!(buf[..n].starts_with(b"HTTP/1.1 101"), "upgrade refused");
+
+        sock.write_all(frame_header).await.unwrap();
+        let hung_up = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await
+        .is_ok();
+        server.abort();
+        hung_up
+    }
+
+    #[tokio::test]
+    async fn ws_refuses_a_frame_that_declares_more_than_the_message_limit() {
+        // Masked binary frame headers: FIN+binary, then a 16-bit or 64-bit length, then the mask key.
+        let header_16 = |len: u16| [&[0x82u8, 0x80 | 126][..], &len.to_be_bytes()[..], &[0u8; 4][..]].concat();
+        let header_64 = |len: u64| [&[0x82u8, 0x80 | 127][..], &len.to_be_bytes()[..], &[0u8; 4][..]].concat();
+
+        // Declared but unsent payloads over the limit end the connection at once.
+        assert!(ws_server_hangs_up_after(&header_16(4_097)).await);
+        assert!(ws_server_hangs_up_after(&header_64(1 << 20)).await);
+        assert!(ws_server_hangs_up_after(&header_64(15 << 20)).await);
+        // A frame within the limit is still awaited.
+        assert!(!ws_server_hangs_up_after(&header_16(4_096)).await);
     }
 }

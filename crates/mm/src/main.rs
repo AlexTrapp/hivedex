@@ -42,9 +42,12 @@ use crate::config::{
 };
 use crate::hive_tx::{
     format_hive_l1, format_utc_date, recover_hive_buffer_signer, BroadcastOutcomeUnknown,
-    HiveBroadcaster, HiveOperation, HivePrivateKey,
+    HiveBroadcaster, HiveOperation, HivePrivateKey, SentTransfer,
 };
-use crate::ledger::{FlowSample, IntentFillCommit, LimitBidRecord, MmLedger, TokenMarketState};
+use crate::ledger::{
+    intent_pending_marker, pending_ready, pending_since, FlowSample, IntentFillCommit, LimitBidRecord, MmLedger,
+    TokenMarketState,
+};
 use crate::strategy::{
     blend_fair_with_market_candles, build_market_ladder_with_context,
     build_payout_transfer_payloads, compute_hp_adaptive_fair_price_with_vests,
@@ -67,6 +70,7 @@ const L2_FEE_SWEEP_INTERVAL_SECS: u64 = 300; // Poll solver quotes for non-SWAP 
 const MAX_L2_FEE_SWEEP_HIVE_RAW: u128 = 50_000; // 50.000 HIVE max L2 fee token slice per tick
 const L2_FEE_SWEEP_SLIPPAGE_BPS: u128 = 100; // 1.00% slippage tolerance on solver quote
 const L2_FEE_SWEEP_MIN_CANDLE_RATIO: f64 = 0.60; // Reject rogue solver quotes < 60% of 1h candle reference
+const L2_FEE_SWEEP_PROBE_BUDGET_SECS: u64 = 20; // Wall-clock budget for all solver quote probes of one sweep
 const BUYBACK_MIN_VALID_CANDLES: usize = 4; // Matches mm.toml.example: >= 4 valid 1h candles
 const BUYBACK_MAX_NEWEST_CANDLE_AGE_BLOCKS: u64 = 3_600; // ~3h at 3s/block (matches mm.toml.example)
 const BUYBACK_MAX_CANDLE_WINDOW_BLOCKS: u64 = 28_800; // 24h window so ancient candles cannot count
@@ -405,6 +409,10 @@ struct EventApiItem {
     event_id: u64,
     #[serde(default)]
     block_num: u64,
+    #[serde(default)]
+    tx_id: String,
+    #[serde(default)]
+    op_index: u32,
     #[serde(default)]
     details: serde_json::Value,
 }
@@ -1471,6 +1479,24 @@ fn effective_market_config(
     out
 }
 
+/// `(max_single_buy, daily_buy_cap, circuit_breaker_15m)` in raw HIVE for an auto-created market.
+/// A market with no seed (created by an `mm:fund:` deposit while auto-listing is off) keeps the
+/// minimum caps: 0 would mean "no limit" downstream.
+fn auto_market_risk_caps(seed_hive_raw: u128) -> (u128, u128, u128) {
+    let cap = |scaled: u128, floor: u128| {
+        if seed_hive_raw == 0 {
+            floor
+        } else {
+            scaled.max(floor).min(seed_hive_raw)
+        }
+    };
+    (
+        cap(seed_hive_raw / 5, 5_000),
+        cap(seed_hive_raw / 2, 10_000),
+        cap((seed_hive_raw * 3) / 10, 5_000),
+    )
+}
+
 fn build_auto_market_config(tok: &TokenRecord, seed_hive_raw: u128) -> ResolvedMarketConfig {
     let scale = 10f64.powi(tok.precision as i32);
     let max_whole = (tok.max_supply as f64) / scale;
@@ -1480,9 +1506,7 @@ fn build_auto_market_config(tok: &TokenRecord, seed_hive_raw: u128) -> ResolvedM
     } else {
         0.001
     };
-    let max_single = (seed_hive_raw / 5).max(5_000).min(seed_hive_raw);
-    let daily_cap = (seed_hive_raw / 2).max(10_000).min(seed_hive_raw);
-    let breaker_15m = ((seed_hive_raw * 3) / 10).max(5_000).min(seed_hive_raw);
+    let (max_single, daily_cap, breaker_15m) = auto_market_risk_caps(seed_hive_raw);
     ResolvedMarketConfig {
         symbol: tok.symbol.clone(),
         initial_price_hive: init_price,
@@ -1747,10 +1771,17 @@ async fn sync_market_funding_and_fills(st: &Arc<SharedState>, now: u64) {
                         .get(sym)
                         .map(|c| c.initial_price_hive)
                         .unwrap_or(0.001);
-                    if let Ok(true) = st
-                        .ledger
-                        .credit_ask_fill_proceeds(ev.event_id, sym, hive_raw, init_price)
-                    {
+                    if ev.tx_id.is_empty() {
+                        continue;
+                    }
+                    let tx_key = format!("{}:{}", ev.tx_id, ev.op_index);
+                    if let Ok(true) = st.ledger.credit_ask_fill_proceeds(
+                        &tx_key,
+                        ev.event_id,
+                        sym,
+                        hive_raw,
+                        init_price,
+                    ) {
                         info!(
                             token = %sym,
                             event_id = ev.event_id,
@@ -1772,6 +1803,8 @@ const AUTO_REFUND_MAX_AGE_BLOCKS: u64 = 28_800;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RefundCandidate {
     event_id: u64,
+    /// The unmatched L1 transfer (`"{tx_id}:{op_index}"`): identical on every node, unlike `event_id`.
+    tx_key: String,
     claim_id: u64,
     buyer: String,
     amount_raw: u128,
@@ -1783,6 +1816,9 @@ fn parse_refundable_unmatched_fill(
     synced_block: u64,
 ) -> Option<RefundCandidate> {
     if ev.block_num == 0 || synced_block.saturating_sub(ev.block_num) > AUTO_REFUND_MAX_AGE_BLOCKS {
+        return None;
+    }
+    if ev.tx_id.is_empty() {
         return None;
     }
     if ev.details.get("asset").and_then(|v| v.as_str()) != Some("HIVE") {
@@ -1811,6 +1847,7 @@ fn parse_refundable_unmatched_fill(
     }
     Some(RefundCandidate {
         event_id: ev.event_id,
+        tx_key: format!("{}:{}", ev.tx_id, ev.op_index),
         claim_id,
         buyer,
         amount_raw,
@@ -1819,7 +1856,9 @@ fn parse_refundable_unmatched_fill(
 
 /// Automatically refund buyers whose irreversible `hivedex:fill:<claim_id>` HIVE transfer to this
 /// MM account was rejected by consensus (e.g. expired or already-filled claim). Uses two-layer
-/// idempotency: write-ahead `redb` ledger (`REFUNDED_FILLS`) + Hive L1 `get_account_history` memo check.
+/// idempotency, both keyed by the unmatched L1 transfer: write-ahead `redb` ledger + Hive L1
+/// `get_account_history` memo check. A refund left `pending:*` is checked against L1 again once
+/// its transaction has expired, then finalized or re-sent.
 async fn refund_unmatched_fills(st: &Arc<SharedState>, status: &StatusResp, now: u64) {
     if !st.auto_refund_failed_fills || !st.curve_enabled {
         return;
@@ -1894,22 +1933,37 @@ async fn refund_unmatched_fills(st: &Arc<SharedState>, status: &StatusResp, now:
         if sent_this_tick >= 5 {
             break;
         }
-        match st.ledger.is_fill_refunded(cand.event_id) {
-            Ok(true) => continue,
-            Ok(false) => {}
+        let memo = format!("hivedex:refund:fill:{}:tx:{}", cand.claim_id, cand.tx_key);
+        // Memo format of earlier releases, so a refund they sent is still recognized.
+        let legacy_memo = format!("hivedex:refund:fill:{}:ev:{}", cand.claim_id, cand.event_id);
+        let memos = [memo.as_str(), legacy_memo.as_str()];
+        let on_chain = match st.ledger.fill_refund_marker(&cand.tx_key, cand.event_id) {
+            Ok(None) => st
+                .hive
+                .find_sent_transfer_by_memo(&st.account, &cand.buyer, &memos, 100)
+                .await,
+            // A refund left pending is sent again only once L1 shows it never landed.
+            Ok(Some(marker)) if pending_ready(&marker, now_unix_secs()) => {
+                let since = pending_since(&marker).unwrap_or(u64::MAX);
+                match st
+                    .hive
+                    .sent_transfer_since(&st.account, &cand.buyer, &memos, since)
+                    .await
+                {
+                    SentTransfer::Found(tx_id) => Ok(Some(tx_id)),
+                    SentTransfer::Absent => Ok(None),
+                    SentTransfer::Unknown => continue,
+                }
+            }
+            Ok(Some(_)) => continue,
             Err(e) => {
                 warn!(event_id = cand.event_id, error = %e, "failed to read refund ledger");
                 continue;
             }
-        }
-        let memo = format!("hivedex:refund:fill:{}:ev:{}", cand.claim_id, cand.event_id);
-        match st
-            .hive
-            .find_sent_transfer_by_memo(&st.account, &cand.buyer, &memo, 100)
-            .await
-        {
+        };
+        match on_chain {
             Ok(Some(existing_tx)) => {
-                let _ = st.ledger.mark_fill_refund_sent(cand.event_id, &existing_tx);
+                let _ = st.ledger.mark_fill_refund_sent(&cand.tx_key, &existing_tx);
                 continue;
             }
             Ok(None) => {}
@@ -1942,7 +1996,7 @@ async fn refund_unmatched_fills(st: &Arc<SharedState>, status: &StatusResp, now:
         let Some(key) = st.active_key.as_ref() else {
             return;
         };
-        if let Err(e) = st.ledger.mark_fill_refund_pending(cand.event_id, now) {
+        if let Err(e) = st.ledger.mark_fill_refund_pending(&cand.tx_key, now_unix_secs()) {
             warn!(event_id = cand.event_id, error = %e, "failed to pre-commit refund pending state");
             continue;
         }
@@ -1954,7 +2008,7 @@ async fn refund_unmatched_fills(st: &Arc<SharedState>, status: &StatusResp, now:
         };
         match st.hive.broadcast_ops(&[op], key).await {
             Ok(tx_id) => {
-                let _ = st.ledger.mark_fill_refund_sent(cand.event_id, &tx_id);
+                let _ = st.ledger.mark_fill_refund_sent(&cand.tx_key, &tx_id);
                 liquid_hive_raw = liquid_hive_raw.saturating_sub(cand.amount_raw);
                 sent_this_tick += 1;
                 info!(
@@ -1972,17 +2026,17 @@ async fn refund_unmatched_fills(st: &Arc<SharedState>, status: &StatusResp, now:
                     claim_id = cand.claim_id,
                     buyer = %cand.buyer,
                     error = %e,
-                    "unmatched-fill refund broadcast outcome unknown (left pending in ledger to prevent double-refund)"
+                    "unmatched-fill refund broadcast outcome unknown (left pending in ledger; re-checked against L1 once the transaction has expired)"
                 );
             }
             Err(e) => {
-                let _ = st.ledger.clear_fill_refund_pending(cand.event_id);
+                let _ = st.ledger.clear_fill_refund_pending(&cand.tx_key);
                 warn!(
                     event_id = cand.event_id,
                     claim_id = cand.claim_id,
                     buyer = %cand.buyer,
                     error = %e,
-                    "unmatched-fill refund definitively not sent; cleared pending marker for retry"
+                    "unmatched-fill refund not signed; cleared pending marker for retry"
                 );
             }
         }
@@ -2090,6 +2144,26 @@ fn compute_buyback_candle_reference(
     synced_block: u64,
     token_precision: u8,
 ) -> Option<f64> {
+    candle_median_close_and_vwap(candles, synced_block, token_precision).map(|(m, v)| m.min(v))
+}
+
+/// Reference price for SELLING a token: the higher of the 24h median close and VWAP, so neither
+/// thin low closes nor cheap low-priced volume alone can lower it.
+fn compute_sweep_candle_reference(
+    candles: &[CandleRecord],
+    synced_block: u64,
+    token_precision: u8,
+) -> Option<f64> {
+    candle_median_close_and_vwap(candles, synced_block, token_precision).map(|(m, v)| m.max(v))
+}
+
+/// `(median close, VWAP)` of the valid 1h candles in the 24h window; `None` (fail closed) without
+/// enough recent candles or volume.
+fn candle_median_close_and_vwap(
+    candles: &[CandleRecord],
+    synced_block: u64,
+    token_precision: u8,
+) -> Option<(f64, f64)> {
     if synced_block == 0 {
         return None;
     }
@@ -2148,7 +2222,7 @@ fn compute_buyback_candle_reference(
     if !vwap.is_finite() || vwap <= 0.0 {
         return None;
     }
-    Some(median_close.min(vwap))
+    Some((median_close, vwap))
 }
 
 /// Cap an L2 fee token sell amount so a single sweep tick never exceeds `max_hive_raw` at `ref_price`.
@@ -2177,6 +2251,8 @@ fn cap_l2_fee_sell_slice_raw(
 /// - Rejects dust quotes below `MIN_INTENT_HIVE_RAW` (0.100 HIVE).
 /// - When a 1h candle reference exists, rejects rogue/lowball quotes below `L2_FEE_SWEEP_MIN_CANDLE_RATIO` (60%).
 /// - When no candle history exists yet, only trusts quotes from `OFFICIAL_RPC_ACCOUNT` (`hive-swap.com`).
+/// - A third-party quote is accepted only when `OFFICIAL_RPC_ACCOUNT` also returned a valid quote
+///   for the same slice, which it then has to beat.
 fn select_best_l2_fee_sweep_quote(
     quotes: &[(String, u128, u64)],
     net_sell_raw: u128,
@@ -2191,6 +2267,7 @@ fn select_best_l2_fee_sweep_quote(
         return None;
     }
     let mut best: Option<(String, u128, u64)> = None;
+    let mut official_quoted = false;
     for (solver, hive_out_raw, ttl_blocks) in quotes {
         if *hive_out_raw < MIN_INTENT_HIVE_RAW {
             continue;
@@ -2206,6 +2283,7 @@ fn select_best_l2_fee_sweep_quote(
         } else if solver != OFFICIAL_RPC_ACCOUNT {
             continue;
         }
+        official_quoted |= solver == OFFICIAL_RPC_ACCOUNT;
         if best
             .as_ref()
             .map_or(true, |(_, bh, _)| *hive_out_raw > *bh)
@@ -2213,7 +2291,7 @@ fn select_best_l2_fee_sweep_quote(
             best = Some((solver.clone(), *hive_out_raw, *ttl_blocks));
         }
     }
-    best
+    best.filter(|_| official_quoted)
 }
 
 /// Returns `Some((root, count))` if at least 2 distinct staked peers at our exact `synced_block`
@@ -2622,7 +2700,7 @@ async fn sweep_l2_fee_tokens_to_hive(
             .unwrap_or_default(),
         _ => BTreeSet::new(),
     };
-    let solvers: Vec<SolverApiItem> = match st
+    let mut solvers: Vec<SolverApiItem> = match st
         .rpc_client
         .get(format!("{}/v1/solvers", st.hivedex_rpc_url))
         .timeout(Duration::from_secs(4))
@@ -2636,8 +2714,15 @@ async fn sweep_l2_fee_tokens_to_hive(
             .unwrap_or_default(),
         _ => vec![],
     };
+    // Probe the official solver first: no quote is accepted without its own.
+    solvers.sort_by_key(|s| s.account != OFFICIAL_RPC_ACCOUNT);
 
+    // Tokens and solvers not reached within the budget wait for the next sweep.
+    let probe_deadline = Instant::now() + Duration::from_secs(L2_FEE_SWEEP_PROBE_BUDGET_SECS);
     for (sym, gross_raw) in l2_fee_candidates {
+        if Instant::now() >= probe_deadline {
+            break;
+        }
         if open_intent_tokens.contains(&sym) {
             continue;
         }
@@ -2658,7 +2743,7 @@ async fn sweep_l2_fee_tokens_to_hive(
                 .json::<CandlesResp>()
                 .await
                 .ok()
-                .and_then(|cr| compute_buyback_candle_reference(&cr.candles, status.synced_block, prec)),
+                .and_then(|cr| compute_sweep_candle_reference(&cr.candles, status.synced_block, prec)),
             _ => None,
         };
 
@@ -2678,6 +2763,9 @@ async fn sweep_l2_fee_tokens_to_hive(
 
         let mut candidate_quotes: Vec<(String, u128, u64)> = Vec::new();
         for solver in &solvers {
+            if Instant::now() >= probe_deadline {
+                break;
+            }
             if solver.account == st.account || solver.url.trim().is_empty() {
                 continue;
             }
@@ -2914,7 +3002,7 @@ async fn run_buyback_tick(
         let memo = format!("hivedex:fill:{}", claim.claim_id);
         if let Some(existing_tx) = st
             .hive
-            .find_sent_transfer_by_memo(&st.account, &claim.seller, &memo, 500)
+            .find_sent_transfer_by_memo(&st.account, &claim.seller, &[&memo], 500)
             .await?
         {
             st.ledger.mark_buyback_claim_paid_existing(
@@ -3724,6 +3812,47 @@ async fn run_buyback_tick(
     Ok(())
 }
 
+/// Settle intent fills left `pending:*` once their transaction has expired: confirm those whose
+/// transfer is in L1 history, release the pre-committed spend of those whose transfer is not.
+async fn reconcile_pending_intent_fills(st: &Arc<SharedState>) {
+    let pending = match st.ledger.pending_intent_fills() {
+        Ok(p) => p,
+        Err(e) => {
+            warn!(error = %e, "failed to read pending intent fills");
+            return;
+        }
+    };
+    let now = now_unix_secs();
+    for p in pending.iter().filter(|p| p.ready(now)) {
+        let memo = format!("hivedex:fill_intent:{}", p.intent_id);
+        let settled = match st
+            .hive
+            .sent_transfer_since(&st.account, &p.seller, &[&memo], p.since_unix)
+            .await
+        {
+            SentTransfer::Found(tx_id) => st
+                .ledger
+                .finalize_intent_fill(p.intent_id, &tx_id)
+                .map(|_| "confirmed on L1"),
+            SentTransfer::Absent => st
+                .ledger
+                .release_pending_intent_fill(p)
+                .map(|released| if released { "not on L1; spend released" } else { "already settled" }),
+            SentTransfer::Unknown => continue,
+        };
+        match settled {
+            Ok(outcome) => info!(
+                intent_id = p.intent_id,
+                token = %p.token,
+                amount = %format_hive_l1(p.hive_spent_raw),
+                outcome,
+                "settled pending intent fill"
+            ),
+            Err(e) => warn!(intent_id = p.intent_id, error = %e, "pending intent fill not settled yet"),
+        }
+    }
+}
+
 async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
     hot_reload_toml_if_changed(st).await;
 
@@ -3750,6 +3879,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
     sync_auto_listed_markets(st, now).await;
     sync_market_funding_and_fills(st, now).await;
     refund_unmatched_fills(st, &status, now).await;
+    reconcile_pending_intent_fills(st).await;
 
     // Fetch live Hive L1 `head_block_number` (CRITICAL: LIB trails head by ~15-21 blocks!).
     let head_block = match st.hive.get_dynamic_global_properties().await {
@@ -4191,7 +4321,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
         let memo = format!("hivedex:fill_intent:{}", intent.intent_id);
         match st
             .hive
-            .find_sent_transfer_by_memo(&st.account, &intent.seller, &memo, 500)
+            .find_sent_transfer_by_memo(&st.account, &intent.seller, &[&memo], 500)
             .await
         {
             Ok(Some(existing_tx)) => {
@@ -4245,7 +4375,14 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
         // Atomically pre-commit pending marker + daily caps + per-token budget/flow/circuit-breaker
         // + custom Limit Bid consumption BEFORE L1 broadcast so crash or BroadcastOutcomeUnknown
         // can never double-pay or bypass risk caps.
-        let pending_marker = format!("pending:{now}");
+        let pending_marker = intent_pending_marker(
+            now_unix_secs(),
+            &today,
+            &intent.token,
+            intent.min_hive,
+            updated_tok_state.is_some(),
+            &intent.seller,
+        );
         let rollback_snap = st.ledger.begin_intent_fill_pending(&IntentFillCommit {
             intent_id: intent.intent_id,
             tx_id: &pending_marker,
@@ -4261,14 +4398,18 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             amount_hive_raw: intent.min_hive,
             memo,
         };
-        let tx_id = match st.hive.broadcast_ops(&[op], key).await {
+        // Same margin as the check above, re-applied to the head the transaction is built from:
+        // earlier work in this tick may have taken many blocks.
+        let latest_head = intent.expiry_block.saturating_sub(25);
+        let tx_id = match st.hive.broadcast_ops_before(&[op], key, Some(latest_head)).await {
             Ok(tx_id) => {
                 st.ledger.finalize_intent_fill(intent.intent_id, &tx_id)?;
                 tx_id
             }
             Err(e) if e.is::<BroadcastOutcomeUnknown>() => {
                 // The transfer may have been relayed: keep the pre-committed pending marker and
-                // all daily-cap / budget / flow / circuit-breaker / custom-bid mutations intact.
+                // all daily-cap / budget / flow / circuit-breaker / custom-bid mutations intact
+                // until `reconcile_pending_intent_fills` settles it.
                 warn!(
                     intent_id = intent.intent_id,
                     error = %e,
@@ -4280,7 +4421,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 continue;
             }
             Err(e) => {
-                // Transaction was definitively not sent/accepted; roll back pending marker and spend/state.
+                // Nothing was signed; roll back pending marker and spend/state.
                 if let Err(rb_err) = st.ledger.rollback_intent_fill_pending(&rollback_snap) {
                     error!(
                         intent_id = intent.intent_id,
@@ -4288,7 +4429,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                         "failed to roll back pending intent fill after definitive broadcast error"
                     );
                 }
-                warn!(intent_id = intent.intent_id, error = %e, "fill_intent broadcast definitively failed; rolled back pending commit");
+                warn!(intent_id = intent.intent_id, error = %e, "fill_intent transfer not signed; rolled back pending commit");
                 continue;
             }
         };
@@ -4868,6 +5009,8 @@ mod tests {
         let mk = |block_num: u64, details: serde_json::Value| EventApiItem {
             event_id: 77,
             block_num,
+            tx_id: "aa11".into(),
+            op_index: 1,
             details,
         };
         let valid = mk(
@@ -4884,10 +5027,20 @@ mod tests {
             parse_refundable_unmatched_fill(&valid, "mm-bot", 112_560_100),
             Some(RefundCandidate {
                 event_id: 77,
+                tx_key: "aa11:1".into(),
                 claim_id: 42,
                 buyer: "alice".into(),
                 amount_raw: 2_500,
             })
+        );
+        // An event without its L1 transaction id cannot be keyed and is never refunded.
+        assert_eq!(
+            parse_refundable_unmatched_fill(
+                &EventApiItem { tx_id: String::new(), ..mk(112_560_000, valid.details.clone()) },
+                "mm-bot",
+                112_560_100
+            ),
+            None
         );
         // Dust (< 0.010 HIVE), huge (> 500 HIVE), HBD, foreign recipient, self, stale, or fill_intent -> None
         assert_eq!(
@@ -5101,14 +5254,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let ledger = MmLedger::open(&dir).unwrap();
 
-        ledger.mark_fill_refund_pending(10, 1_700_000_000).unwrap();
-        assert!(ledger.is_fill_refunded(10).unwrap());
-        ledger.clear_fill_refund_pending(10).unwrap();
-        assert!(!ledger.is_fill_refunded(10).unwrap());
+        ledger.mark_fill_refund_pending("t10:0", 1_700_000_000).unwrap();
+        assert!(ledger.fill_refund_marker("t10:0", 10).unwrap().is_some());
+        ledger.clear_fill_refund_pending("t10:0").unwrap();
+        assert!(ledger.fill_refund_marker("t10:0", 10).unwrap().is_none());
 
-        ledger.mark_fill_refund_sent(11, "deadbeef1234").unwrap();
-        ledger.clear_fill_refund_pending(11).unwrap();
-        assert!(ledger.is_fill_refunded(11).unwrap());
+        ledger.mark_fill_refund_sent("t11:0", "deadbeef1234").unwrap();
+        ledger.clear_fill_refund_pending("t11:0").unwrap();
+        assert!(ledger.fill_refund_marker("t11:0", 11).unwrap().is_some());
 
         ledger.mark_buyback_claim_pending(20, 1_700_000_000).unwrap();
         assert!(ledger.is_buyback_claim_paid(20).unwrap());
@@ -5159,6 +5312,20 @@ mod tests {
             Some(("hashscore-market".to_string(), 9_500, 25))
         );
 
+        //    A third-party quote wins only next to an official quote that itself clears the floor.
+        assert_eq!(
+            select_best_l2_fee_sweep_quote(&quotes[3..], 10_000, 3, Some(1.0)),
+            None
+        );
+        let weak_official = vec![
+            ("hive-swap.com".to_string(), 4_000, 20),
+            ("hashscore-market".to_string(), 9_500, 25),
+        ];
+        assert_eq!(
+            select_best_l2_fee_sweep_quote(&weak_official, 10_000, 3, Some(1.0)),
+            None
+        );
+
         // 3. Without candle history (brand-new token), untrusted third-party solvers are ignored;
         //    official solver quote >= 0.100 HIVE is accepted.
         let new_tok_quotes = vec![
@@ -5169,6 +5336,61 @@ mod tests {
             select_best_l2_fee_sweep_quote(&new_tok_quotes, 10_000, 3, None),
             Some(("hive-swap.com".to_string(), 2_000, 20))
         );
+    }
+
+    #[test]
+    fn sweep_candle_reference_takes_the_higher_of_median_close_and_vwap() {
+        let synced = 112_640_000u64;
+        let mk_c = |bucket_block: u64, close: f64, vol_hive_raw: u128, trade_price: f64| {
+            let vol_tok_raw = (((vol_hive_raw as f64) / 1_000.0) / trade_price * 1_000.0).round() as u128;
+            CandleRecord {
+                bucket_block,
+                timestamp: "2026-12-17T00:00:00".into(),
+                open: trade_price,
+                high: close.max(trade_price),
+                low: close.min(trade_price),
+                close,
+                volume_token: vol_tok_raw.max(1),
+                volume_hive: vol_hive_raw,
+                trades: 1,
+            }
+        };
+        let steady = |n: u64| mk_c(synced - n * 1_200, 0.01, 500, 0.01);
+        let close_enough = |got: Option<f64>, want: f64| (got.unwrap() - want).abs() < want * 1e-6;
+
+        // Agreeing closes and volume: both references equal the traded price.
+        let flat = [steady(3), steady(2), steady(1), steady(0)];
+        assert!(close_enough(compute_sweep_candle_reference(&flat, synced, 3), 0.01));
+        assert!(close_enough(compute_buyback_candle_reference(&flat, synced, 3), 0.01));
+
+        // Cheap volume that leaves closes alone lowers the VWAP: the buy-side reference follows it
+        // down, the sell-side reference stays at the median close.
+        let low_volume = [steady(3), steady(2), steady(1), mk_c(synced, 0.01, 2_000, 0.0001)];
+        assert!(compute_buyback_candle_reference(&low_volume, synced, 3).unwrap() < 0.001);
+        assert!(close_enough(compute_sweep_candle_reference(&low_volume, synced, 3), 0.01));
+
+        // Low closes on thin candles next to real volume at a higher price: sell-side follows the VWAP.
+        let low_closes = [
+            mk_c(synced - 3_600, 0.0001, 500, 0.01),
+            mk_c(synced - 2_400, 0.0001, 500, 0.01),
+            mk_c(synced - 1_200, 0.0001, 500, 0.01),
+            mk_c(synced, 0.01, 500, 0.01),
+        ];
+        assert!(close_enough(compute_sweep_candle_reference(&low_closes, synced, 3), 0.01));
+        assert!(close_enough(compute_buyback_candle_reference(&low_closes, synced, 3), 0.0001));
+
+        // Same fail-closed rules as the buy side.
+        assert_eq!(compute_sweep_candle_reference(&flat[..3], synced, 3), None);
+        assert_eq!(compute_sweep_candle_reference(&[], synced, 3), None);
+    }
+
+    #[test]
+    fn auto_market_risk_caps_are_never_zero() {
+        // Seeded markets keep their existing caps.
+        assert_eq!(auto_market_risk_caps(50_000), (10_000, 25_000, 15_000));
+        assert_eq!(auto_market_risk_caps(3_000), (3_000, 3_000, 3_000));
+        // A market with no seed gets the minimum caps, not 0 (which downstream means "no limit").
+        assert_eq!(auto_market_risk_caps(0), (5_000, 10_000, 5_000));
     }
 
     #[test]

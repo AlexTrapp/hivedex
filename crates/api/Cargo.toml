@@ -18,6 +18,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["net", "io-util"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 

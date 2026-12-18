@@ -33,6 +33,11 @@ pub const CHALLENGE_DIGESTS_KEPT: usize = 3;
 pub enum EngineError {
     #[error("storage error: {0}")]
     Storage(String),
+    /// The database itself could not be read or written (I/O failure, corruption). Unlike
+    /// [`EngineError::Storage`], which also covers errors that depend only on the data involved,
+    /// this is never a verdict on an op: block application stops and the block is retried.
+    #[error("storage error: {0}")]
+    StorageFault(String),
     #[error("protocol error: {0}")]
     Protocol(#[from] ProtocolError),
     #[error("non-contiguous block: expected {expected}, got {got}")]
@@ -45,11 +50,18 @@ pub enum EngineError {
     InvalidGenesisBlock,
     #[error("rejected: {0}")]
     Rejected(String),
+    #[error("state root at mainnet checkpoint block {block_num} does not match the canonical root")]
+    CheckpointMismatch { block_num: u64 },
 }
 
 impl From<redb::Error> for EngineError {
     fn from(e: redb::Error) -> Self {
-        Self::Storage(e.to_string())
+        match e {
+            redb::Error::Io(_) | redb::Error::PreviousIo | redb::Error::Corrupted(_) => {
+                Self::StorageFault(e.to_string())
+            }
+            _ => Self::Storage(e.to_string()),
+        }
     }
 }
 impl From<redb::DatabaseError> for EngineError {
@@ -64,12 +76,20 @@ impl From<redb::TransactionError> for EngineError {
 }
 impl From<redb::TableError> for EngineError {
     fn from(e: redb::TableError) -> Self {
-        Self::Storage(e.to_string())
+        match e {
+            redb::TableError::Storage(s) => s.into(),
+            _ => Self::Storage(e.to_string()),
+        }
     }
 }
 impl From<redb::StorageError> for EngineError {
     fn from(e: redb::StorageError) -> Self {
-        Self::Storage(e.to_string())
+        match e {
+            redb::StorageError::Io(_)
+            | redb::StorageError::PreviousIo
+            | redb::StorageError::Corrupted(_) => Self::StorageFault(e.to_string()),
+            _ => Self::Storage(e.to_string()),
+        }
     }
 }
 impl From<redb::CommitError> for EngineError {
@@ -2132,6 +2152,7 @@ impl Engine {
                                             event_ids,
                                         });
                                     }
+                                    Err(e @ EngineError::StorageFault(_)) => return Err(e),
                                     Err(e) => {
                                         tx_results.push(TxOpResult {
                                             block_num: block.block_num,
@@ -2179,6 +2200,7 @@ impl Engine {
                                         event_ids,
                                     });
                                 }
+                                Err(e @ EngineError::StorageFault(_)) => return Err(e),
                                 Err(e) => {
                                     tx_results.push(TxOpResult {
                                         block_num: block.block_num,
@@ -2254,6 +2276,7 @@ impl Engine {
                                     });
                                 }
                             }
+                            Err(e @ EngineError::StorageFault(_)) => return Err(e),
                             Err(e) => {
                                 let error = truncate_err(&e.to_string());
                                 let event_ids = record_unmatched_fill(
@@ -2306,6 +2329,7 @@ impl Engine {
                                 });
                             }
                             Ok(None) => {}
+                            Err(e @ EngineError::StorageFault(_)) => return Err(e),
                             Err(e) => {
                                 tx_results.push(TxOpResult {
                                     block_num: block.block_num,
@@ -2438,6 +2462,19 @@ impl Engine {
 
         // 4. Finalize rolling state_root and periodic checkpoint_root.
         let new_root = hasher.finalize();
+        if checkpoint_mismatch(
+            self.genesis_block,
+            block.block_num,
+            new_root.as_bytes(),
+            MAINNET_CHECKPOINTS,
+        )
+        .is_some()
+        {
+            // Not committed: the node stays on the block before, as it would at the next startup check.
+            return Err(EngineError::CheckpointMismatch {
+                block_num: block.block_num,
+            });
+        }
         {
             let mut meta = w.open_table(META)?;
             meta.insert("synced_block", block.block_num.to_be_bytes().as_slice())?;
@@ -2508,6 +2545,22 @@ impl Engine {
             accounts: block_accounts.into_iter().collect(),
         })
     }
+}
+
+/// The canonical root for `block_num` if it is a mainnet checkpoint that `root` does not match.
+fn checkpoint_mismatch<'a>(
+    genesis_block: u64,
+    block_num: u64,
+    root: &[u8],
+    checkpoints: &[(u64, &'a str)],
+) -> Option<&'a str> {
+    if genesis_block != MAINNET_GENESIS_BLOCK {
+        return None;
+    }
+    checkpoints
+        .iter()
+        .find(|(cp_block, expected_hex)| *cp_block == block_num && hex::encode(root) != *expected_hex)
+        .map(|(_, expected_hex)| *expected_hex)
 }
 
 fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineError> {
@@ -6399,5 +6452,102 @@ mod challenge_tests {
             out
         };
         assert_eq!(run(false), run(true));
+    }
+}
+
+#[cfg(test)]
+mod storage_fault_and_checkpoint_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn empty_block(block_num: u64) -> HiveBlock {
+        HiveBlock {
+            block_num,
+            block_id: format!("{block_num:040x}"),
+            previous: String::new(),
+            timestamp: "2026-12-15T06:00:00".into(),
+            witness: "w1".into(),
+            transactions: vec![],
+        }
+    }
+
+    #[test]
+    fn only_database_faults_convert_to_storage_fault() {
+        let io = || io::Error::other("disk gone");
+        let faults: Vec<EngineError> = vec![
+            redb::StorageError::Io(io()).into(),
+            redb::StorageError::PreviousIo.into(),
+            redb::StorageError::Corrupted("bad page".into()).into(),
+            redb::TableError::Storage(redb::StorageError::PreviousIo).into(),
+            redb::Error::Io(io()).into(),
+            redb::Error::PreviousIo.into(),
+            redb::Error::Corrupted("bad page".into()).into(),
+        ];
+        for e in &faults {
+            assert!(matches!(e, EngineError::StorageFault(_)), "{e:?}");
+            assert!(e.to_string().starts_with("storage error: "), "{e}");
+        }
+
+        // Errors that depend only on what is being read or written keep their existing class.
+        let not_faults: Vec<EngineError> = vec![
+            redb::StorageError::ValueTooLarge(1).into(),
+            redb::TableError::TableDoesNotExist("t".into()).into(),
+            redb::Error::TableDoesNotExist("t".into()).into(),
+            ProtocolError::Overflow.into(),
+        ];
+        for e in &not_faults {
+            assert!(!matches!(e, EngineError::StorageFault(_)), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn checkpoint_mismatch_applies_to_mainnet_checkpoint_blocks_only() {
+        let root = [0xabu8; 32];
+        let good = hex::encode(root);
+        let bad = hex::encode([0xcdu8; 32]);
+        let cps: &[(u64, &str)] = &[(500, good.as_str()), (900, bad.as_str())];
+        let mainnet = MAINNET_GENESIS_BLOCK;
+
+        assert_eq!(checkpoint_mismatch(mainnet, 500, &root, cps), None);
+        assert_eq!(checkpoint_mismatch(mainnet, 900, &root, cps), Some(bad.as_str()));
+        // Not a checkpoint block, no checkpoints, or another network's genesis.
+        assert_eq!(checkpoint_mismatch(mainnet, 899, &root, cps), None);
+        assert_eq!(checkpoint_mismatch(mainnet, 900, &root, &[]), None);
+        assert_eq!(checkpoint_mismatch(mainnet + 1, 900, &root, cps), None);
+        assert_eq!(checkpoint_mismatch(1, 900, &root, cps), None);
+    }
+
+    #[test]
+    fn apply_block_refuses_a_mainnet_checkpoint_block_with_another_root() {
+        let (cp_block, _) = MAINNET_CHECKPOINTS[0];
+
+        // Mainnet database placed just below the checkpoint with state that is not mainnet's.
+        let dir = tempdir().unwrap();
+        let e = Engine::open(dir.path().join("m.redb"), MAINNET_GENESIS_BLOCK).unwrap();
+        {
+            let w = e.begin_write().unwrap();
+            {
+                let mut meta = w.open_table(META).unwrap();
+                meta.insert("synced_block", (cp_block - 2).to_be_bytes().as_slice()).unwrap();
+            }
+            w.commit().unwrap();
+        }
+        e.apply_block(&empty_block(cp_block - 1)).unwrap();
+        let before = e.status().unwrap();
+        let err = e.apply_block(&empty_block(cp_block)).unwrap_err();
+        assert!(
+            matches!(err, EngineError::CheckpointMismatch { block_num } if block_num == cp_block),
+            "{err:?}"
+        );
+        // Nothing of the refused block is kept, and retrying gives the same answer.
+        let after = e.status().unwrap();
+        assert_eq!(after.synced_block, cp_block - 1);
+        assert_eq!(after.state_root, before.state_root);
+        assert!(e.apply_block(&empty_block(cp_block)).is_err());
+
+        // The same block on a database with another genesis is applied as before.
+        let dir2 = tempdir().unwrap();
+        let other = Engine::open(dir2.path().join("o.redb"), cp_block).unwrap();
+        assert_eq!(other.apply_block(&empty_block(cp_block)).unwrap().block_num, cp_block);
     }
 }

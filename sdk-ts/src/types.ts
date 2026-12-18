@@ -14,7 +14,11 @@ export const HIVEDEX_MIN_UNSTAKE_COOLDOWN_BLOCKS = 1200; // ~1 hour
 export const HIVEDEX_MAX_UNSTAKE_COOLDOWN_BLOCKS = 806400; // ~28 days
 export const HIVEDEX_MAX_PAYLOAD_BYTES = 8192; // Hive L1 custom_json byte limit
 export const HIVEDEX_MAX_MEMO_BYTES = 256; // Max optional L2 op memo byte length
-export const HIVEDEX_MAX_BATCH_RECIPIENTS = 200; // Max entries per token.transfer_many / token.issue_many
+export const HIVEDEX_MAX_BATCH_RECIPIENTS = 200; // Max entries per token.transfer_many / token.issue_many / token.stake_many
+export const HIVEDEX_MAX_META_NAME_BYTES = 64; // Token metadata UTF-8 byte caps
+export const HIVEDEX_MAX_META_DESCRIPTION_BYTES = 280;
+export const HIVEDEX_MAX_META_URL_BYTES = 256;
+export const HIVEDEX_MAX_SUPPLY_CAP_RAW = '1000000000000000000000000000'; // 10^27 raw units: max token.create max_supply
 
 export interface BatchRecipientInput {
   to: string;

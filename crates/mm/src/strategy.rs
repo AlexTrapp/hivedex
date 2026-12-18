@@ -306,7 +306,10 @@ pub fn build_market_ladder_with_context(
     let remaining_hive_budget_raw = cfg.hive_budget_raw.saturating_sub(st.net_hive_spent_raw);
     let remaining_hive = (remaining_hive_budget_raw as f64) / 1_000.0;
 
-    let token_budget_raw = parse_decimal_to_raw(&cfg.token_budget_str, token_precision).unwrap_or(0);
+    // "0" means no cap (auto-created markets; file markets with "0" have asks disabled at load).
+    // A budget that does not fit the token's precision cannot be applied, so no asks are posted.
+    let token_budget = parse_decimal_to_raw(&cfg.token_budget_str, token_precision);
+    let token_budget_raw = *token_budget.as_ref().unwrap_or(&0);
     let active_tokens_raw = if token_budget_raw > 0 {
         liquid_tokens_raw.min(token_budget_raw)
     } else {
@@ -411,7 +414,7 @@ pub fn build_market_ladder_with_context(
 
     // 4. Build 10-Level Ask Ladder (Red On-Chain Sell Orders)
     let mut ask_rungs = Vec::new();
-    if cfg.post_ask_ladder && active_tokens_raw > 0 {
+    if cfg.post_ask_ladder && active_tokens_raw > 0 && token_budget.is_ok() {
         let mut allocated_tok: u128 = 0;
         for (i, (&off_bps, &w)) in offsets.iter().zip(weights.iter()).enumerate() {
             let ask_price = reservation_price_hive * (1.0 + (off_bps as f64) / 10_000.0);
@@ -1353,5 +1356,78 @@ mod tests {
             / (plan.bid_rungs[0].remaining_tokens_raw as f64 / 1e8);
         assert!(top_bid < 0.00027);
         assert!(top_bid > 0.00024);
+    }
+
+    #[test]
+    fn token_budget_zero_missing_or_unusable_posts_no_asks_for_file_markets() {
+        let st = TokenMarketState {
+            fair_price_hive: 0.01,
+            net_hive_spent_raw: 0,
+            extra_hive_budget_raw: 0,
+            circuit_breaker_until_unix: 0,
+            recent_flows: vec![],
+            hp_vests_samples: vec![],
+        };
+        let entry = |token_budget: &str| MarketFileConfig {
+            symbol: "JIMMY".into(),
+            enabled: true,
+            initial_price_hive: 0.01,
+            hive_budget: "100.000".into(),
+            token_budget: token_budget.into(),
+            ladder_levels: Some(10),
+            min_spread_bps: Some(100),
+            max_range_bps: Some(2000),
+            max_spread_bps: Some(1000),
+            size_curve_power: Some(0.8),
+            inventory_skew_bps: Some(400),
+            reprice_drift_bps: Some(150),
+            circuit_breaker_15m_hive: Some("50.000".into()),
+            max_single_buy_hive: Some("50.000".into()),
+            daily_buy_cap_hive: Some("250.000".into()),
+            post_ask_ladder: true,
+            post_bid_ladder: true,
+            hp_adaptive_floor: false,
+            hp_curation_apr_bps: None,
+            hp_floor_discount_ratio: None,
+            min_price_hive: None,
+            max_price_hive: None,
+        };
+        let resolve = |tb: &str| ResolvedMarketConfig::from_file_entry(&entry(tb), &StrategyDefaults::default());
+        let asks = |cfg: &ResolvedMarketConfig, precision: u8| {
+            build_market_ladder(cfg, &st, precision, 10_000_000, &[0.01, 0.01], 1000)
+                .ask_rungs
+                .iter()
+                .map(|r| r.sell_tokens_raw)
+                .sum::<u128>()
+        };
+
+        // A positive budget caps what the ladder offers.
+        let capped = resolve("2500").unwrap();
+        assert!(capped.post_ask_ladder);
+        let offered = asks(&capped, 3);
+        assert!(offered > 0 && offered <= 2_500_000, "offered {offered}");
+
+        // "0", "0.0" and an omitted value (the serde default, "0") disable asks; bids are unaffected.
+        for tb in ["0", " 0.0 ", ""] {
+            let cfg = resolve(tb).unwrap();
+            assert!(!cfg.post_ask_ladder, "token_budget {tb:?}");
+            assert!(cfg.post_bid_ladder);
+            assert_eq!(asks(&cfg, 3), 0, "token_budget {tb:?}");
+        }
+
+        // A value that is not a decimal amount is a config error, not "no cap".
+        for tb in ["abc", "-5", "1e6", "25,000"] {
+            assert!(resolve(tb).is_err(), "token_budget {tb:?}");
+        }
+
+        // A budget finer than the token's precision cannot be applied: no asks.
+        let fine = resolve("2500.5").unwrap();
+        assert!(asks(&fine, 3) > 0);
+        assert_eq!(asks(&fine, 0), 0);
+
+        // Auto-created markets are built directly with "0" and keep offering their whole balance.
+        let mut auto = capped.clone();
+        auto.token_budget_str = "0".into();
+        assert!(asks(&auto, 3) > 2_500_000);
     }
 }

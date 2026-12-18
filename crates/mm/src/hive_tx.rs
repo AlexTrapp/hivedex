@@ -483,8 +483,9 @@ pub struct SignedHiveTransaction {
 }
 
 /// `broadcast_ops` error returned after the signed transaction was sent to at least one node without a
-/// confirmed result (timeout, transport/HTTP error, RPC error). A node may still have relayed it, so callers
-/// must account the spend as if it happened. Any other `broadcast_ops` error means nothing was sent.
+/// confirmed result (timeout, transport/HTTP error, RPC error). The signed bytes stay valid until their
+/// expiration, so callers must account the spend as if it happened and must not sign a replacement
+/// before `PENDING_SETTLE_SECS` have passed. Any other `broadcast_ops` error means nothing was signed.
 #[derive(Debug)]
 pub struct BroadcastOutcomeUnknown(pub String);
 
@@ -498,7 +499,7 @@ impl std::error::Error for BroadcastOutcomeUnknown {}
 
 /// Minimal failover JSON-RPC client for broadcasting signed Hive L1 transactions
 /// and querying live account transfer history (anti-double-pay verification).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingHiveTransfer {
     pub seq: u64,
     pub tx_id: String,
@@ -527,6 +528,245 @@ fn parse_asset_raw_3(dec: &str) -> Result<u128> {
     }
     let f: u128 = f_str.parse()?;
     Ok(w.saturating_mul(1_000).saturating_add(f))
+}
+
+/// Largest accepted gap between Hive head-block time and the local clock.
+pub const MAX_DGP_CLOCK_SKEW_SECS: u64 = 120;
+/// Lifetime of a signed transaction after the head-block time it was built from.
+const TX_EXPIRATION_SECS: u64 = 60;
+/// Local-clock seconds after a pre-commit marker was written by which a transaction signed for it
+/// has expired on chain: its lifetime, the accepted clock gap in both directions, and 60s between
+/// writing the marker and signing.
+pub const PENDING_SETTLE_SECS: u64 = TX_EXPIRATION_SECS + 2 * MAX_DGP_CLOCK_SKEW_SECS + 60;
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn dgp_time_sane(dgp: &DynamicGlobalProperties, now_unix: u64) -> bool {
+    parse_hive_utc_time(&dgp.time).is_ok_and(|t| t.abs_diff(now_unix) <= MAX_DGP_CLOCK_SKEW_SECS)
+}
+
+/// The higher-head sample of two endpoints' dynamic global properties when they describe the same
+/// chain: heads within 100 blocks, times consistent with the head gap (identical id and time at the
+/// same head), and chain time close to the local clock.
+fn agree_dgp(
+    a: &DynamicGlobalProperties,
+    b: &DynamicGlobalProperties,
+    now_unix: u64,
+) -> Option<DynamicGlobalProperties> {
+    const MAX_HEAD_SPREAD: u64 = 100;
+    const MISSED_BLOCK_SLACK_SECS: u64 = 30;
+    let gap = a.head_block_number.abs_diff(b.head_block_number);
+    if gap > MAX_HEAD_SPREAD {
+        return None;
+    }
+    let time_gap = parse_hive_utc_time(&a.time)
+        .ok()?
+        .abs_diff(parse_hive_utc_time(&b.time).ok()?);
+    let consistent = if gap == 0 {
+        time_gap == 0 && a.head_block_id.trim().eq_ignore_ascii_case(b.head_block_id.trim())
+    } else {
+        time_gap <= gap * 3 + MISSED_BLOCK_SLACK_SECS
+    };
+    let higher = if b.head_block_number >= a.head_block_number { b } else { a };
+    (consistent && dgp_time_sane(higher, now_unix)).then(|| higher.clone())
+}
+
+/// Witness median price (`HBD per 1 HIVE`) from one or two endpoints' answers: every answer must be
+/// usable and, since the feed changes at most hourly, within 1% of the others. Returns the lowest.
+fn agreed_median_feed(feeds: &[Value]) -> Result<f64> {
+    let mut prices = Vec::with_capacity(feeds.len());
+    for feed in feeds {
+        let base_str = feed
+            .get("base")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("median feed missing base"))?;
+        let quote_str = feed
+            .get("quote")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("median feed missing quote"))?;
+        let (base_raw, _) = hivedex_protocol::parse_hive_l1_amount(base_str)
+            .map_err(|e| anyhow!("invalid feed base {base_str}: {e}"))?;
+        let (quote_raw, _) = hivedex_protocol::parse_hive_l1_amount(quote_str)
+            .map_err(|e| anyhow!("invalid feed quote {quote_str}: {e}"))?;
+        if base_raw == 0 || quote_raw == 0 {
+            bail!("zero witness median feed");
+        }
+        let price = (base_raw as f64) / (quote_raw as f64);
+        if !price.is_finite() || price <= 0.0 {
+            bail!("non-finite witness median feed");
+        }
+        prices.push(price);
+    }
+    let lowest = prices.iter().copied().fold(f64::INFINITY, f64::min);
+    let highest = prices.iter().copied().fold(0.0, f64::max);
+    if prices.is_empty() || highest > lowest * 1.01 {
+        bail!("endpoints disagree on the witness median feed");
+    }
+    Ok(lowest)
+}
+
+/// Whether a `broadcast_transaction_synchronous` result reports this exact transaction as included.
+fn broadcast_result_confirms(result: &Value, local_tx_id: &str) -> bool {
+    result.get("id").and_then(|v| v.as_str()) == Some(local_tx_id)
+        && result.get("expired").and_then(|v| v.as_bool()) != Some(true)
+}
+
+/// Transaction id of a transfer `account -> to` carrying one of `memos` in account-history entries.
+fn sent_transfer_in_history(
+    entries: &[(u64, Value)],
+    account: &str,
+    to: &str,
+    memos: &[&str],
+) -> Option<String> {
+    for (_seq, entry) in entries {
+        let Some(op_arr) = entry.get("op").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        if op_arr.len() != 2 || op_arr[0].as_str() != Some("transfer") {
+            continue;
+        }
+        let data = &op_arr[1];
+        if data.get("from").and_then(|v| v.as_str()) == Some(account)
+            && data.get("to").and_then(|v| v.as_str()) == Some(to)
+            && data
+                .get("memo")
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| memos.contains(&m))
+        {
+            let tx_id = entry
+                .get("trx_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("on-chain")
+                .to_string();
+            return Some(tx_id);
+        }
+    }
+    None
+}
+
+/// What account history says about a transfer this account may have sent since a given time.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SentTransfer {
+    /// On chain, with this transaction id.
+    Found(String),
+    /// Not sent: enough endpoints with a current head show complete history since then without it.
+    Absent,
+    Unknown,
+}
+
+/// Whether account-history `entries` start safely before `since_unix`, so that a transfer made at
+/// or after it cannot be older than the window.
+fn history_reaches_back(entries: &[(u64, Value)], since_unix: u64) -> bool {
+    let Some((seq, oldest)) = entries.iter().min_by_key(|(seq, _)| *seq) else {
+        return false;
+    };
+    *seq == 0
+        || oldest
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .and_then(|t| parse_hive_utc_time(t).ok())
+            .is_some_and(|t| t.saturating_add(MAX_DGP_CLOCK_SKEW_SECS) < since_unix)
+}
+
+/// Verdict over the account histories of the endpoints that qualified, of which `want` are needed.
+fn sent_transfer_verdict(
+    answers: &[Vec<(u64, Value)>],
+    want: usize,
+    account: &str,
+    to: &str,
+    memos: &[&str],
+    since_unix: u64,
+) -> SentTransfer {
+    if let Some(tx_id) = answers
+        .iter()
+        .find_map(|entries| sent_transfer_in_history(entries, account, to, memos))
+    {
+        return SentTransfer::Found(tx_id);
+    }
+    if want > 0
+        && answers.len() >= want
+        && answers.iter().all(|entries| history_reaches_back(entries, since_unix))
+    {
+        SentTransfer::Absent
+    } else {
+        SentTransfer::Unknown
+    }
+}
+
+/// Whether an endpoint's head is current and far enough past `since_unix` that a transaction signed
+/// for a marker written then has expired, with room for its block to reach account history.
+fn node_settled(dgp: &DynamicGlobalProperties, since_unix: u64, now_unix: u64) -> bool {
+    dgp_time_sane(dgp, now_unix)
+        && parse_hive_utc_time(&dgp.time)
+            .is_ok_and(|head| head >= since_unix.saturating_add(PENDING_SETTLE_SECS))
+}
+
+/// Incoming native HIVE transfers to `account` in account-history entries (oldest first).
+fn incoming_hive_transfers(entries: &[(u64, Value)], account: &str) -> Vec<IncomingHiveTransfer> {
+    let mut out = Vec::new();
+    for (seq, entry) in entries {
+        let Some(op_arr) = entry.get("op").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        if op_arr.len() != 2 || op_arr[0].as_str() != Some("transfer") {
+            continue;
+        }
+        let data = &op_arr[1];
+        if data.get("to").and_then(|v| v.as_str()) != Some(account) {
+            continue;
+        }
+        let Some(amount_str) = data.get("amount").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(hive_dec) = amount_str.strip_suffix(" HIVE") else {
+            continue;
+        };
+        let Ok(amount_hive_raw) = parse_asset_raw_3(hive_dec) else {
+            continue;
+        };
+        if amount_hive_raw == 0 {
+            continue;
+        }
+        let from = data
+            .get("from")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let memo = data
+            .get("memo")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let tx_id = entry
+            .get("trx_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let op_in_trx = entry.get("op_in_trx").and_then(|v| v.as_u64()).unwrap_or(0);
+        out.push(IncomingHiveTransfer {
+            seq: *seq,
+            tx_id,
+            op_in_trx,
+            from,
+            amount_hive_raw,
+            memo,
+        });
+    }
+    out
+}
+
+/// Entries of `first` that a second endpoint reports identically.
+fn keep_confirmed_transfers(
+    mut first: Vec<IncomingHiveTransfer>,
+    second: &[IncomingHiveTransfer],
+) -> Vec<IncomingHiveTransfer> {
+    first.retain(|t| second.contains(t));
+    first
 }
 
 #[derive(Clone)]
@@ -591,15 +831,52 @@ impl HiveBroadcaster {
         Err(last_err)
     }
 
-    /// Dynamic global properties confirmed by at least 2 agreeing Hive RPC endpoints (within 100
-    /// blocks) when `>= 2` nodes are configured. Returns the higher head block of the agreeing
-    /// pair so a single lagging/lying endpoint cannot trick expiry checks into paying expired ops.
+    /// Answers from two distinct endpoints (one when a single endpoint is configured), for reads
+    /// that gate payments: no single endpoint's answer is acted on alone.
+    async fn call_two<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Vec<T>> {
+        let want = self.nodes.len().min(2);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        });
+        let mut out = Vec::with_capacity(want);
+        let mut last_err = anyhow!("no Hive RPC nodes available");
+        for node in &self.nodes {
+            match self.call_node::<T>(node, &payload).await {
+                Ok(result) => {
+                    out.push(result);
+                    if out.len() == want {
+                        return Ok(out);
+                    }
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err.context(format!(
+            "fewer than {want} Hive RPC endpoint(s) answered `{method}`"
+        )))
+    }
+
+    /// Dynamic global properties confirmed by at least 2 agreeing Hive RPC endpoints (see
+    /// `agree_dgp`) when `>= 2` nodes are configured, with chain time checked against the local
+    /// clock. Returns the higher head block of the agreeing pair so a single lagging/lying endpoint
+    /// cannot trick expiry checks into paying expired ops.
     pub async fn get_dynamic_global_properties(&self) -> Result<DynamicGlobalProperties> {
-        const MAX_HEAD_SPREAD: u64 = 100;
+        let now = now_unix_secs();
         if self.nodes.len() < 2 {
-            return self
+            let dgp: DynamicGlobalProperties = self
                 .call("condenser_api.get_dynamic_global_properties", json!([]))
-                .await;
+                .await?;
+            if !dgp_time_sane(&dgp, now) {
+                bail!("Hive head time {} is not within {MAX_DGP_CLOCK_SKEW_SECS}s of the local clock", dgp.time);
+            }
+            return Ok(dgp);
         }
         let payload = json!({
             "jsonrpc": "2.0",
@@ -612,14 +889,8 @@ impl HiveBroadcaster {
         for node in &self.nodes {
             match self.call_node::<DynamicGlobalProperties>(node, &payload).await {
                 Ok(dgp) if dgp.head_block_number > 0 => {
-                    if let Some(peer) = collected.iter().find(|prev| {
-                        prev.head_block_number.abs_diff(dgp.head_block_number) <= MAX_HEAD_SPREAD
-                    }) {
-                        return Ok(if dgp.head_block_number >= peer.head_block_number {
-                            dgp
-                        } else {
-                            peer.clone()
-                        });
+                    if let Some(agreed) = collected.iter().find_map(|prev| agree_dgp(prev, &dgp, now)) {
+                        return Ok(agreed);
                     }
                     collected.push(dgp);
                 }
@@ -701,186 +972,169 @@ impl HiveBroadcaster {
         )
     }
 
-    /// Fetch live native L1 `(hive_raw, hbd_raw)` liquid balances for `account`.
+    /// Fetch live native L1 `(hive_raw, hbd_raw)` liquid balances for `account`: the lower of two
+    /// endpoints' answers for each asset.
     pub async fn get_account_l1_balances(&self, account: &str) -> Result<(u128, u128)> {
-        let accounts: Vec<Value> = self
-            .call("condenser_api.get_accounts", json!([[account]]))
+        let answers: Vec<Vec<Value>> = self
+            .call_two("condenser_api.get_accounts", json!([[account]]))
             .await?;
-        let Some(acct) = accounts.first() else {
-            bail!("Hive account @{account} not found");
-        };
-        let hive_str = acct
-            .get("balance")
-            .and_then(|v| v.as_str())
-            .unwrap_or("0.000 HIVE");
-        let hbd_str = acct
-            .get("hbd_balance")
-            .and_then(|v| v.as_str())
-            .unwrap_or("0.000 HBD");
-        let (hive_raw, _) = hivedex_protocol::parse_hive_l1_amount(hive_str)
-            .map_err(|e| anyhow!("invalid HIVE balance {hive_str}: {e}"))?;
-        let (hbd_raw, _) = hivedex_protocol::parse_hive_l1_amount(hbd_str)
-            .map_err(|e| anyhow!("invalid HBD balance {hbd_str}: {e}"))?;
-        Ok((hive_raw, hbd_raw))
+        let mut lowest = (u128::MAX, u128::MAX);
+        for accounts in &answers {
+            let Some(acct) = accounts.first() else {
+                bail!("Hive account @{account} not found");
+            };
+            let hive_str = acct
+                .get("balance")
+                .and_then(|v| v.as_str())
+                .unwrap_or("0.000 HIVE");
+            let hbd_str = acct
+                .get("hbd_balance")
+                .and_then(|v| v.as_str())
+                .unwrap_or("0.000 HBD");
+            let (hive_raw, _) = hivedex_protocol::parse_hive_l1_amount(hive_str)
+                .map_err(|e| anyhow!("invalid HIVE balance {hive_str}: {e}"))?;
+            let (hbd_raw, _) = hivedex_protocol::parse_hive_l1_amount(hbd_str)
+                .map_err(|e| anyhow!("invalid HBD balance {hbd_str}: {e}"))?;
+            lowest = (lowest.0.min(hive_raw), lowest.1.min(hbd_raw));
+        }
+        Ok(lowest)
     }
 
-    /// Fetch current Hive L1 Internal Market lowest Ask price (`HBD per 1 HIVE`).
+    /// Fetch current Hive L1 Internal Market lowest Ask price (`HBD per 1 HIVE`): the lower of two
+    /// endpoints' answers, which asks for more HIVE per HBD.
     pub async fn get_l1_lowest_ask_hbd_per_hive(&self) -> Result<f64> {
-        let ticker: Value = self
-            .call("market_history_api.get_ticker", json!({}))
+        let tickers: Vec<Value> = self
+            .call_two("market_history_api.get_ticker", json!({}))
             .await?;
-        let ask_str = ticker
-            .get("lowest_ask")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("ticker missing lowest_ask"))?;
-        let price: f64 = ask_str.parse().context("invalid lowest_ask")?;
-        if !price.is_finite() || price <= 0.0 {
-            bail!("non-positive lowest_ask: {ask_str}");
+        let mut lowest = f64::INFINITY;
+        for ticker in &tickers {
+            let ask_str = ticker
+                .get("lowest_ask")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("ticker missing lowest_ask"))?;
+            let price: f64 = ask_str.parse().context("invalid lowest_ask")?;
+            if !price.is_finite() || price <= 0.0 {
+                bail!("non-positive lowest_ask: {ask_str}");
+            }
+            lowest = lowest.min(price);
         }
-        Ok(price)
+        Ok(lowest)
     }
 
     /// Fetch Hive witness median price feed (`HBD per 1 HIVE`) for internal market sanity checks.
     pub async fn get_l1_median_feed_hbd_per_hive(&self) -> Result<f64> {
-        let feed: Value = self
-            .call("condenser_api.get_current_median_history_price", json!([]))
+        let feeds: Vec<Value> = self
+            .call_two("condenser_api.get_current_median_history_price", json!([]))
             .await?;
-        let base_str = feed
-            .get("base")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("median feed missing base"))?;
-        let quote_str = feed
-            .get("quote")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("median feed missing quote"))?;
-        let (base_raw, _) = hivedex_protocol::parse_hive_l1_amount(base_str)
-            .map_err(|e| anyhow!("invalid feed base {base_str}: {e}"))?;
-        let (quote_raw, _) = hivedex_protocol::parse_hive_l1_amount(quote_str)
-            .map_err(|e| anyhow!("invalid feed quote {quote_str}: {e}"))?;
-        if base_raw == 0 || quote_raw == 0 {
-            bail!("zero witness median feed");
-        }
-        let price = (base_raw as f64) / (quote_raw as f64);
-        if !price.is_finite() || price <= 0.0 {
-            bail!("non-finite witness median feed");
-        }
-        Ok(price)
+        agreed_median_feed(&feeds)
     }
 
-    /// Check live Hive L1 account history for an already-sent transfer with exact `(from, to, memo)`.
-    /// Prevents double-paying an intent even if the bot's local disk was wiped or restored.
+    /// Check live Hive L1 account history for an already-sent transfer `account -> to` carrying one of
+    /// `memos`. Prevents double-paying even if the bot's local disk was wiped or restored: the
+    /// transfer counts as sent when either of two endpoints reports it, and as absent only when two
+    /// endpoints both lack it.
     pub async fn find_sent_transfer_by_memo(
         &self,
         account: &str,
         to: &str,
-        memo: &str,
+        memos: &[&str],
         limit: u32,
     ) -> Result<Option<String>> {
-        let entries: Vec<(u64, Value)> = self
-            .call(
+        let answers: Vec<Vec<(u64, Value)>> = self
+            .call_two(
                 "condenser_api.get_account_history",
                 json!([account, -1, limit]),
             )
             .await?;
-
-        for (_seq, entry) in entries {
-            let Some(op_arr) = entry.get("op").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            if op_arr.len() != 2 || op_arr[0].as_str() != Some("transfer") {
-                continue;
-            }
-            let data = &op_arr[1];
-            if data.get("from").and_then(|v| v.as_str()) == Some(account)
-                && data.get("to").and_then(|v| v.as_str()) == Some(to)
-                && data.get("memo").and_then(|v| v.as_str()) == Some(memo)
-            {
-                let tx_id = entry
-                    .get("trx_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("on-chain")
-                    .to_string();
-                return Ok(Some(tx_id));
-            }
-        }
-        Ok(None)
+        Ok(answers
+            .iter()
+            .find_map(|entries| sent_transfer_in_history(entries, account, to, memos)))
     }
 
-    /// Fetch recent incoming native L1 HIVE transfers to `account` (oldest first).
+    /// Settle a payment left pending at `since_unix`: whether the transfer `account -> to` carrying
+    /// one of `memos` is on chain. Only endpoints whose own head is current and past the settle time
+    /// are asked, two of them when two are configured.
+    pub async fn sent_transfer_since(
+        &self,
+        account: &str,
+        to: &str,
+        memos: &[&str],
+        since_unix: u64,
+    ) -> SentTransfer {
+        let want = self.nodes.len().min(2);
+        let rpc = |method: &str, params: Value| {
+            json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })
+        };
+        let dgp_req = rpc("condenser_api.get_dynamic_global_properties", json!([]));
+        let history_req = rpc("condenser_api.get_account_history", json!([account, -1, 1000]));
+        let mut answers: Vec<Vec<(u64, Value)>> = Vec::with_capacity(want);
+        for node in &self.nodes {
+            if answers.len() == want {
+                break;
+            }
+            let Ok(dgp) = self.call_node::<DynamicGlobalProperties>(node, &dgp_req).await else {
+                continue;
+            };
+            if !node_settled(&dgp, since_unix, now_unix_secs()) {
+                continue;
+            }
+            // Read after the head check, so this history is at least as recent as that head.
+            if let Ok(entries) = self.call_node(node, &history_req).await {
+                answers.push(entries);
+            }
+        }
+        sent_transfer_verdict(&answers, want, account, to, memos, since_unix)
+    }
+
+    /// Fetch recent incoming native L1 HIVE transfers to `account` (oldest first) that two endpoints
+    /// report identically.
     pub async fn list_recent_incoming_hive_transfers(
         &self,
         account: &str,
         limit: u32,
     ) -> Result<Vec<IncomingHiveTransfer>> {
-        let entries: Vec<(u64, Value)> = self
-            .call(
+        let answers: Vec<Vec<(u64, Value)>> = self
+            .call_two(
                 "condenser_api.get_account_history",
                 json!([account, -1, limit]),
             )
             .await?;
-
-        let mut out = Vec::new();
-        for (seq, entry) in entries {
-            let Some(op_arr) = entry.get("op").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            if op_arr.len() != 2 || op_arr[0].as_str() != Some("transfer") {
-                continue;
-            }
-            let data = &op_arr[1];
-            if data.get("to").and_then(|v| v.as_str()) != Some(account) {
-                continue;
-            }
-            let Some(amount_str) = data.get("amount").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let Some(hive_dec) = amount_str.strip_suffix(" HIVE") else {
-                continue;
-            };
-            let Ok(amount_hive_raw) = parse_asset_raw_3(hive_dec) else {
-                continue;
-            };
-            if amount_hive_raw == 0 {
-                continue;
-            }
-            let from = data
-                .get("from")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let memo = data
-                .get("memo")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let tx_id = entry
-                .get("trx_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let op_in_trx = entry.get("op_in_trx").and_then(|v| v.as_u64()).unwrap_or(0);
-            out.push(IncomingHiveTransfer {
-                seq,
-                tx_id,
-                op_in_trx,
-                from,
-                amount_hive_raw,
-                memo,
-            });
+        let mut confirmed = incoming_hive_transfers(&answers[0], account);
+        for entries in &answers[1..] {
+            confirmed = keep_confirmed_transfers(confirmed, &incoming_hive_transfers(entries, account));
         }
-        Ok(out)
+        Ok(confirmed)
     }
 
     /// Build, sign, and synchronously broadcast a Hive L1 transaction containing `operations`.
-    /// Returns the confirmed Hive transaction ID (`id`). A "duplicate transaction" rejection from any node
-    /// counts as success (an earlier node relayed it before failing). Failures after the first send attempt
-    /// return [`BroadcastOutcomeUnknown`].
+    /// See [`Self::broadcast_ops_before`].
     pub async fn broadcast_ops(
         &self,
         operations: &[HiveOperation],
         key: &HivePrivateKey,
     ) -> Result<String> {
+        self.broadcast_ops_before(operations, key, None).await
+    }
+
+    /// Build, sign, and synchronously broadcast a Hive L1 transaction containing `operations`.
+    /// With `max_head_block`, nothing is signed once the agreed Hive head is past that block.
+    /// Returns the Hive transaction ID once a node reports this transaction included; the signed
+    /// transaction is also handed to a second node. A "duplicate transaction" rejection from any
+    /// node counts as success (an earlier node relayed it before failing). Every failure after
+    /// signing returns [`BroadcastOutcomeUnknown`].
+    pub async fn broadcast_ops_before(
+        &self,
+        operations: &[HiveOperation],
+        key: &HivePrivateKey,
+        max_head_block: Option<u64>,
+    ) -> Result<String> {
         let dgp = self.get_dynamic_global_properties().await?;
+        if let Some(max) = max_head_block.filter(|max| dgp.head_block_number > *max) {
+            bail!(
+                "Hive head {} is past block {max}, the latest this transaction may be signed at",
+                dgp.head_block_number
+            );
+        }
         let head_id_bytes = hex::decode(dgp.head_block_id.trim())
             .context("invalid head_block_id hex from Hive node")?;
         if head_id_bytes.len() < 8 {
@@ -894,7 +1148,8 @@ impl HiveBroadcaster {
             head_id_bytes[7],
         ]);
         let head_unix = parse_hive_utc_time(&dgp.time)?;
-        let expiration_unix = u32::try_from(head_unix + 60).context("expiration overflows u32")?;
+        let expiration_unix =
+            u32::try_from(head_unix + TX_EXPIRATION_SECS).context("expiration overflows u32")?;
         let expiration_str = format_hive_utc_time(expiration_unix as u64);
 
         let tx_bytes =
@@ -919,9 +1174,7 @@ impl HiveBroadcaster {
             "params": [signed],
         });
         let mut last_err = String::from("no Hive RPC nodes available");
-        let mut saw_ambiguous = false;
-        let mut saw_rpc_rejection = false;
-        for node in &self.nodes {
+        for (i, node) in self.nodes.iter().enumerate() {
             match self.client.post(node).json(&payload).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     match resp.json::<RpcEnvelope<Value>>().await {
@@ -935,40 +1188,33 @@ impl HiveBroadcaster {
                                     // Already known to the network (e.g. relayed by a node that then timed out).
                                     return Ok(local_tx_id);
                                 }
-                                saw_rpc_rejection = true;
                                 last_err = format!("{node} RPC error: {err}");
-                            } else if let Some(resp) = env.result {
-                                let tx_id = resp
-                                    .get("id")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or(&local_tx_id);
-                                return Ok(tx_id.to_string());
+                            } else if env
+                                .result
+                                .is_some_and(|r| broadcast_result_confirms(&r, &local_tx_id))
+                            {
+                                // Hand the same signed bytes to a second node; a repeat is rejected as a duplicate.
+                                if self.nodes.len() > 1 {
+                                    let next = self.nodes[(i + 1) % self.nodes.len()].clone();
+                                    let (client, payload) = (self.client.clone(), payload.clone());
+                                    tokio::spawn(async move {
+                                        let _ = client.post(next).json(&payload).send().await;
+                                    });
+                                }
+                                return Ok(local_tx_id);
                             } else {
-                                saw_ambiguous = true;
-                                last_err = format!("{node}: empty RPC result");
+                                last_err = format!("{node}: result does not confirm tx {local_tx_id}");
                             }
                         }
-                        Err(e) => {
-                            saw_ambiguous = true;
-                            last_err = format!("{node}: decode error: {e}");
-                        }
+                        Err(e) => last_err = format!("{node}: decode error: {e}"),
                     }
                 }
-                Ok(resp) => {
-                    saw_ambiguous = true;
-                    last_err = format!("{node}: HTTP {}", resp.status());
-                }
-                Err(e) => {
-                    saw_ambiguous = true;
-                    last_err = format!("{node}: request error: {e}");
-                }
+                Ok(resp) => last_err = format!("{node}: HTTP {}", resp.status()),
+                Err(e) => last_err = format!("{node}: request error: {e}"),
             }
         }
-        if saw_rpc_rejection && !saw_ambiguous {
-            // Every contacted node returned an explicit blockchain rejection (e.g. RC, missing authority,
-            // expired tapos) with zero transport ambiguity: the transaction was definitively not accepted.
-            bail!("broadcast definitively rejected: {last_err}");
-        }
+        // The signed bytes left this process and stay valid until their expiration, whatever each
+        // node answered.
         Err(BroadcastOutcomeUnknown(last_err).into())
     }
 }
@@ -1073,5 +1319,204 @@ mod tests {
         // Tampered message must recover a different key
         let wrong = recover_hive_buffer_signer("tampered", &sig_hex).unwrap();
         assert_ne!(wrong, expected_stm);
+    }
+
+    fn dgp(head: u64, id: &str, time: &str) -> DynamicGlobalProperties {
+        DynamicGlobalProperties {
+            head_block_number: head,
+            head_block_id: id.to_string(),
+            time: time.to_string(),
+            total_vesting_fund_hive: String::new(),
+            total_vesting_shares: String::new(),
+        }
+    }
+
+    #[test]
+    fn dgp_agreement_requires_matching_id_time_and_local_clock() {
+        let now = parse_hive_utc_time("2026-12-18T12:00:00").unwrap();
+        let a = dgp(100, "00000064aa", "2026-12-18T12:00:00");
+
+        // Same head: identical id and time agree (id compare ignores case/whitespace).
+        let same = dgp(100, " 00000064AA ", "2026-12-18T12:00:00");
+        assert_eq!(agree_dgp(&a, &same, now).unwrap().head_block_number, 100);
+        // Same head, different id or different time: no agreement.
+        assert!(agree_dgp(&a, &dgp(100, "00000064bb", "2026-12-18T12:00:00"), now).is_none());
+        assert!(agree_dgp(&a, &dgp(100, "00000064aa", "2026-12-18T12:00:03"), now).is_none());
+
+        // Different heads: the higher one is returned when its time is consistent with the gap.
+        let ahead = dgp(102, "00000066cc", "2026-12-18T12:00:06");
+        assert_eq!(agree_dgp(&a, &ahead, now).unwrap().head_block_number, 102);
+        assert_eq!(agree_dgp(&ahead, &a, now).unwrap().head_block_number, 102);
+        // A time that does not fit the head gap is refused in either direction.
+        assert!(agree_dgp(&a, &dgp(101, "00000065cc", "2026-12-18T13:00:03"), now).is_none());
+        assert!(agree_dgp(&a, &dgp(101, "00000065cc", "2026-12-18T11:00:03"), now).is_none());
+        // Head spread above 100 blocks is refused.
+        assert!(agree_dgp(&a, &dgp(201, "000000c9cc", "2026-12-18T12:05:03"), now).is_none());
+        assert!(agree_dgp(&a, &dgp(200, "000000c8cc", "2026-12-18T12:05:00"), now + 300).is_some());
+
+        // An agreeing pair is still refused when chain time is far from the local clock.
+        assert!(agree_dgp(&a, &same, now + MAX_DGP_CLOCK_SKEW_SECS).is_some());
+        assert!(agree_dgp(&a, &same, now + MAX_DGP_CLOCK_SKEW_SECS + 1).is_none());
+        assert!(agree_dgp(&a, &same, now - MAX_DGP_CLOCK_SKEW_SECS - 1).is_none());
+        // Unparsable time never agrees and is never sane on its own.
+        assert!(agree_dgp(&a, &dgp(100, "00000064aa", "soon"), now).is_none());
+        assert!(dgp_time_sane(&a, now));
+        assert!(!dgp_time_sane(&dgp(100, "00000064aa", "soon"), now));
+        assert!(!dgp_time_sane(&a, now + 3_600));
+    }
+
+    #[test]
+    fn broadcast_result_confirms_only_this_unexpired_transaction() {
+        let id = "aabbccddeeff00112233445566778899aabbccdd";
+        assert!(broadcast_result_confirms(&json!({"id": id, "block_num": 7, "expired": false}), id));
+        assert!(broadcast_result_confirms(&json!({"id": id}), id));
+        assert!(!broadcast_result_confirms(&json!({"id": id, "expired": true}), id));
+        assert!(!broadcast_result_confirms(&json!({"id": "00".repeat(20)}), id));
+        assert!(!broadcast_result_confirms(&json!({}), id));
+        assert!(!broadcast_result_confirms(&json!(null), id));
+    }
+
+    fn history_transfer(seq: u64, from: &str, to: &str, amount: &str, memo: &str, trx: &str) -> (u64, Value) {
+        (
+            seq,
+            json!({
+                "trx_id": trx,
+                "op_in_trx": 0,
+                "op": ["transfer", {"from": from, "to": to, "amount": amount, "memo": memo}],
+            }),
+        )
+    }
+
+    #[test]
+    fn sent_transfer_lookup_matches_any_listed_memo_for_exact_counterparties() {
+        let entries = vec![
+            history_transfer(1, "mm", "bob", "1.000 HIVE", "hivedex:refund:fill:7:ev:42", "t1"),
+            history_transfer(2, "mm", "carol", "1.000 HIVE", "hivedex:fill_intent:9", "t2"),
+            (3, json!({"trx_id": "t3", "op": ["custom_json", {"id": "hivedex"}]})),
+        ];
+        let memos = ["hivedex:refund:fill:7:tx:abc:0", "hivedex:refund:fill:7:ev:42"];
+        assert_eq!(sent_transfer_in_history(&entries, "mm", "bob", &memos), Some("t1".to_string()));
+        // Wrong recipient, wrong sender or an unlisted memo never match.
+        assert_eq!(sent_transfer_in_history(&entries, "mm", "carol", &memos), None);
+        assert_eq!(sent_transfer_in_history(&entries, "bob", "bob", &memos), None);
+        assert_eq!(sent_transfer_in_history(&entries, "mm", "bob", &["hivedex:fill_intent:9"]), None);
+        assert_eq!(sent_transfer_in_history(&entries, "mm", "bob", &[]), None);
+    }
+
+    #[test]
+    fn incoming_transfers_keep_only_entries_both_endpoints_report() {
+        let both = history_transfer(5, "alice", "mm", "2.000 HIVE", "mm:fund:PIZZA", "t5");
+        let only_first = history_transfer(6, "mm", "mm", "1000000.000 HIVE", "mm:fund:EVIL", "t6");
+        let altered = history_transfer(5, "alice", "mm", "2000.000 HIVE", "mm:fund:PIZZA", "t5");
+
+        let first = incoming_hive_transfers(&[both.clone(), only_first.clone()], "mm");
+        assert_eq!(first.len(), 2);
+        let agreed = keep_confirmed_transfers(first.clone(), &incoming_hive_transfers(std::slice::from_ref(&both), "mm"));
+        assert_eq!(agreed.len(), 1);
+        assert_eq!(agreed[0].tx_id, "t5");
+        assert_eq!(agreed[0].amount_hive_raw, 2_000);
+        // The same tx with a different amount on the second endpoint is not confirmed.
+        assert!(keep_confirmed_transfers(first, &incoming_hive_transfers(&[altered], "mm")).is_empty());
+    }
+
+    fn history_at(seq: u64, time: &str, to: &str, memo: &str, trx: &str) -> (u64, Value) {
+        (
+            seq,
+            json!({
+                "trx_id": trx,
+                "timestamp": time,
+                "op": ["transfer", {"from": "mm", "to": to, "amount": "1.000 HIVE", "memo": memo}],
+            }),
+        )
+    }
+
+    #[test]
+    fn history_reaches_back_only_with_an_entry_safely_older_than_the_marker() {
+        let since = parse_hive_utc_time("2026-12-18T12:00:00").unwrap();
+        let at = |seq, time| history_at(seq, time, "x", "m", "t");
+
+        // Oldest entry older than the marker by more than the accepted clock gap.
+        assert!(history_reaches_back(&[at(40, "2026-12-18T11:57:59"), at(41, "2026-12-18T12:05:00")], since));
+        // Order of the entries does not matter: the lowest sequence number is the oldest.
+        assert!(history_reaches_back(&[at(41, "2026-12-18T12:05:00"), at(40, "2026-12-18T11:57:59")], since));
+        // The account's first operation is in the window: nothing older exists.
+        assert!(history_reaches_back(&[at(0, "2026-12-18T12:03:00")], since));
+
+        // Oldest entry inside the clock gap, at, or after the marker: the window may have missed it.
+        assert!(!history_reaches_back(&[at(40, "2026-12-18T11:58:00"), at(41, "2026-12-18T12:05:00")], since));
+        assert!(!history_reaches_back(&[at(40, "2026-12-18T12:00:00")], since));
+        assert!(!history_reaches_back(&[at(40, "2026-12-18T12:04:00")], since));
+        // No entries, or an oldest entry without a usable timestamp.
+        assert!(!history_reaches_back(&[], since));
+        assert!(!history_reaches_back(&[(40, json!({"op": ["transfer", {}]}))], since));
+        assert!(!history_reaches_back(&[at(40, "yesterday")], since));
+    }
+
+    #[test]
+    fn sent_transfer_is_absent_only_when_enough_complete_histories_all_lack_it() {
+        let since = parse_hive_utc_time("2026-12-18T12:00:00").unwrap();
+        let memo = "hivedex:fill_intent:9";
+        let old = || history_at(40, "2026-12-18T11:00:00", "x", "other", "t0");
+        let paid = || history_at(41, "2026-12-18T12:00:30", "bob", memo, "t1");
+        let recent_only = || history_at(41, "2026-12-18T12:00:10", "x", "other", "t2");
+        let verdict = |answers: &[Vec<(u64, Value)>], want: usize| {
+            sent_transfer_verdict(answers, want, "mm", "bob", &[memo], since)
+        };
+
+        // Any history that shows the transfer settles it, whatever the others say.
+        assert_eq!(verdict(&[vec![old()], vec![old(), paid()]], 2), SentTransfer::Found("t1".into()));
+        assert_eq!(verdict(&[vec![paid()]], 2), SentTransfer::Found("t1".into()));
+        assert_eq!(verdict(&[vec![paid()], vec![recent_only()]], 2), SentTransfer::Found("t1".into()));
+
+        // Absent: the required number of histories, each reaching back past the marker, all lack it.
+        assert_eq!(verdict(&[vec![old()], vec![old(), recent_only()]], 2), SentTransfer::Absent);
+        assert_eq!(verdict(&[vec![old()]], 1), SentTransfer::Absent);
+
+        // Too few histories, or one whose window starts after the marker: not known.
+        assert_eq!(verdict(&[vec![old()]], 2), SentTransfer::Unknown);
+        assert_eq!(verdict(&[vec![old()], vec![recent_only()]], 2), SentTransfer::Unknown);
+        assert_eq!(verdict(&[vec![old()], vec![]], 2), SentTransfer::Unknown);
+        assert_eq!(verdict(&[], 1), SentTransfer::Unknown);
+        assert_eq!(verdict(&[], 0), SentTransfer::Unknown);
+        // A transfer to someone else or with another memo is not this transfer.
+        let elsewhere = history_at(41, "2026-12-18T12:00:30", "carol", memo, "t3");
+        assert_eq!(verdict(&[vec![old(), elsewhere.clone()], vec![old(), elsewhere]], 2), SentTransfer::Absent);
+    }
+
+    #[test]
+    fn node_counts_as_settled_only_with_a_current_head_past_the_settle_time() {
+        let since = parse_hive_utc_time("2026-12-18T12:00:00").unwrap();
+        let head_at = |secs_after: u64| dgp(100, "00000064aa", &format_hive_utc_time(since + secs_after));
+
+        let settle = PENDING_SETTLE_SECS;
+        assert!(node_settled(&head_at(settle), since, since + settle));
+        assert!(node_settled(&head_at(settle + 30), since, since + settle));
+        // Head time before the settle time, even when the local clock is past it.
+        assert!(!node_settled(&head_at(settle - 1), since, since + settle + 60));
+        // Head time far from the local clock in either direction.
+        assert!(!node_settled(&head_at(settle), since, since + settle + MAX_DGP_CLOCK_SKEW_SECS + 1));
+        assert!(!node_settled(&head_at(settle + 1_000), since, since + settle));
+        // Unusable head time.
+        assert!(!node_settled(&dgp(100, "00000064aa", "soon"), since, since + settle));
+    }
+
+    #[test]
+    fn median_feed_needs_every_answer_valid_and_within_one_percent() {
+        let feed = |base: &str, quote: &str| json!({ "base": base, "quote": quote });
+        let one = [feed("0.250 HBD", "1.000 HIVE")];
+        assert!((agreed_median_feed(&one).unwrap() - 0.25).abs() < 1e-12);
+
+        // Two answers within 1%: the lower one is used.
+        let close = [feed("0.250 HBD", "1.000 HIVE"), feed("0.252 HBD", "1.000 HIVE")];
+        assert!((agreed_median_feed(&close).unwrap() - 0.25).abs() < 1e-12);
+        let close_rev = [feed("0.252 HBD", "1.000 HIVE"), feed("0.250 HBD", "1.000 HIVE")];
+        assert!((agreed_median_feed(&close_rev).unwrap() - 0.25).abs() < 1e-12);
+
+        // More than 1% apart, or any answer unusable: no price.
+        assert!(agreed_median_feed(&[feed("0.250 HBD", "1.000 HIVE"), feed("0.260 HBD", "1.000 HIVE")]).is_err());
+        assert!(agreed_median_feed(&[feed("0.250 HBD", "1.000 HIVE"), feed("0.000 HBD", "1.000 HIVE")]).is_err());
+        assert!(agreed_median_feed(&[feed("0.250 HBD", "1.000 HIVE"), feed("0.250 HBD", "0.000 HIVE")]).is_err());
+        assert!(agreed_median_feed(&[feed("0.250 HBD", "1.000 HIVE"), json!({ "base": "0.250 HBD" })]).is_err());
+        assert!(agreed_median_feed(&[]).is_err());
     }
 }
