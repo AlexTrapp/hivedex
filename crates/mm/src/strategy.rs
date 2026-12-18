@@ -837,7 +837,7 @@ pub fn quote_combined_bids(
                 .to_string(),
             price_hive,
             spread_bps: effective_spread_bps,
-            ttl_blocks: 20,
+            ttl_blocks: 60,
             source: source.to_string(),
         },
         custom_consumptions,
@@ -1015,6 +1015,7 @@ mod tests {
             .expect("ladder covers 1500 TOK");
         assert!(m.used_strategy_ladder);
         assert_eq!(m.quote.source, "ladder_mm");
+        assert_eq!(m.quote.ttl_blocks, 60);
         let out: u128 = m.quote.hive_out_raw.parse().unwrap();
         assert!(out > 13_000 && out < 15_000); // ~14.x HIVE after rung spreads
     }

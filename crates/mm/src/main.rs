@@ -50,7 +50,7 @@ use crate::strategy::{
     build_payout_transfer_payloads, compute_hp_adaptive_fair_price_with_vests,
     compute_twap_buyback_split, compute_twap_slice_hive_raw, limit_bid_unit_price_hive,
     parse_decimal_to_raw, quote_combined_bids, rolling_sell_flow_hive, BidBookMatch, LadderPlan,
-    STRATEGY_BID_ID_BASE,
+    TargetAskRung, STRATEGY_BID_ID_BASE,
 };
 
 const MAX_HEALTH_PROBE_BYTES: usize = 4 * 1024;
@@ -755,25 +755,108 @@ async fn compute_best_bid_match(
     ))
 }
 
+/// Enforce the same risk caps on `/quote` that `poll_once` enforces before filling an intent.
+/// Returns `Some(reason)` when the quote would be unfillable and `/quote` must return HTTP 400.
+#[allow(clippy::too_many_arguments)]
+fn check_quote_risk_caps(
+    token: &str,
+    quoted_hive_raw: u128,
+    used_strategy_ladder: bool,
+    global_daily_spent_raw: u128,
+    global_daily_cap_raw: u128,
+    token_daily_spent_raw: u128,
+    token_daily_cap_raw: u128,
+    token_net_spent_raw: u128,
+    token_hive_budget_raw: u128,
+    circuit_breaker_active: bool,
+) -> Option<String> {
+    if global_daily_cap_raw > 0
+        && global_daily_spent_raw.saturating_add(quoted_hive_raw) > global_daily_cap_raw
+    {
+        return Some(format!(
+            "Global daily HIVE buy cap reached (spent {} / cap {}, quote {})",
+            format_hive_l1(global_daily_spent_raw),
+            format_hive_l1(global_daily_cap_raw),
+            format_hive_l1(quoted_hive_raw),
+        ));
+    }
+    if used_strategy_ladder {
+        if circuit_breaker_active {
+            return Some(format!(
+                "Circuit breaker active for {token}; buys paused"
+            ));
+        }
+        if token_hive_budget_raw > 0
+            && token_net_spent_raw.saturating_add(quoted_hive_raw) > token_hive_budget_raw
+        {
+            return Some(format!(
+                "Per-token HIVE budget exhausted for {token} (remaining {}, quote {})",
+                format_hive_l1(token_hive_budget_raw.saturating_sub(token_net_spent_raw)),
+                format_hive_l1(quoted_hive_raw),
+            ));
+        }
+        if token_daily_cap_raw > 0
+            && token_daily_spent_raw.saturating_add(quoted_hive_raw) > token_daily_cap_raw
+        {
+            return Some(format!(
+                "Daily HIVE buy cap reached for {token} (spent {} / cap {}, quote {})",
+                format_hive_l1(token_daily_spent_raw),
+                format_hive_l1(token_daily_cap_raw),
+                format_hive_l1(quoted_hive_raw),
+            ));
+        }
+    }
+    None
+}
+
 async fn health_handler(State(st): State<Arc<SharedState>>) -> Response {
+    let today = now_utc_date();
+    let global_daily_spent_raw = st.ledger.daily_spent_hive(&today).unwrap_or(0);
+    let global_daily_remaining = if st.global_daily_cap_hive_raw > 0 {
+        format_hive_l1(
+            st.global_daily_cap_hive_raw
+                .saturating_sub(global_daily_spent_raw),
+        )
+    } else {
+        "unlimited".to_string()
+    };
+
     let ladders = st.live_ladders.read().await;
     let markets_cfg = st.markets.read().await;
     let markets_summary: BTreeMap<String, serde_json::Value> = ladders
         .iter()
         .map(|(sym, plan)| {
-            let (budget_raw, extra_raw, remaining_raw) = markets_cfg
-                .get(sym)
-                .map(|cfg| {
-                    let ts = st
-                        .ledger
-                        .load_or_init_token_state(sym, cfg.initial_price_hive)
-                        .ok();
-                    let extra = ts.as_ref().map(|s| s.extra_hive_budget_raw).unwrap_or(0);
-                    let spent = ts.as_ref().map(|s| s.net_hive_spent_raw).unwrap_or(0);
-                    let total = cfg.hive_budget_raw.saturating_add(extra);
-                    (total, extra, total.saturating_sub(spent))
-                })
-                .unwrap_or((0, 0, 0));
+            let (budget_raw, extra_raw, remaining_raw, tok_daily_cap_raw, tok_daily_spent_raw) =
+                markets_cfg
+                    .get(sym)
+                    .map(|cfg| {
+                        let ts = st
+                            .ledger
+                            .load_or_init_token_state(sym, cfg.initial_price_hive)
+                            .ok();
+                        let eff = ts
+                            .as_ref()
+                            .map(|s| effective_market_config(cfg, s))
+                            .unwrap_or_else(|| cfg.clone());
+                        let extra = ts.as_ref().map(|s| s.extra_hive_budget_raw).unwrap_or(0);
+                        let spent = ts.as_ref().map(|s| s.net_hive_spent_raw).unwrap_or(0);
+                        let total = eff.hive_budget_raw;
+                        let tok_daily_spent =
+                            st.ledger.token_daily_spent_hive(sym, &today).unwrap_or(0);
+                        (
+                            total,
+                            extra,
+                            total.saturating_sub(spent),
+                            eff.daily_buy_cap_hive_raw,
+                            tok_daily_spent,
+                        )
+                    })
+                    .unwrap_or((0, 0, 0, 0, 0));
+            let tok_daily_remaining = if tok_daily_cap_raw > 0 {
+                format_hive_l1(tok_daily_cap_raw.saturating_sub(tok_daily_spent_raw))
+            } else {
+                "unlimited".to_string()
+            };
             (
                 sym.clone(),
                 json!({
@@ -790,6 +873,9 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Response {
                     "hive_budget_hive": format_hive_l1(budget_raw),
                     "extra_funded_hive": format_hive_l1(extra_raw),
                     "remaining_hive_budget_hive": format_hive_l1(remaining_raw),
+                    "daily_buy_cap_hive": format_hive_l1(tok_daily_cap_raw),
+                    "daily_spent_hive": format_hive_l1(tok_daily_spent_raw),
+                    "daily_remaining_hive": tok_daily_remaining,
                 }),
             )
         })
@@ -815,8 +901,12 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Response {
         "ok": true,
         "engine": "hivedex-mm-rust-v2",
         "account": st.account,
+        "utc_date": today,
         "poll_age_secs": poll_age_secs,
         "curve_enabled": st.curve_enabled,
+        "daily_buy_cap_hive": format_hive_l1(st.global_daily_cap_hive_raw),
+        "daily_spent_hive": format_hive_l1(global_daily_spent_raw),
+        "daily_remaining_hive": global_daily_remaining,
         "buyback": st.buyback.as_ref().map(|b| json!({
             "token": b.token,
             "interval_secs": b.interval_secs,
@@ -864,13 +954,103 @@ async fn quote_handler(
             .into_response();
     };
 
+    let today = now_utc_date();
+    let now = now_unix_secs();
+    let global_daily_spent_raw = match st.ledger.daily_spent_hive(&today) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(token = %tok, error = %e, "quote daily spend read error");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "quote unavailable" })),
+            )
+                .into_response();
+        }
+    };
+    let mcfg_opt = st.markets.read().await.get(&tok).cloned();
+    let (tok_daily_spent_raw, tok_daily_cap_raw, tok_net_spent_raw, tok_hive_budget_raw, cb_active) =
+        if let Some(ref base_mcfg) = mcfg_opt {
+            let tok_st = st
+                .ledger
+                .load_or_init_token_state(&tok, base_mcfg.initial_price_hive)
+                .ok();
+            let eff = tok_st
+                .as_ref()
+                .map(|s| effective_market_config(base_mcfg, s))
+                .unwrap_or_else(|| base_mcfg.clone());
+            let tok_daily = st.ledger.token_daily_spent_hive(&tok, &today).unwrap_or(0);
+            let plan_cb = st
+                .live_ladders
+                .read()
+                .await
+                .get(&tok)
+                .map(|p| p.circuit_breaker_active)
+                .unwrap_or(false);
+            let persisted_cb = tok_st
+                .as_ref()
+                .map(|s| s.circuit_breaker_until_unix > now)
+                .unwrap_or(false);
+            let net_spent = tok_st.as_ref().map(|s| s.net_hive_spent_raw).unwrap_or(0);
+            (
+                tok_daily,
+                eff.daily_buy_cap_hive_raw,
+                net_spent,
+                eff.hive_budget_raw,
+                plan_cb || persisted_cb,
+            )
+        } else {
+            (0, 0, 0, 0, false)
+        };
+
     match compute_best_bid_match(&st, &tok, sell_amount_raw).await {
-        Ok(Some(m)) => Json(json!({ "ok": true, "quote": m.quote })).into_response(),
-        Ok(None) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Amount out of solver bid depth or risk caps" })),
-        )
-            .into_response(),
+        Ok(Some(m)) => {
+            let quoted_hive_raw: u128 = m.quote.hive_out_raw.parse().unwrap_or(0);
+            if let Some(reason) = check_quote_risk_caps(
+                &tok,
+                quoted_hive_raw,
+                m.used_strategy_ladder,
+                global_daily_spent_raw,
+                st.global_daily_cap_hive_raw,
+                tok_daily_spent_raw,
+                tok_daily_cap_raw,
+                tok_net_spent_raw,
+                tok_hive_budget_raw,
+                cb_active,
+            ) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": reason })),
+                )
+                    .into_response();
+            }
+            Json(json!({ "ok": true, "quote": m.quote })).into_response()
+        }
+        Ok(None) => {
+            let err_msg = if st.global_daily_cap_hive_raw > 0
+                && global_daily_spent_raw >= st.global_daily_cap_hive_raw
+            {
+                format!(
+                    "Global daily HIVE buy cap reached (spent {} / cap {})",
+                    format_hive_l1(global_daily_spent_raw),
+                    format_hive_l1(st.global_daily_cap_hive_raw),
+                )
+            } else if cb_active {
+                format!("Circuit breaker active for {tok}; buys paused")
+            } else if tok_daily_cap_raw > 0 && tok_daily_spent_raw >= tok_daily_cap_raw {
+                format!(
+                    "Daily HIVE buy cap reached for {tok} (spent {} / cap {})",
+                    format_hive_l1(tok_daily_spent_raw),
+                    format_hive_l1(tok_daily_cap_raw),
+                )
+            } else {
+                "Amount out of solver bid depth or risk caps".to_string()
+            };
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err_msg })),
+            )
+                .into_response()
+        }
         Err(e) => {
             warn!(token = %tok, error = %e, "quote error");
             (
@@ -2038,12 +2218,36 @@ async fn read_bounded_json<T: DeserializeOwned>(
     serde_json::from_slice(&buf).ok()
 }
 
+/// Select missing ask rungs that fit within the operator's current liquid token balance so
+/// `reconcile_ask_ladder` never broadcasts guaranteed-to-fail `order.create` ops every 20 blocks.
+fn select_affordable_missing_rungs<'a>(
+    missing_rungs: &[&'a TargetAskRung],
+    liquid_tokens_raw: u128,
+    max_ops: usize,
+) -> Vec<&'a TargetAskRung> {
+    let mut remaining = liquid_tokens_raw;
+    let mut selected = Vec::new();
+    for &rung in missing_rungs {
+        if selected.len() >= max_ops {
+            break;
+        }
+        if rung.sell_tokens_raw == 0 || rung.sell_tokens_raw > remaining {
+            continue;
+        }
+        remaining = remaining.saturating_sub(rung.sell_tokens_raw);
+        selected.push(rung);
+    }
+    selected
+}
+
 /// Reconcile live on-chain sell orders against target 10-level Ask Ladder using smart drift-threshold repricing.
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_ask_ladder(
     st: &Arc<SharedState>,
     cfg: &ResolvedMarketConfig,
     plan: &LadderPlan,
     token_precision: u8,
+    liquid_tokens_raw: u128,
     synced_block: u64,
     head_block: u64,
     my_open_orders: &[OrderRecord],
@@ -2134,9 +2338,11 @@ async fn reconcile_ask_ladder(
         return Ok(());
     }
 
-    // Post missing ask rungs (up to 5 per tx to stay within Hive L1's 5 custom_json ops/block limit)
+    // Post missing ask rungs that fit within liquid balance (up to 5 per tx for Hive L1's block limit)
+    let affordable_rungs =
+        select_affordable_missing_rungs(&missing_rungs, liquid_tokens_raw, MAX_OPS_PER_DIST_TX);
     let mut create_ops: Vec<HiveOperation> = Vec::new();
-    for rung in missing_rungs.iter().take(MAX_OPS_PER_DIST_TX) {
+    for rung in affordable_rungs {
         let payload = json!({
             "op": "order.create",
             "token": cfg.symbol,
@@ -3606,6 +3812,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 &eff_cfg,
                 &plan,
                 prec,
+                liquid_raw,
                 status.synced_block,
                 head_block,
                 &my_orders,
@@ -3743,7 +3950,14 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
         if st.global_daily_cap_hive_raw > 0
             && spent_global.saturating_add(intent.min_hive) > st.global_daily_cap_hive_raw
         {
-            warn!(intent_id = intent.intent_id, "global daily HIVE cap reached");
+            warn!(
+                intent_id = intent.intent_id,
+                token = %intent.token,
+                spent_global = %format_hive_l1(spent_global),
+                cap = %format_hive_l1(st.global_daily_cap_hive_raw),
+                intent_min_hive = %format_hive_l1(intent.min_hive),
+                "global daily HIVE cap reached"
+            );
             continue;
         }
 
@@ -3777,7 +3991,14 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 if mcfg.daily_buy_cap_hive_raw > 0
                     && tok_daily.saturating_add(intent.min_hive) > mcfg.daily_buy_cap_hive_raw
                 {
-                    warn!(intent_id = intent.intent_id, token = %intent.token, "per-token daily cap reached");
+                    warn!(
+                        intent_id = intent.intent_id,
+                        token = %intent.token,
+                        spent_token = %format_hive_l1(tok_daily),
+                        cap = %format_hive_l1(mcfg.daily_buy_cap_hive_raw),
+                        intent_min_hive = %format_hive_l1(intent.min_hive),
+                        "per-token daily cap reached"
+                    );
                     continue;
                 }
             }
@@ -4679,5 +4900,91 @@ mod tests {
             compute_sweep_intent_expiry_block(112_637_055, 112_637_034, 120),
             112_637_055 + 80
         );
+    }
+
+    #[test]
+    fn quote_risk_caps_reject_daily_caps_budget_and_circuit_breaker() {
+        // Fits inside all caps -> allowed.
+        assert_eq!(
+            check_quote_risk_caps(
+                "SCRAP", 8_906, true, 200_000, 250_000, 50_000, 150_000, 10_000, 1_050_000, false
+            ),
+            None
+        );
+
+        // Global daily cap exceeded -> rejected even for custom limit bids.
+        let global_err = check_quote_risk_caps(
+            "SCRAP", 8_906, false, 242_000, 250_000, 50_000, 150_000, 10_000, 1_050_000, false,
+        )
+        .expect("should reject on global daily cap");
+        assert!(global_err.contains("Global daily HIVE buy cap reached"));
+
+        // Global cap disabled (0) -> unlimited.
+        assert_eq!(
+            check_quote_risk_caps(
+                "SCRAP", 8_906, true, 999_000, 0, 50_000, 0, 10_000, 1_050_000, false
+            ),
+            None
+        );
+
+        // Strategy ladder rejects on circuit breaker, per-token budget, and per-token daily cap.
+        let cb_err = check_quote_risk_caps(
+            "SCRAP", 8_906, true, 0, 250_000, 0, 150_000, 0, 1_050_000, true,
+        )
+        .expect("should reject on circuit breaker");
+        assert!(cb_err.contains("Circuit breaker active"));
+
+        let budget_err = check_quote_risk_caps(
+            "SCRAP", 8_906, true, 0, 250_000, 0, 150_000, 1_045_000, 1_050_000, false,
+        )
+        .expect("should reject on per-token budget");
+        assert!(budget_err.contains("Per-token HIVE budget exhausted"));
+
+        let tok_daily_err = check_quote_risk_caps(
+            "SCRAP", 8_906, true, 50_000, 250_000, 145_000, 150_000, 0, 1_050_000, false,
+        )
+        .expect("should reject on per-token daily cap");
+        assert!(tok_daily_err.contains("Daily HIVE buy cap reached for SCRAP"));
+
+        // Custom-only bid bypasses strategy-only gates when global cap has room.
+        assert_eq!(
+            check_quote_risk_caps(
+                "SCRAP", 8_906, false, 50_000, 250_000, 145_000, 150_000, 1_045_000, 1_050_000,
+                true
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn select_affordable_missing_rungs_never_exceeds_liquid_or_max_ops() {
+        let r = |level: usize, sell_tokens_raw: u128| crate::strategy::TargetAskRung {
+            level,
+            offset_bps: 100,
+            price_hive: 0.01,
+            sell_tokens_raw,
+            want_hive_raw: 100,
+        };
+        let r0 = r(0, 100);
+        let r1 = r(1, 300);
+        let r2 = r(2, 150);
+        let r3 = r(3, 50);
+        let r4 = r(4, 25);
+        let r5 = r(5, 10);
+        let missing = vec![&r0, &r1, &r2, &r3, &r4, &r5];
+
+        // 280 liquid: picks r0 (100), skips r1 (300 > 180), picks r2 (150), skips r3 (50 > 30), picks r4 (25) -> 275 total.
+        let picked: Vec<usize> = select_affordable_missing_rungs(&missing, 280, 5)
+            .into_iter()
+            .map(|x| x.level)
+            .collect();
+        assert_eq!(picked, vec![0, 2, 4]);
+
+        // Plenty of liquid, capped at max_ops = 5.
+        let capped = select_affordable_missing_rungs(&missing, 10_000, 5);
+        assert_eq!(capped.len(), 5);
+
+        // Insufficient for every rung -> empty (zero wasted order.create broadcasts).
+        assert!(select_affordable_missing_rungs(&missing, 9, 5).is_empty());
     }
 }
