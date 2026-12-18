@@ -149,6 +149,10 @@ if deploy_stack && all_healthy; then
     status "deployed $tag (hivedexd only; bots untouched — run with --include-bots after reviewing)"
   fi
   rm -rf "$src"
+  # Reclaim old BuildKit layers after a clean deploy while keeping ~3 GB of warm Rust cache.
+  docker builder prune --reserved-space 3gb -f >/dev/null 2>&1 \
+    || docker builder prune --keep-storage 3gb -f >/dev/null 2>&1 \
+    || true
   exit 0
 fi
 

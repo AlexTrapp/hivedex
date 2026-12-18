@@ -274,6 +274,11 @@ async fn main() -> Result<()> {
             history_days: cli.history_days,
         },
     )?);
+    match engine.compact() {
+        Ok(true) => info!(db_path = %db_path.display(), "compacted hivedex.redb on startup"),
+        Ok(false) => {}
+        Err(e) => warn!(error = %e, "startup redb compaction skipped"),
+    }
     let chain_lib = Arc::new(AtomicU64::new(engine.synced_block()?));
 
     let st_init = engine.status()?;
@@ -305,11 +310,16 @@ async fn main() -> Result<()> {
         /// behind an already-confirmed LIB (LIB is irreversible, so re-polling it on every
         /// 50-block catch-up batch wastes 50% of Hive RPC calls and triggers public 429s).
         const CATCHUP_DGP_REFRESH: Duration = Duration::from_secs(30);
+        /// Compact `hivedex.redb` once every 24h while caught up to reclaim redb CoW freelist
+        /// and pruned-history pages on disk.
+        const COMPACT_INTERVAL: Duration = Duration::from_secs(86_400);
+        const COMPACT_RETRY_BACKOFF: Duration = Duration::from_secs(600);
         let mut logged_block: u64 = 0;
         let mut batch_size = max_batch;
         let mut first_batch = true;
         let mut cached_lib: u64 = 0;
         let mut last_dgp_at: Option<Instant> = None;
+        let mut next_compact_at = Instant::now() + COMPACT_INTERVAL;
         loop {
             if *shutdown_rx.borrow() {
                 break;
@@ -459,6 +469,25 @@ async fn main() -> Result<()> {
                         }
                     } else {
                         sync_state.record_success();
+                        if Instant::now() >= next_compact_at {
+                            let engine_ref = Arc::clone(&sync_engine);
+                            match tokio::task::spawn_blocking(move || engine_ref.compact()).await {
+                                Ok(Ok(compacted)) => {
+                                    next_compact_at = Instant::now() + COMPACT_INTERVAL;
+                                    if compacted {
+                                        info!("compacted hivedex.redb (daily maintenance)");
+                                    }
+                                }
+                                Ok(Err(e)) => {
+                                    next_compact_at = Instant::now() + COMPACT_RETRY_BACKOFF;
+                                    warn!(error = %e, "daily redb compaction deferred (active read transaction); retrying in 10m");
+                                }
+                                Err(e) => {
+                                    next_compact_at = Instant::now() + COMPACT_RETRY_BACKOFF;
+                                    error!(error = %e, "daily redb compaction task join error");
+                                }
+                            }
+                        }
                     }
                 }
                 Err(e) => {
