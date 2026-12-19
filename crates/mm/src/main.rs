@@ -11,8 +11,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -34,7 +35,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::RwLock;
+use tower::limit::ConcurrencyLimitLayer;
 use tower_http::cors::{Any, CorsLayer};
+use tower_http::timeout::TimeoutLayer;
 use tracing::{error, info, warn};
 
 use crate::config::{
@@ -58,6 +61,15 @@ use crate::strategy::{
 
 const MAX_HEALTH_PROBE_BYTES: usize = 4 * 1024;
 const MAX_POINTS_RESP_BYTES: usize = 64 * 1024;
+/// Minimum blocks remaining before `claim.expires_block` required to sign a buyback L1 fill.
+/// Strictly larger than `TX_EXPIRATION_SECS / 3` (20 blocks) so a signed transfer cannot land
+/// on Hive L1 after the claim window closes.
+const BUYBACK_FILL_EXPIRY_MARGIN_BLOCKS: u64 = 25;
+/// Maximum HTTP request body accepted by `hivedex-mm` public endpoints (16 KiB).
+const MAX_MM_HTTP_BODY_BYTES: usize = 16 * 1024;
+/// Per-IP HTTP request rate limit on `hivedex-mm` public endpoints (requests per second).
+const MM_HTTP_RATE_LIMIT_RPS: u32 = 30;
+const MM_HTTP_RATE_TABLE_CAP: usize = 4_096;
 /// Hive L1 consensus caps every account at 5 `custom_json` operations per block (`HIVE_CUSTOM_OP_BLOCK_LIMIT`).
 const MAX_OPS_PER_DIST_TX: usize = 5;
 /// Pause between multi-tx distribution chunks so each <=5-op tx lands in a fresh Hive block (3s/block).
@@ -890,6 +902,71 @@ fn check_quote_risk_caps(
     None
 }
 
+fn mm_client_ip(req: &Request) -> IpAddr {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    // Trust X-Forwarded-For only when the direct peer is loopback/private (e.g., Caddy proxy).
+    let peer_is_local = match peer {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => v6.is_loopback(),
+    };
+    if peer_is_local {
+        if let Some(xff) = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(ip) = xff
+                .rsplit(',')
+                .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+                .next()
+            {
+                return ip;
+            }
+        }
+    }
+    peer
+}
+
+type MmRateBuckets = Arc<std::sync::Mutex<BTreeMap<IpAddr, (u64, u32)>>>;
+
+async fn mm_rate_limit_middleware(
+    State(buckets): State<MmRateBuckets>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let ip = mm_client_ip(&req);
+    let now = now_unix_secs();
+    let allowed = match buckets.lock() {
+        Ok(mut map) => {
+            if map.len() >= MM_HTTP_RATE_TABLE_CAP && !map.contains_key(&ip) {
+                map.retain(|_, (ts, _)| *ts == now);
+                if map.len() >= MM_HTTP_RATE_TABLE_CAP {
+                    map.clear();
+                }
+            }
+            let entry = map.entry(ip).or_insert((now, 0));
+            if entry.0 != now {
+                *entry = (now, 1);
+                true
+            } else if entry.1 < MM_HTTP_RATE_LIMIT_RPS {
+                entry.1 += 1;
+                true
+            } else {
+                false
+            }
+        }
+        Err(_) => true,
+    };
+    if !allowed {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "ok": false, "error": "rate limit exceeded" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
 async fn health_handler(State(st): State<Arc<SharedState>>) -> Response {
     let today = now_utc_date();
     let global_daily_spent_raw = st.ledger.daily_spent_hive(&today).unwrap_or(0);
@@ -920,10 +997,7 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Response {
                 markets_cfg
                     .get(sym)
                     .map(|cfg| {
-                        let ts = st
-                            .ledger
-                            .load_or_init_token_state(sym, cfg.initial_price_hive)
-                            .ok();
+                        let ts = st.ledger.get_token_state(sym).ok().flatten();
                         let eff = ts
                             .as_ref()
                             .map(|s| effective_market_config(cfg, s))
@@ -1341,6 +1415,13 @@ async fn cancel_bid_handler(
     State(st): State<Arc<SharedState>>,
     Json(req): Json<CancelBidRequest>,
 ) -> Response {
+    if !st.limit_bids_enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "custom Limit Buy orders are disabled on this bot" })),
+        )
+            .into_response();
+    }
     if req.bid_id >= STRATEGY_BID_ID_BASE {
         return (
             StatusCode::BAD_REQUEST,
@@ -3474,12 +3555,21 @@ async fn run_buyback_tick(
         if claim.status != ClaimStatus::Active || claim.buyer != st.account {
             continue;
         }
-        // CRITICAL: Never send L1 HIVE for an expired or nearly-expired claim (head_block leads LIB by ~15-21 blocks!)
-        if claim.expires_block < head_block.saturating_add(15) {
+        // Refresh Hive head right before deciding to pay so any stall earlier in `poll_once`
+        // cannot push the transfer past `claim.expires_block`.
+        let live_head = st
+            .hive
+            .get_dynamic_global_properties()
+            .await
+            .map(|d| d.head_block_number)
+            .unwrap_or(head_block)
+            .max(head_block);
+        // CRITICAL: Never send L1 HIVE for an expired or nearly-expired claim (`TX_EXPIRATION_SECS = 60s` = 20 blocks).
+        if claim.expires_block < live_head.saturating_add(BUYBACK_FILL_EXPIRY_MARGIN_BLOCKS) {
             warn!(
                 claim_id = claim.claim_id,
                 expires_block = claim.expires_block,
-                head_block,
+                head_block = live_head,
                 "skipping TWAP buyback claim payment: too close to or past Hive L1 head expiry"
             );
             continue;
@@ -3525,7 +3615,14 @@ async fn run_buyback_tick(
                 amount_hive_raw: claim.expected_hive,
                 memo,
             };
-            let tx_id = match st.hive.broadcast_ops(&[op], key).await {
+            let max_sign_head = claim
+                .expires_block
+                .saturating_sub(BUYBACK_FILL_EXPIRY_MARGIN_BLOCKS);
+            let tx_id = match st
+                .hive
+                .broadcast_ops_before(&[op], key, Some(max_sign_head))
+                .await
+            {
                 Ok(tx_id) => tx_id,
                 Err(e) if e.is::<BroadcastOutcomeUnknown>() => {
                     return Err(e);
@@ -5256,6 +5353,7 @@ async fn main() -> Result<()> {
     let ledger = Arc::new(MmLedger::open(&args.state_dir)?);
     let rpc_client = Client::builder()
         .timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent("hivedex-mm/0.2")
         .build()?;
 
@@ -5338,12 +5436,23 @@ async fn main() -> Result<()> {
         .allow_methods(Any)
         .allow_headers(Any);
 
+    let rate_limiter = Arc::new(std::sync::Mutex::new(BTreeMap::<IpAddr, (u64, u32)>::new()));
     let app = Router::new()
         .route("/", get(health_handler))
         .route("/health", get(health_handler))
         .route("/quote", get(quote_handler))
         .route("/bids", get(list_bids_handler).post(create_bid_handler))
         .route("/bids/cancel", post(cancel_bid_handler))
+        .layer(DefaultBodyLimit::max(MAX_MM_HTTP_BODY_BYTES))
+        .layer(ConcurrencyLimitLayer::new(32))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(5),
+        ))
+        .layer(middleware::from_fn_with_state(
+            rate_limiter,
+            mm_rate_limit_middleware,
+        ))
         .layer(cors)
         .with_state(shared);
 
@@ -5361,12 +5470,15 @@ async fn main() -> Result<()> {
         "hivedex-mm v2 (10-level ladder + skew + velocity) listening"
     );
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-            info!("shutting down hivedex-mm");
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+        info!("shutting down hivedex-mm");
+    })
+    .await?;
 
     Ok(())
 }

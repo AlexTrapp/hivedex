@@ -451,6 +451,12 @@ pub struct DynamicGlobalProperties {
     pub total_vesting_fund_hive: String,
     #[serde(default)]
     pub total_vesting_shares: String,
+    /// Optional 2-node-confirmed TaPoS block reference (set to the lower block when two agreeing
+    /// endpoints differ in height and the higher node confirms `lower.head_block_id` via header).
+    #[serde(skip)]
+    pub tapos_block_number: Option<u64>,
+    #[serde(skip)]
+    pub tapos_block_id: Option<String>,
 }
 
 impl DynamicGlobalProperties {
@@ -550,9 +556,49 @@ fn dgp_time_sane(dgp: &DynamicGlobalProperties, now_unix: u64) -> bool {
     parse_hive_utc_time(&dgp.time).is_ok_and(|t| t.abs_diff(now_unix) <= MAX_DGP_CLOCK_SKEW_SECS)
 }
 
+/// Maximum Hive RPC JSON response size accepted by `HiveBroadcaster` (2 MiB).
+const MAX_HIVE_RPC_RESP_BYTES: usize = 2 * 1024 * 1024;
+
+/// Verify that `head_block_id` is hex with a 4-byte big-endian prefix matching `head_block_number`.
+fn head_block_id_matches_num(head_block_number: u64, head_block_id: &str) -> bool {
+    let Ok(bytes) = hex::decode(head_block_id.trim()) else {
+        return false;
+    };
+    if bytes.len() < 4 {
+        return false;
+    }
+    let prefix = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    u64::from(prefix) == (head_block_number & 0xFFFF_FFFF)
+}
+
+async fn read_bounded_rpc_json<T: for<'de> Deserialize<'de>>(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    node: &str,
+) -> Result<T> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            bail!("{node}: RPC response exceeds {max_bytes} bytes");
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| anyhow!("{node}: body read error: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("{node}: RPC response exceeds {max_bytes} bytes");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|e| anyhow!("{node}: decode error: {e}"))
+}
+
 /// The higher-head sample of two endpoints' dynamic global properties when they describe the same
-/// chain: heads within 100 blocks, times consistent with the head gap (identical id and time at the
-/// same head), and chain time close to the local clock.
+/// chain: matching block-id prefixes, heads within 100 blocks, monotonic times consistent with the
+/// head gap (identical id and time at the same head), chain times close to the local clock, and
+/// `hive_per_mvests()` agreeing within 1% (taking the lower ratio defensively).
 fn agree_dgp(
     a: &DynamicGlobalProperties,
     b: &DynamicGlobalProperties,
@@ -560,20 +606,54 @@ fn agree_dgp(
 ) -> Option<DynamicGlobalProperties> {
     const MAX_HEAD_SPREAD: u64 = 100;
     const MISSED_BLOCK_SLACK_SECS: u64 = 30;
-    let gap = a.head_block_number.abs_diff(b.head_block_number);
+    if !head_block_id_matches_num(a.head_block_number, &a.head_block_id)
+        || !head_block_id_matches_num(b.head_block_number, &b.head_block_id)
+    {
+        return None;
+    }
+    let (lower, higher) = if b.head_block_number >= a.head_block_number {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let gap = higher.head_block_number - lower.head_block_number;
     if gap > MAX_HEAD_SPREAD {
         return None;
     }
-    let time_gap = parse_hive_utc_time(&a.time)
-        .ok()?
-        .abs_diff(parse_hive_utc_time(&b.time).ok()?);
+    let low_t = parse_hive_utc_time(&lower.time).ok()?;
+    let high_t = parse_hive_utc_time(&higher.time).ok()?;
     let consistent = if gap == 0 {
-        time_gap == 0 && a.head_block_id.trim().eq_ignore_ascii_case(b.head_block_id.trim())
+        high_t == low_t
+            && lower
+                .head_block_id
+                .trim()
+                .eq_ignore_ascii_case(higher.head_block_id.trim())
     } else {
-        time_gap <= gap * 3 + MISSED_BLOCK_SLACK_SECS
+        high_t >= low_t && (high_t - low_t) <= gap * 3 + MISSED_BLOCK_SLACK_SECS
     };
-    let higher = if b.head_block_number >= a.head_block_number { b } else { a };
-    (consistent && dgp_time_sane(higher, now_unix)).then(|| higher.clone())
+    if !consistent || !dgp_time_sane(higher, now_unix) {
+        return None;
+    }
+
+    let mut out = higher.clone();
+    let lower_has_vests =
+        !lower.total_vesting_fund_hive.is_empty() || !lower.total_vesting_shares.is_empty();
+    let higher_has_vests =
+        !higher.total_vesting_fund_hive.is_empty() || !higher.total_vesting_shares.is_empty();
+    if lower_has_vests || higher_has_vests {
+        let r_low = lower.hive_per_mvests()?;
+        let r_high = higher.hive_per_mvests()?;
+        let hi = r_low.max(r_high);
+        if (r_low - r_high).abs() / hi > 0.01 {
+            return None;
+        }
+        // Defensively keep the lower HIVE/MVESTS ratio so a single node cannot inflate HP floors.
+        if r_low < r_high {
+            out.total_vesting_fund_hive = lower.total_vesting_fund_hive.clone();
+            out.total_vesting_shares = lower.total_vesting_shares.clone();
+        }
+    }
+    Some(out)
 }
 
 /// Witness median price (`HBD per 1 HIVE`) from one or two endpoints' answers: every answer must be
@@ -777,14 +857,36 @@ pub struct HiveBroadcaster {
 
 impl HiveBroadcaster {
     pub fn new(nodes: Vec<String>) -> Result<Self> {
-        if nodes.is_empty() {
+        let mut deduped = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for raw in nodes {
+            let trimmed = raw.trim().trim_end_matches('/').to_string();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let allowed_scheme = lower.starts_with("https://")
+                || lower.starts_with("http://127.0.0.1")
+                || lower.starts_with("http://localhost");
+            if !allowed_scheme {
+                bail!("Hive API node URL must use https:// (got {trimmed})");
+            }
+            if seen.insert(lower) {
+                deduped.push(trimmed);
+            }
+        }
+        if deduped.is_empty() {
             bail!("at least one Hive API node URL is required");
         }
         let client = Client::builder()
             .timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent("hivedex-mm/0.1")
             .build()?;
-        Ok(Self { client, nodes })
+        Ok(Self {
+            client,
+            nodes: deduped,
+        })
     }
 
     async fn call_node<T: for<'de> Deserialize<'de>>(
@@ -803,10 +905,8 @@ impl HiveBroadcaster {
         if !status.is_success() {
             bail!("{node}: HTTP {status}");
         }
-        let env: RpcEnvelope<T> = resp
-            .json()
-            .await
-            .map_err(|e| anyhow!("{node}: decode error: {e}"))?;
+        let env: RpcEnvelope<T> =
+            read_bounded_rpc_json(resp, MAX_HIVE_RPC_RESP_BYTES, node).await?;
         if let Some(err) = env.error {
             bail!("{node} RPC error: {err}");
         }
@@ -863,16 +963,45 @@ impl HiveBroadcaster {
         )))
     }
 
+    /// Confirm that `node`'s block header at `block_num + 1` has `previous == expected_block_id`,
+    /// proving that `node` cryptographically agrees on `expected_block_id` at `block_num`.
+    async fn node_confirms_block_id(
+        &self,
+        node: &str,
+        block_num: u64,
+        expected_block_id: &str,
+    ) -> bool {
+        let Some(next_blk) = block_num.checked_add(1) else {
+            return false;
+        };
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "condenser_api.get_block_header",
+            "params": [next_blk],
+        });
+        let Ok(hdr) = self.call_node::<Value>(node, &payload).await else {
+            return false;
+        };
+        hdr.get("previous")
+            .and_then(|v| v.as_str())
+            .is_some_and(|prev| prev.trim().eq_ignore_ascii_case(expected_block_id.trim()))
+    }
+
     /// Dynamic global properties confirmed by at least 2 agreeing Hive RPC endpoints (see
     /// `agree_dgp`) when `>= 2` nodes are configured, with chain time checked against the local
     /// clock. Returns the higher head block of the agreeing pair so a single lagging/lying endpoint
-    /// cannot trick expiry checks into paying expired ops.
+    /// cannot trick expiry checks into paying expired ops, while pinning TaPoS to a 2-node-confirmed
+    /// block id so a single malicious endpoint cannot break broadcasts.
     pub async fn get_dynamic_global_properties(&self) -> Result<DynamicGlobalProperties> {
         let now = now_unix_secs();
         if self.nodes.len() < 2 {
             let dgp: DynamicGlobalProperties = self
                 .call("condenser_api.get_dynamic_global_properties", json!([]))
                 .await?;
+            if !head_block_id_matches_num(dgp.head_block_number, &dgp.head_block_id) {
+                bail!("Hive head_block_id does not match head_block_number {}", dgp.head_block_number);
+            }
             if !dgp_time_sane(&dgp, now) {
                 bail!("Hive head time {} is not within {MAX_DGP_CLOCK_SKEW_SECS}s of the local clock", dgp.time);
             }
@@ -884,15 +1013,42 @@ impl HiveBroadcaster {
             "method": "condenser_api.get_dynamic_global_properties",
             "params": [],
         });
-        let mut collected: Vec<DynamicGlobalProperties> = Vec::new();
+        let mut collected: Vec<(String, DynamicGlobalProperties)> = Vec::new();
         let mut last_err = anyhow!("no Hive RPC nodes available");
         for node in &self.nodes {
             match self.call_node::<DynamicGlobalProperties>(node, &payload).await {
                 Ok(dgp) if dgp.head_block_number > 0 => {
-                    if let Some(agreed) = collected.iter().find_map(|prev| agree_dgp(prev, &dgp, now)) {
+                    for (prev_node, prev_dgp) in &collected {
+                        let Some(mut agreed) = agree_dgp(prev_dgp, &dgp, now) else {
+                            continue;
+                        };
+                        if prev_dgp.head_block_number != dgp.head_block_number {
+                            let (lower_dgp, higher_node) =
+                                if dgp.head_block_number > prev_dgp.head_block_number {
+                                    (prev_dgp, node.as_str())
+                                } else {
+                                    (&dgp, prev_node.as_str())
+                                };
+                            if !self
+                                .node_confirms_block_id(
+                                    higher_node,
+                                    lower_dgp.head_block_number,
+                                    &lower_dgp.head_block_id,
+                                )
+                                .await
+                            {
+                                last_err = anyhow!(
+                                    "{higher_node}: failed to confirm block_id for lower head {}",
+                                    lower_dgp.head_block_number
+                                );
+                                continue;
+                            }
+                            agreed.tapos_block_number = Some(lower_dgp.head_block_number);
+                            agreed.tapos_block_id = Some(lower_dgp.head_block_id.clone());
+                        }
                         return Ok(agreed);
                     }
-                    collected.push(dgp);
+                    collected.push((node.clone(), dgp));
                 }
                 Ok(_) => last_err = anyhow!("{node}: zero head_block_number"),
                 Err(e) => last_err = e,
@@ -1135,12 +1291,14 @@ impl HiveBroadcaster {
                 dgp.head_block_number
             );
         }
-        let head_id_bytes = hex::decode(dgp.head_block_id.trim())
+        let ref_block_height = dgp.tapos_block_number.unwrap_or(dgp.head_block_number);
+        let ref_block_id = dgp.tapos_block_id.as_deref().unwrap_or(&dgp.head_block_id);
+        let head_id_bytes = hex::decode(ref_block_id.trim())
             .context("invalid head_block_id hex from Hive node")?;
         if head_id_bytes.len() < 8 {
             bail!("head_block_id shorter than 8 bytes");
         }
-        let ref_block_num = (dgp.head_block_number & 0xFFFF) as u16;
+        let ref_block_num = (ref_block_height & 0xFFFF) as u16;
         let ref_block_prefix = u32::from_le_bytes([
             head_id_bytes[4],
             head_id_bytes[5],
@@ -1177,15 +1335,24 @@ impl HiveBroadcaster {
         for (i, node) in self.nodes.iter().enumerate() {
             match self.client.post(node).json(&payload).send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    match resp.json::<RpcEnvelope<Value>>().await {
+                    match read_bounded_rpc_json::<RpcEnvelope<Value>>(
+                        resp,
+                        MAX_HIVE_RPC_RESP_BYTES,
+                        node,
+                    )
+                    .await
+                    {
                         Ok(env) => {
                             if let Some(err) = env.error {
-                                if err
-                                    .to_string()
-                                    .to_ascii_lowercase()
-                                    .contains("duplicate transaction")
+                                // Only trust "duplicate transaction" after at least one earlier
+                                // node was already handed the signed transaction (i > 0), so a
+                                // malicious first node cannot silently drop an unsent payment.
+                                if i > 0
+                                    && err
+                                        .to_string()
+                                        .to_ascii_lowercase()
+                                        .contains("duplicate transaction")
                                 {
-                                    // Already known to the network (e.g. relayed by a node that then timed out).
                                     return Ok(local_tx_id);
                                 }
                                 last_err = format!("{node} RPC error: {err}");
@@ -1206,7 +1373,7 @@ impl HiveBroadcaster {
                                 last_err = format!("{node}: result does not confirm tx {local_tx_id}");
                             }
                         }
-                        Err(e) => last_err = format!("{node}: decode error: {e}"),
+                        Err(e) => last_err = format!("{e}"),
                     }
                 }
                 Ok(resp) => last_err = format!("{node}: HTTP {}", resp.status()),
@@ -1328,6 +1495,22 @@ mod tests {
             time: time.to_string(),
             total_vesting_fund_hive: String::new(),
             total_vesting_shares: String::new(),
+            tapos_block_number: None,
+            tapos_block_id: None,
+        }
+    }
+
+    fn dgp_with_vests(
+        head: u64,
+        id: &str,
+        time: &str,
+        fund: &str,
+        shares: &str,
+    ) -> DynamicGlobalProperties {
+        DynamicGlobalProperties {
+            total_vesting_fund_hive: fund.to_string(),
+            total_vesting_shares: shares.to_string(),
+            ..dgp(head, id, time)
         }
     }
 
@@ -1363,6 +1546,55 @@ mod tests {
         assert!(dgp_time_sane(&a, now));
         assert!(!dgp_time_sane(&dgp(100, "00000064aa", "soon"), now));
         assert!(!dgp_time_sane(&a, now + 3_600));
+
+        // Higher head with an earlier timestamp is refused (monotonicity).
+        assert!(agree_dgp(&a, &dgp(102, "00000066cc", "2026-12-18T11:59:57"), now).is_none());
+        // Head block id whose 4-byte prefix mismatches head_block_number is refused.
+        assert!(agree_dgp(&a, &dgp(102, "00000064cc", "2026-12-18T12:00:06"), now).is_none());
+        assert!(agree_dgp(&a, &dgp(102, "not-hex", "2026-12-18T12:00:06"), now).is_none());
+
+        // Vesting ratio must agree within 1%, and the conservative lower ratio is kept.
+        let v_lo = dgp_with_vests(
+            100,
+            "00000064aa",
+            "2026-12-18T12:00:00",
+            "100000.000 HIVE",
+            "200000000.000000 VESTS",
+        );
+        let v_hi_ok = dgp_with_vests(
+            101,
+            "00000065bb",
+            "2026-12-18T12:00:03",
+            "100500.000 HIVE",
+            "200000000.000000 VESTS",
+        );
+        let merged = agree_dgp(&v_lo, &v_hi_ok, now).unwrap();
+        assert_eq!(merged.head_block_number, 101);
+        assert_eq!(merged.total_vesting_fund_hive, "100000.000 HIVE");
+
+        let v_inflated = dgp_with_vests(
+            101,
+            "00000065bb",
+            "2026-12-18T12:00:03",
+            "999999999.000 HIVE",
+            "200000000.000000 VESTS",
+        );
+        assert!(agree_dgp(&v_lo, &v_inflated, now).is_none());
+        // One side omitting vesting fields while the other includes them is refused.
+        assert!(agree_dgp(&v_lo, &ahead, now).is_none());
+    }
+
+    #[test]
+    fn broadcaster_dedups_and_enforces_https_urls() {
+        let b = HiveBroadcaster::new(vec![
+            "https://api.hive.blog/".into(),
+            "HTTPS://api.hive.blog".into(),
+            "https://api.deathwing.me".into(),
+        ])
+        .unwrap();
+        assert_eq!(b.nodes.len(), 2);
+        assert!(HiveBroadcaster::new(vec!["http://evil.example.com".into()]).is_err());
+        assert!(HiveBroadcaster::new(vec!["http://127.0.0.1:8080".into()]).is_ok());
     }
 
     #[test]

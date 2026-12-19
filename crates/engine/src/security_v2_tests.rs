@@ -1373,3 +1373,213 @@ fn state_prune_removes_a_bounded_number_of_records_per_block() {
     }
     assert_eq!(e.get_balance("alice", "GAMMA").unwrap(), GAMMA_SUPPLY);
 }
+
+#[test]
+fn state_prune_supersedes_stale_queue_entries_on_late_fill_and_preserves_overpay_cap() {
+    set_terminal_retention_for_test(Some(100));
+    let b0 = STATE_PRUNE_ACTIVATION_BLOCK;
+    let dir = tempdir().unwrap();
+    let e = Engine::open(dir.path().join("late-prune.redb"), b0).unwrap();
+
+    // Block b0: create token & long-lived 0.100 HIVE open order.
+    e.apply_block(&mk_block(
+        b0,
+        tx(
+            "init".into(),
+            vec![
+                hive(
+                    "alice",
+                    TOKEN_CREATE_FEE_ACCOUNT,
+                    SYMBOL_RESERVE_HIVE_RAW,
+                    "hivedex:reserve:GAMMA",
+                ),
+                cj(
+                    "alice",
+                    serde_json::json!({
+                        "op": "token.create", "symbol": "GAMMA", "precision": 3,
+                        "max_supply": GAMMA_SUPPLY.to_string(),
+                        "initial_supply": GAMMA_SUPPLY.to_string(),
+                        "mintable": false
+                    }),
+                ),
+                cj(
+                    "alice",
+                    serde_json::json!({
+                        "op": "order.create", "token": "GAMMA", "sell_amount": "1000",
+                        "want_hive": "100", "expiry_block": b0 + 5_000
+                    }),
+                ),
+            ],
+        ),
+    ))
+    .unwrap();
+
+    // Block b0 + 1: bob claims order 1 (`expected_hive = 100`, expires at b0 + 61, hook at b0 + 62).
+    e.apply_block(&mk_block(
+        b0 + 1,
+        tx(
+            "claim".into(),
+            vec![hive("bob", CLAIM_FEE_ACCOUNT, 1, "hivedex:claim:1:100")],
+        ),
+    ))
+    .unwrap();
+
+    // Advance until 1 block before the expired claim's original prune due block (b0 + 62 + 100 = b0 + 162).
+    for b in (b0 + 2)..(b0 + 161) {
+        e.apply_block(&mk_block(b, vec![])).unwrap();
+    }
+    assert_eq!(read_claim(&e, 1).unwrap().status, ClaimStatus::Expired);
+
+    // Block b0 + 161: bob late-fills claim 1 with a huge 250,000 HIVE overpayment tip.
+    e.apply_block(&mk_block(
+        b0 + 161,
+        tx(
+            "late-fill".into(),
+            vec![hive("bob", "alice", 250_000_000, "hivedex:fill:1")],
+        ),
+    ))
+    .unwrap();
+    assert_eq!(read_claim(&e, 1).unwrap().status, ClaimStatus::Filled);
+
+    // Block b0 + 162 (old due block): stale expiry entry must have been superseded; claim 1 stays.
+    e.apply_block(&mk_block(b0 + 162, vec![])).unwrap();
+    assert_eq!(
+        read_claim(&e, 1).map(|c| c.status),
+        Some(ClaimStatus::Filled),
+        "late-filled claim must not be deleted prematurely by stale expiry queue entry"
+    );
+
+    // Leaderboard must still cap volume at contractual expected_hive (100), not 250_000_000.
+    let (_, _, rows, _) = e.usage_leaderboard(1_000, 10).unwrap();
+    let bob_row = rows.iter().find(|r| r.account == "bob").unwrap();
+    assert_eq!(bob_row.hive_volume_raw, 100);
+
+    // Retention expires at b0 + 161 + 100 = b0 + 261.
+    for b in (b0 + 163)..(b0 + 261) {
+        e.apply_block(&mk_block(b, vec![])).unwrap();
+    }
+    assert!(read_claim(&e, 1).is_some());
+    e.apply_block(&mk_block(b0 + 261, vec![])).unwrap();
+    assert!(read_claim(&e, 1).is_none());
+}
+
+#[test]
+fn state_prune_checkpoint_covers_prune_tables_and_guards_upgrades() {
+    set_terminal_retention_for_test(Some(50));
+    let b0 = STATE_PRUNE_ACTIVATION_BLOCK;
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("prune-cp.redb");
+    let e = Engine::open(&db_path, b0).unwrap();
+
+    e.apply_block(&mk_block(
+        b0,
+        tx(
+            "init".into(),
+            vec![
+                hive(
+                    "alice",
+                    TOKEN_CREATE_FEE_ACCOUNT,
+                    SYMBOL_RESERVE_HIVE_RAW,
+                    "hivedex:reserve:GAMMA",
+                ),
+                cj(
+                    "alice",
+                    serde_json::json!({
+                        "op": "token.create", "symbol": "GAMMA", "precision": 3,
+                        "max_supply": GAMMA_SUPPLY.to_string(),
+                        "initial_supply": GAMMA_SUPPLY.to_string(),
+                        "mintable": false
+                    }),
+                ),
+                cj(
+                    "alice",
+                    serde_json::json!({
+                        "op": "order.create", "token": "GAMMA", "sell_amount": "1000",
+                        "want_hive": "100", "expiry_block": b0 + 5_000
+                    }),
+                ),
+                cj("alice", serde_json::json!({ "op": "order.cancel", "order_id": 1 })),
+            ],
+        ),
+    ))
+    .unwrap();
+
+    let cp_before = {
+        let w = e.begin_write().unwrap();
+        let cp = compute_checkpoint_root(&w, b0).unwrap();
+        drop(w);
+        cp
+    };
+    // Mutating PRUNE_QUEUE must change checkpoint_root at >= STATE_PRUNE_ACTIVATION_BLOCK.
+    let cp_after_queue_change = {
+        let w = e.begin_write().unwrap();
+        {
+            let mut q = w.open_table(PRUNE_QUEUE).unwrap();
+            q.insert((b0 + 999, PRUNE_ORDER, 999), ()).unwrap();
+        }
+        let cp = compute_checkpoint_root(&w, b0).unwrap();
+        drop(w);
+        cp
+    };
+    assert_ne!(cp_before, cp_after_queue_change);
+
+    // Mutating PRUNE_DUE must also change checkpoint_root at >= STATE_PRUNE_ACTIVATION_BLOCK.
+    let cp_after_due_change = {
+        let w = e.begin_write().unwrap();
+        {
+            let mut d = w.open_table(PRUNE_DUE).unwrap();
+            d.insert((PRUNE_ORDER, 999), b0 + 999).unwrap();
+        }
+        let cp = compute_checkpoint_root(&w, b0).unwrap();
+        drop(w);
+        cp
+    };
+    assert_ne!(cp_before, cp_after_due_change);
+    drop(e);
+
+    // Engine::open must refuse opening a DB whose recorded consensus_activations mismatch synced_block.
+    {
+        let db = redb::Database::open(&db_path).unwrap();
+        let w = db.begin_write().unwrap();
+        {
+            let mut meta = w.open_table(META).unwrap();
+            let old = encode_consensus_activations(&[("SECURITY_V2", SECURITY_V2_ACTIVATION_BLOCK)])
+                .unwrap();
+            meta.insert("consensus_activations", old.as_slice()).unwrap();
+        }
+        w.commit().unwrap();
+    }
+    assert!(
+        Engine::open(&db_path, b0).is_err(),
+        "Engine::open must not silently overwrite mismatched consensus_activations"
+    );
+
+    // Legacy mainnet DB (no consensus_activations) synced past SECURITY_V4 with only the
+    // pre-V4 checkpoint 112_611_000 verified must still trigger resync.
+    let leg_path = dir.path().join("legacy-v4.redb");
+    let leg = Engine::open(&leg_path, MAINNET_GENESIS_BLOCK).unwrap();
+    leg.apply_block(&mk_block(MAINNET_GENESIS_BLOCK, vec![])).unwrap();
+    drop(leg);
+    {
+        let db = redb::Database::open(&leg_path).unwrap();
+        let w = db.begin_write().unwrap();
+        {
+            let mut meta = w.open_table(META).unwrap();
+            meta.remove("consensus_activations").unwrap();
+            meta.insert(
+                "synced_block",
+                SECURITY_V4_ACTIVATION_BLOCK.to_be_bytes().as_slice(),
+            )
+            .unwrap();
+            let mut roots = w.open_table(STATE_ROOTS).unwrap();
+            let cp_bytes = hex::decode(MAINNET_CHECKPOINTS[0].1).unwrap();
+            roots.insert(112_611_000u64, cp_bytes.as_slice()).unwrap();
+        }
+        w.commit().unwrap();
+    }
+    let reason = Engine::check_resync_needed(&leg_path, MAINNET_GENESIS_BLOCK).unwrap();
+    assert!(
+        reason.as_deref().is_some_and(|r| r.contains("SECURITY_V4")),
+        "expected legacy DB past SECURITY_V4 to require resync, got {reason:?}"
+    );
+}

@@ -93,9 +93,13 @@ pub const CANDLES_BY_BUCKET: TableDefinition<(&str, u64, &str), ()> =
 pub const MARKET_STATS: TableDefinition<&str, &[u8]> = TableDefinition::new("market_stats");
 
 /// `(due_block, table tag, id) -> ()`: finished orders, claims, intents and unstakes to examine
-/// for removal from `due_block` on (STATE_PRUNE). Every node derives it from the consensus
-/// tables in the same way; it is not hashed itself.
+/// for removal from `due_block` on (STATE_PRUNE). Hashed in `checkpoint_root` from
+/// `STATE_PRUNE_ACTIVATION_BLOCK`.
 pub const PRUNE_QUEUE: TableDefinition<(u64, u8, u64), ()> = TableDefinition::new("prune_queue");
+/// `(table tag, id) -> due_block`: latest `PRUNE_QUEUE` due block for a finished record so
+/// rewriting a record supersedes its earlier queue entry. Hashed in `checkpoint_root` from
+/// `STATE_PRUNE_ACTIVATION_BLOCK`.
+pub const PRUNE_DUE: TableDefinition<(u8, u64), u64> = TableDefinition::new("prune_due");
 
 /// Public indexer / RPC directory keyed by Hive `account -> NodeRecord JSON`.
 pub const NODES: TableDefinition<&str, &[u8]> = TableDefinition::new("nodes");

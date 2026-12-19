@@ -421,6 +421,20 @@ impl MmLedger {
         Ok(t.get(key.as_str())?.map(|v| v.value()).unwrap_or(0))
     }
 
+    /// Read-only lookup of per-token state (returns `None` if not yet initialized; never writes).
+    pub fn get_token_state(&self, token: &str) -> Result<Option<TokenMarketState>> {
+        let r = self.db.begin_read()?;
+        let t = r.open_table(TOKEN_STATE)?;
+        if let Some(v) = t.get(token)? {
+            if let Ok(st) = serde_json::from_str::<TokenMarketState>(v.value()) {
+                if st.fair_price_hive > 0.0 {
+                    return Ok(Some(st));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Load isolated per-token state, initializing with `initial_price_hive` on first sight.
     pub fn load_or_init_token_state(
         &self,
