@@ -3523,6 +3523,7 @@ fn execute_protocol_op(
                     claimed_total: 0,
                     total_delegated_vests: 0,
                     acc_tokens_per_vest: "0".into(),
+                    acc_remainder: None,
                 })
             } else {
                 if !*mintable && init_supply == 0 {
@@ -3693,14 +3694,34 @@ fn execute_protocol_op(
                 .insert(balance_key(sender, symbol.as_str()), from_bal - *amount);
 
             let prev_acc = parse_u256_str(&tok.stake_rewards.acc_reward_per_share)?;
-            let delta = (U256::from(*amount) * U256::from(REWARD_ACC_SCALE))
-                / U256::from(tok.stake_rewards.total_owned_stake);
-            if delta.is_zero() {
-                return Err(EngineError::Rejected(
-                    "distribution amount too small for current total_owned_stake".into(),
-                ));
-            }
-            let next_acc = prev_acc.checked_add(delta).ok_or(ProtocolError::Overflow)?;
+            let next_acc = if block_num >= SECURITY_V5_ACTIVATION_BLOCK {
+                let total_stake = U256::from(tok.stake_rewards.total_owned_stake);
+                let prev_rem = match tok.stake_rewards.acc_remainder.as_deref() {
+                    Some(s) => parse_u256_str(s)?,
+                    None => U256::ZERO,
+                };
+                let scaled = U256::from(*amount)
+                    .checked_mul(U256::from(REWARD_ACC_SCALE))
+                    .and_then(|v| v.checked_add(prev_rem))
+                    .ok_or(ProtocolError::Overflow)?;
+                let delta = scaled / total_stake;
+                let next_rem = scaled % total_stake;
+                tok.stake_rewards.acc_remainder = if next_rem.is_zero() {
+                    None
+                } else {
+                    Some(next_rem.to_string())
+                };
+                prev_acc.checked_add(delta).ok_or(ProtocolError::Overflow)?
+            } else {
+                let delta = (U256::from(*amount) * U256::from(REWARD_ACC_SCALE))
+                    / U256::from(tok.stake_rewards.total_owned_stake);
+                if delta.is_zero() {
+                    return Err(EngineError::Rejected(
+                        "distribution amount too small for current total_owned_stake".into(),
+                    ));
+                }
+                prev_acc.checked_add(delta).ok_or(ProtocolError::Overflow)?
+            };
             tok.stake_rewards.acc_reward_per_share = next_acc.to_string();
             tok.stake_rewards.total_distributed = tok
                 .stake_rewards
@@ -5046,7 +5067,7 @@ fn execute_l1_transfer(
                     return Err(EngineError::Rejected("symbol reservation already active".into()));
                 }
             }
-            let expires_block = block_num + RESERVATION_TTL_BLOCKS;
+            let expires_block = block_num.saturating_add(RESERVATION_TTL_BLOCKS);
             m.reservations_set.insert(
                 symbol.as_str().to_string(),
                 ReservationRecord {
@@ -5125,9 +5146,19 @@ fn execute_l1_transfer(
             } else {
                 hive_amount
             };
+            // SECURITY_V5: after SECURITY_V4 adjusts a partial claim's price downward, ensure it
+            // still satisfies the order's `min_fill_hive` (full sweeps are exempt).
+            if block_num >= SECURITY_V5_ACTIVATION_BLOCK
+                && expected_hive < order.min_fill_hive
+                && tok_amt < order.sell_available
+            {
+                return Err(EngineError::Rejected(
+                    "adjusted expected_hive below order min_fill_hive".into(),
+                ));
+            }
 
             let claim_id = read_meta_u64_w(w, "next_claim_id")?;
-            let expires_block = block_num + CLAIM_WINDOW_BLOCKS;
+            let expires_block = block_num.saturating_add(CLAIM_WINDOW_BLOCKS);
             order.sell_available -= tok_amt;
             order.sell_claimed = order
                 .sell_claimed
@@ -5311,7 +5342,29 @@ fn execute_l1_transfer(
                     o
                 }),
             };
+            let mut dust_refunded = 0u128;
             if let Some(mut order) = order {
+                if block_num >= SECURITY_V5_ACTIVATION_BLOCK
+                    && order.status == OrderStatus::Open
+                    && order.sell_claimed == 0
+                    && order.sell_available > 0
+                {
+                    let rem_hive_u256 = floor_div(
+                        U256::from(order.sell_available)
+                            .checked_mul(U256::from(order.want_hive))
+                            .ok_or(ProtocolError::Overflow)?,
+                        U256::from(order.sell_total),
+                    )?;
+                    if rem_hive_u256.is_zero() {
+                        dust_refunded = order.sell_available;
+                        let seller_bal = staged_balance(w, &m, &order.seller, &order.token)?
+                            .checked_add(dust_refunded)
+                            .ok_or(ProtocolError::Overflow)?;
+                        m.balances
+                            .insert(balance_key(&order.seller, &order.token), seller_bal);
+                        order.sell_available = 0;
+                    }
+                }
                 if order.sell_available == 0 && order.sell_claimed == 0 && order.status == OrderStatus::Open {
                     order.status = OrderStatus::Filled;
                     m.open_orders_expiry_del.insert((order.expiry_block, oid));
@@ -5340,6 +5393,9 @@ fn execute_l1_transfer(
             });
             if late {
                 details["late"] = serde_json::Value::Bool(true);
+            }
+            if dust_refunded > 0 {
+                details["dust_refunded"] = serde_json::json!(dust_refunded.to_string());
             }
             m.events.push(("order.filled".into(), buyer, details));
             // Candles use the order's price; any overpayment is a tip to the seller, not a trade price.
@@ -6286,10 +6342,29 @@ fn advance_hp_launch_pool(hp: &mut HpLaunchState, block_num: u64) -> Result<(), 
             old_elapsed,
             new_elapsed,
         )?;
-        if emitted > 0 {
+        if emitted > 0 || (block_num >= SECURITY_V5_ACTIVATION_BLOCK && hp.acc_remainder.is_some()) {
             let prev_acc = parse_u256_str(&hp.acc_tokens_per_vest)?;
-            let delta_acc = (U256::from(emitted) * U256::from(REWARD_ACC_SCALE))
-                / U256::from(hp.total_delegated_vests);
+            let vests = U256::from(hp.total_delegated_vests);
+            let delta_acc = if block_num >= SECURITY_V5_ACTIVATION_BLOCK {
+                let prev_rem = match hp.acc_remainder.as_deref() {
+                    Some(s) => parse_u256_str(s)?,
+                    None => U256::ZERO,
+                };
+                let scaled = U256::from(emitted)
+                    .checked_mul(U256::from(REWARD_ACC_SCALE))
+                    .and_then(|v| v.checked_add(prev_rem))
+                    .ok_or(ProtocolError::Overflow)?;
+                let delta = scaled / vests;
+                let next_rem = scaled % vests;
+                hp.acc_remainder = if next_rem.is_zero() {
+                    None
+                } else {
+                    Some(next_rem.to_string())
+                };
+                delta
+            } else {
+                (U256::from(emitted) * U256::from(REWARD_ACC_SCALE)) / vests
+            };
             let next_acc = prev_acc
                 .checked_add(delta_acc)
                 .ok_or(ProtocolError::Overflow)?;

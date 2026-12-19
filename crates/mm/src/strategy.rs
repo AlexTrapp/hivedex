@@ -1239,6 +1239,7 @@ mod tests {
             claimed_total: 0,
             total_delegated_vests: 0,
             acc_tokens_per_vest: "0".into(),
+            acc_remainder: None,
         };
 
         // 0 HP delegated => sits safely at min_price_hive (0.0002)

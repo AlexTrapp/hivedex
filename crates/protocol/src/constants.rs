@@ -45,6 +45,14 @@ pub const SECURITY_V4_ACTIVATION_BLOCK: u64 = 112_649_500;
 /// per block.
 pub const STATE_PRUNE_ACTIVATION_BLOCK: u64 = 112_760_000;
 
+/// SECURITY_V5 consensus upgrade height. Blocks below this replay byte-for-byte under prior rules;
+/// from this block on: `token.distribute_stakers` and HP launch emission carry forward scaled
+/// division remainders so zero dust is trapped on high-stake/high-vest pools, order fills that
+/// leave unclaimable dust (`sell_available > 0`, `sell_claimed == 0`, `floor(rem_hive) == 0`)
+/// refund the dust to the seller and close the order, and partial claims adjusted by `SECURITY_V4`
+/// must still satisfy `order.min_fill_hive`.
+pub const SECURITY_V5_ACTIVATION_BLOCK: u64 = 112_770_000;
+
 /// Blocks a finished order, claim, intent or unstake stays in consensus state: the history
 /// retention window plus one day (~8 days).
 pub const TERMINAL_RECORD_RETENTION_BLOCKS: u64 = HISTORY_RETENTION_BLOCKS + 28_800;
@@ -63,6 +71,7 @@ pub const CONSENSUS_ACTIVATIONS: &[(&str, u64)] = &[
     ("BATCH_TOKEN_OPS", BATCH_TOKEN_OPS_ACTIVATION_BLOCK),
     ("SECURITY_V4", SECURITY_V4_ACTIVATION_BLOCK),
     ("STATE_PRUNE", STATE_PRUNE_ACTIVATION_BLOCK),
+    ("SECURITY_V5", SECURITY_V5_ACTIVATION_BLOCK),
 ];
 
 /// Canonical mainnet `(block_num, state_root_hex)` checkpoints verified across independent nodes.

@@ -1583,3 +1583,266 @@ fn state_prune_checkpoint_covers_prune_tables_and_guards_upgrades() {
         "expected legacy DB past SECURITY_V4 to require resync, got {reason:?}"
     );
 }
+
+// ===========================================================================
+// SECURITY_V5 activation tests
+// ===========================================================================
+
+const V5_PRE_B0: u64 = 112_765_000;
+const V5_LAST_K: u64 = 1_010;
+/// Recorded by running this fixture on the code BEFORE any SECURITY_V5 change (commit 19aadf7).
+const V5_GOLDEN_PRE_ROOTS_DIGEST: &str = "adbda7d14d96dc6b4080ebd809dfecaf44a9d7a3a8002ab5501dcee5da9f8592";
+const V5_GOLDEN_PRE_CHECKPOINTS_DIGEST: &str = "15b3be9e8c36a17e58d187b30c016924e1f9145c91bbbaf3bcfaead1539a8ac8";
+const V5_GOLDEN_PRE_FINAL_ROOT: &str = "7bda51305ecdcecb14c8009c3a58622e05d2ec1fe99ab8052611a299308455f4";
+const BIGSTK_SUPPLY: u128 = 2_000_000_000_000_000_000_000; // 2 * 10^21
+const BIGSTK_STAKE: u128 = 1_000_000_000_000_000_000_000;  // 10^21 (> REWARD_ACC_SCALE = 10^18)
+const DAVE_VESTS: u128 = 2_000_000_000_000_000_000;        // 2 * 10^18
+
+fn v5_fixture_ops(b0: u64, k: u64) -> Vec<HiveTransaction> {
+    let id = |n: &str| format!("v5-{n}-{k}");
+    match k {
+        0 => tx(
+            id("setup"),
+            vec![
+                // 1) High-supply stakeable token BIGSTK (total_owned_stake = 10^21 > 10^18)
+                hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:BIGSTK"),
+                cj("alice", serde_json::json!({
+                    "op": "token.create", "symbol": "BIGSTK", "precision": 8,
+                    "max_supply": BIGSTK_SUPPLY.to_string(),
+                    "initial_supply": BIGSTK_SUPPLY.to_string(),
+                    "unstake_cooldown_blocks": 1200,
+                    "mintable": false
+                })),
+                cj("alice", serde_json::json!({
+                    "op": "token.stake", "symbol": "BIGSTK",
+                    "amount": BIGSTK_STAKE.to_string()
+                })),
+                // 2) HP launch token HPREM emitting 1 raw token/block
+                hive("carol", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:HPREM"),
+                cj("carol", serde_json::json!({
+                    "op": "token.create", "symbol": "HPREM", "precision": 3,
+                    "max_supply": "28800", "initial_supply": "0", "mintable": false,
+                    "hp_launch": { "delegatee": "carol", "duration_blocks": 28800, "emission_curve": "flat" }
+                })),
+                // 3) Coarse-granularity token COARSE & Order 1 (2 tokens for 101 HIVE, min_fill 100)
+                hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:COARSE"),
+                cj("alice", serde_json::json!({
+                    "op": "token.create", "symbol": "COARSE", "precision": 0,
+                    "max_supply": "100", "initial_supply": "100", "mintable": false
+                })),
+                cj("alice", serde_json::json!({
+                    "op": "order.create", "token": "COARSE",
+                    "sell_amount": "2", "want_hive": "101", "min_fill_hive": "100",
+                    "expiry_block": b0 + 5_000
+                })),
+                // 4) Order 2 on BIGSTK (1000 tokens for 201 HIVE, min_fill 100) for late-fill dust case
+                cj("alice", serde_json::json!({
+                    "op": "order.create", "token": "BIGSTK",
+                    "sell_amount": "1000", "want_hive": "201", "min_fill_hive": "100",
+                    "expiry_block": b0 + 5_000
+                })),
+            ],
+        ),
+        1 => tx(
+            id("step1"),
+            vec![
+                // M3: distribute 1500 raw BIGSTK across 10^21 stake (delta = 1, rem = 500 * 10^18)
+                cj("alice", serde_json::json!({
+                    "op": "token.distribute_stakers", "symbol": "BIGSTK", "amount": "1500"
+                })),
+                // L5: dave delegates 2*10^18 vests to carol
+                delegate("dave", "carol", DAVE_VESTS),
+                // L1: bob claims 100 HIVE on Order 2 (claim_id = 1, 497 tokens, expected_hive = 100); expires at k=61
+                hive("bob", CLAIM_FEE_ACCOUNT, 1, "hivedex:claim:2:100"),
+            ],
+        ),
+        2 => tx(
+            id("step2"),
+            vec![
+                // M3: distribute 500 raw BIGSTK (pre-V5 rejected delta==0; post-V5 folds rem -> delta=1)
+                cj("alice", serde_json::json!({
+                    "op": "token.distribute_stakers", "symbol": "BIGSTK", "amount": "500"
+                })),
+                // L5: touch HP launch after 1 block (emitted=1, delta_acc=0, rem=10^18)
+                delegate("dave", "carol", DAVE_VESTS + 1),
+            ],
+        ),
+        3 => tx(
+            id("step3"),
+            vec![
+                // M3: alice claims BIGSTK staker rewards (pre-V5: 1000; post-V5: 2000)
+                cj_posting("alice", serde_json::json!({
+                    "op": "token.claim_stake_rewards", "symbol": "BIGSTK"
+                })),
+                // L5: touch HP launch after 1 more block (emitted=1, rem=2*10^18)
+                delegate("dave", "carol", DAVE_VESTS),
+            ],
+        ),
+        4 => tx(
+            id("step4"),
+            vec![
+                // L5: dave claims HPREM launch rewards (pre-V5: 0 rejected; post-V5: 2 claimed)
+                cj_posting("dave", serde_json::json!({
+                    "op": "token.claim_launch", "symbol": "HPREM"
+                })),
+            ],
+        ),
+        63 => tx(
+            id("step63"),
+            vec![
+                // L1: bob's claim 1 on Order 2 expired at k=62; carol claims 101 HIVE (claim_id = 2, 502 tokens)
+                hive("carol", CLAIM_FEE_ACCOUNT, 1, "hivedex:claim:2:101"),
+            ],
+        ),
+        64 => tx(
+            id("step64"),
+            vec![
+                // Fill carol's claim 2 (502 tokens); leaves sell_available = 498 on Order 2
+                hive("carol", "alice", 101, "hivedex:fill:2"),
+            ],
+        ),
+        65 => tx(
+            id("step65"),
+            vec![
+                // L1: bob late-fills his expired claim 1 on Order 2 (497 tokens), leaving 1 unclaimable dust token
+                hive("bob", "alice", 100, "hivedex:fill:1"),
+            ],
+        ),
+        66 => tx(
+            id("step66"),
+            vec![
+                // L2: bob tries partial claim of 100 HIVE on Order 1 (1 token, V4 adjusts expected_hive to 51 < 100)
+                hive("bob", CLAIM_FEE_ACCOUNT, 1, "hivedex:claim:1:100"),
+            ],
+        ),
+        _ => vec![],
+    }
+}
+
+#[test]
+fn security_v5_pre_activation_replay_matches_recorded_roots() {
+    const { assert!(V5_PRE_B0 + V5_LAST_K < SECURITY_V5_ACTIVATION_BLOCK) };
+    let dir = tempdir().unwrap();
+    let e = Engine::open(dir.path().join("v5-pre.redb"), V5_PRE_B0).unwrap();
+    let mut summaries = Vec::new();
+    for k in 0..=V5_LAST_K {
+        summaries.push(e.apply_block(&mk_block(V5_PRE_B0 + k, v5_fixture_ops(V5_PRE_B0, k))).unwrap());
+    }
+    let roots = digest(summaries.iter().map(|s| s.state_root.as_str()));
+    let cps = digest(summaries.iter().filter_map(|s| s.checkpoint_root.as_deref()));
+    let final_root = e.status().unwrap().state_root;
+    println!("V5 PRE roots digest {roots}\nV5 PRE checkpoints digest {cps}\nV5 PRE final root {final_root}");
+
+    // Verify pre-V5 behaviors actually occurred:
+    // M3: second distribution (500) rejected, only 1000 claimed
+    let bigstk = e.get_token("BIGSTK").unwrap().unwrap();
+    assert_eq!(bigstk.stake_rewards.total_distributed, 1_500);
+    assert_eq!(bigstk.stake_rewards.total_claimed, 1_000);
+    assert_eq!(bigstk.stake_rewards.acc_remainder, None);
+    // L5: HP launch emitted 2 tokens across k=2,3 (k=4 claim rejected & rolled back), 0 claimed
+    let hprem_hp = e.get_token("HPREM").unwrap().unwrap().hp_launch.unwrap();
+    assert_eq!(hprem_hp.total_emitted, 2);
+    assert_eq!(hprem_hp.acc_remainder, None);
+    assert_eq!(e.get_balance("dave", "HPREM").unwrap(), 0);
+    // L2: Order 1 partial claim (claim_id = 3) succeeded with expected_hive = 51 < min_fill_hive (100)
+    assert_eq!(read_claim(&e, 3).unwrap().expected_hive, 51);
+    // L1: Order 2 left Open with 1 unclaimable dust token
+    let o2 = read_order(&e, 2);
+    assert_eq!(o2.status, OrderStatus::Open);
+    assert_eq!(o2.sell_available, 1);
+
+    assert_eq!(roots, V5_GOLDEN_PRE_ROOTS_DIGEST);
+    assert_eq!(cps, V5_GOLDEN_PRE_CHECKPOINTS_DIGEST);
+    assert_eq!(final_root, V5_GOLDEN_PRE_FINAL_ROOT);
+}
+
+#[test]
+fn security_v5_post_activation_rules() {
+    let b0 = SECURITY_V5_ACTIVATION_BLOCK;
+    let dir = tempdir().unwrap();
+    let e = Engine::open(dir.path().join("v5-post.redb"), b0).unwrap();
+    let mut alice_bal_before_k65 = 0u128;
+    for k in 0..=V5_LAST_K {
+        if k == 65 {
+            alice_bal_before_k65 = e.get_balance("alice", "BIGSTK").unwrap();
+        }
+        e.apply_block(&mk_block(b0 + k, v5_fixture_ops(b0, k))).unwrap();
+        if k == 1 {
+            // After distributing 1500 across 10^21 stake: delta=1, remainder=500*10^18 carried
+            let sr = e.get_token("BIGSTK").unwrap().unwrap().stake_rewards;
+            assert_eq!(sr.acc_reward_per_share, "1");
+            assert_eq!(sr.acc_remainder.as_deref(), Some("500000000000000000000"));
+        }
+        if k == 2 {
+            // Distributing 500 folds carried remainder -> delta=1, acc=2, remainder cleared to None
+            let sr = e.get_token("BIGSTK").unwrap().unwrap().stake_rewards;
+            assert_eq!(sr.acc_reward_per_share, "2");
+            assert_eq!(sr.acc_remainder, None);
+            assert_eq!(sr.total_distributed, 2_000);
+        }
+        if k == 4 {
+            // HP launch carried remainders from k=2,3 into k=4: emitted=3, dave claimed 2, rem=10^18
+            let hp = e.get_token("HPREM").unwrap().unwrap().hp_launch.unwrap();
+            assert_eq!(hp.total_emitted, 3);
+            assert_eq!(hp.claimed_total, 2);
+            assert_eq!(hp.acc_remainder.as_deref(), Some("1000000000000000000"));
+            assert_eq!(e.get_balance("dave", "HPREM").unwrap(), 2);
+        }
+    }
+
+    // M3: Alice claimed full 2000 (zero dust trapped)
+    let bigstk = e.get_token("BIGSTK").unwrap().unwrap();
+    assert_eq!(bigstk.stake_rewards.total_distributed, 2_000);
+    assert_eq!(bigstk.stake_rewards.total_claimed, 2_000);
+    assert_eq!(bigstk.stake_rewards.acc_remainder, None);
+
+    // L1: Order 2 late fill refunded 1 unclaimable dust token to Alice and closed the order
+    let o2 = read_order(&e, 2);
+    assert_eq!(o2.status, OrderStatus::Filled);
+    assert_eq!(o2.sell_available, 0);
+    assert_eq!(o2.sell_claimed, 0);
+    assert_eq!(e.get_balance("alice", "BIGSTK").unwrap(), alice_bal_before_k65 + 1);
+    let fill_evs: Vec<_> = e
+        .list_events(Some("bob"), Some(b0 + 65), 10)
+        .unwrap()
+        .into_iter()
+        .filter(|ev| ev.kind == "order.filled")
+        .collect();
+    assert_eq!(fill_evs.len(), 1);
+    assert_eq!(fill_evs[0].details["dust_refunded"], serde_json::json!("1"));
+
+    // L2: Partial claim on Order 1 (100 HIVE -> 1 token, adjusted 51 < min_fill 100) was rejected
+    assert!(read_claim(&e, 3).is_none());
+    let step66 = e.get_tx_results("v5-step66-66").unwrap().unwrap();
+    assert_eq!(step66.len(), 1);
+    assert!(!step66[0].ok);
+    assert!(
+        step66[0].error.as_deref().is_some_and(|err| err.contains("min_fill_hive")),
+        "unexpected error: {:?}",
+        step66[0].error
+    );
+
+    // Full sweep of Order 1 (101 HIVE for all 2 tokens) succeeds cleanly post-V5, and HP launch
+    // carries its final 10^18 remainder on block k=V5_LAST_K+1 into exact 100% conservation.
+    let next_b = b0 + V5_LAST_K + 1;
+    e.apply_block(&mk_block(
+        next_b,
+        tx(
+            "v5-followup".into(),
+            vec![
+                hive("bob", CLAIM_FEE_ACCOUNT, 1, "hivedex:claim:1:101"),
+                cj_posting("dave", serde_json::json!({
+                    "op": "token.claim_launch", "symbol": "HPREM"
+                })),
+            ],
+        ),
+    ))
+    .unwrap();
+    let full_claim = read_claim(&e, 3).unwrap();
+    assert_eq!(full_claim.token_amount, 2);
+    assert_eq!(full_claim.expected_hive, 101);
+    let hp_after = e.get_token("HPREM").unwrap().unwrap().hp_launch.unwrap();
+    assert_eq!(hp_after.claimed_total, hp_after.total_emitted);
+    assert_eq!(hp_after.acc_remainder, None);
+    assert_eq!(e.get_balance("dave", "HPREM").unwrap(), hp_after.total_emitted);
+}
