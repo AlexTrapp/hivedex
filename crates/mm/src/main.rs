@@ -306,7 +306,7 @@ struct Args {
     fee_sweep_forward_interval_secs: u64,
 
     /// Optional comma-separated Hive accounts allowed to credit `mm:fund:<SYMBOL>` HIVE deposits
-    /// in addition to `MM_ACCOUNT` itself (empty = operator `MM_ACCOUNT` only).
+    /// in addition to `MM_ACCOUNT` itself (empty = operator `MM_ACCOUNT` only; `"*"` = allow any account).
     #[arg(long, env = "MM_FUND_ALLOWLIST", default_value = "")]
     fund_allowlist: String,
 
@@ -1619,7 +1619,9 @@ fn is_fund_sender_allowed(
     if normalized.is_empty() {
         return false;
     }
-    normalized.eq_ignore_ascii_case(operator_account) || allowlist.contains(&normalized)
+    allowlist.contains("*")
+        || normalized.eq_ignore_ascii_case(operator_account)
+        || allowlist.contains(&normalized)
 }
 
 fn parse_fund_memo(memo: &str) -> Option<String> {
@@ -5340,6 +5342,10 @@ async fn main() -> Result<()> {
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
+        if raw_acct == "*" || raw_acct.eq_ignore_ascii_case("any") || raw_acct.eq_ignore_ascii_case("public") {
+            fund_allowlist.insert("*".to_string());
+            continue;
+        }
         let acct = AccountName::parse(raw_acct.trim_start_matches('@'))
             .map_err(|e| anyhow::anyhow!("invalid account in MM_FUND_ALLOWLIST ({raw_acct}): {e}"))?;
         fund_allowlist.insert(acct.as_str().to_string());
@@ -5759,6 +5765,13 @@ mod tests {
         assert!(is_fund_sender_allowed("crypt0gnome", "hive-swap.com", &allowlist));
         assert!(is_fund_sender_allowed("@Crypt0Gnome", "hive-swap.com", &allowlist));
         assert!(!is_fund_sender_allowed("mallory", "hive-swap.com", &allowlist));
+
+        // Wildcard `"*"` allows any non-empty account to sponsor liquidity while still rejecting empty sender.
+        let mut public_allow = BTreeSet::new();
+        public_allow.insert("*".into());
+        assert!(is_fund_sender_allowed("centtoken", "hive-swap.com", &public_allow));
+        assert!(is_fund_sender_allowed("cwow2", "hive-swap.com", &public_allow));
+        assert!(!is_fund_sender_allowed("", "hive-swap.com", &public_allow));
 
         let base = ResolvedMarketConfig {
             symbol: "PIZZA".into(),
