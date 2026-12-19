@@ -383,7 +383,7 @@ impl Engine {
         let synced_block = read_u64_meta(&meta, "synced_block")?;
 
         // 1. Canonical mainnet checkpoint verification (for mainnet DBs only).
-        let mut verified_post_batch_checkpoint = false;
+        let mut max_verified_cp: Option<u64> = None;
         if db_genesis == MAINNET_GENESIS_BLOCK {
             if let Ok(roots) = r.open_table(STATE_ROOTS) {
                 for &(cp_block, expected_hex) in mainnet_checkpoints {
@@ -400,9 +400,7 @@ impl Engine {
                                 &expected_hex[..expected_hex.len().min(16)],
                             )));
                         }
-                        if cp_block >= BATCH_TOKEN_OPS_ACTIVATION_BLOCK {
-                            verified_post_batch_checkpoint = true;
-                        }
+                        max_verified_cp = Some(max_verified_cp.map_or(cp_block, |m| m.max(cp_block)));
                     }
                 }
             }
@@ -417,16 +415,21 @@ impl Engine {
             {
                 return Ok(Some(reason));
             }
-        } else if db_genesis == MAINNET_GENESIS_BLOCK
-            && synced_block >= BATCH_TOKEN_OPS_ACTIVATION_BLOCK
-            && !verified_post_batch_checkpoint
-        {
-            // Legacy pre-v0.5.2 mainnet DB synced past BATCH_TOKEN_OPS whose post-activation
-            // checkpoint root is unavailable (either stopped before the checkpoint or pruned).
-            return Ok(Some(format!(
-                "legacy mainnet database at block {synced_block} has no verifiable post-activation \
-                 checkpoint for BATCH_TOKEN_OPS ({BATCH_TOKEN_OPS_ACTIVATION_BLOCK})"
-            )));
+        } else if db_genesis == MAINNET_GENESIS_BLOCK {
+            // Legacy pre-v0.5.2 mainnet DB (no `consensus_activations` in META): every compiled
+            // activation from BATCH_TOKEN_OPS onward that lies at or behind `synced_block` must
+            // be covered by a verified mainnet checkpoint at or after that activation.
+            for &(name, act_blk) in compiled_activations {
+                if act_blk >= BATCH_TOKEN_OPS_ACTIVATION_BLOCK
+                    && synced_block >= act_blk
+                    && max_verified_cp.is_none_or(|cp| cp < act_blk)
+                {
+                    return Ok(Some(format!(
+                        "legacy mainnet database at block {synced_block} has no verifiable \
+                         post-activation checkpoint for {name} ({act_blk})"
+                    )));
+                }
+            }
         }
 
         Ok(None)
@@ -1078,6 +1081,15 @@ impl Engine {
         token: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ClaimRecord>, EngineError> {
+        self.list_active_claims_filtered(token, None, limit)
+    }
+
+    pub fn list_active_claims_filtered(
+        &self,
+        token: Option<&str>,
+        buyer: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ClaimRecord>, EngineError> {
         let r = self.begin_read()?;
         let t = r.open_table(CLAIMS)?;
         let idx = r.open_table(ACTIVE_CLAIMS_BY_EXPIRY)?;
@@ -1098,6 +1110,11 @@ impl Engine {
                     continue;
                 }
             }
+            if let Some(b) = buyer {
+                if c.buyer != b {
+                    continue;
+                }
+            }
             out.push(c);
             if out.len() >= limit {
                 break;
@@ -1114,13 +1131,33 @@ impl Engine {
         status: Option<IntentStatus>,
         limit: usize,
     ) -> Result<Vec<IntentRecord>, EngineError> {
+        self.list_intents_paged(token, seller, solver, status, None, limit)
+    }
+
+    /// Paginated intent listing. When `status == Some(IntentStatus::Open)` and `after_cursor`
+    /// is `Some((expiry_block, intent_id))`, resumes strictly after that `(expiry_block, intent_id)`
+    /// in `OPEN_INTENTS_BY_EXPIRY` so solvers can walk past short-TTL spam pages.
+    pub fn list_intents_paged(
+        &self,
+        token: Option<&str>,
+        seller: Option<&str>,
+        solver: Option<&str>,
+        status: Option<IntentStatus>,
+        after_cursor: Option<(u64, u64)>,
+        limit: usize,
+    ) -> Result<Vec<IntentRecord>, EngineError> {
         let r = self.begin_read()?;
         let t = r.open_table(INTENTS)?;
         let mut out = Vec::new();
         let cap = limit.clamp(1, 200);
         if status == Some(IntentStatus::Open) {
             let idx = r.open_table(OPEN_INTENTS_BY_EXPIRY)?;
-            for entry in idx.iter()? {
+            let start = match after_cursor {
+                Some((exp, u64::MAX)) => (exp.saturating_add(1), 0u64),
+                Some((exp, iid)) => (exp, iid + 1),
+                None => (0u64, 0u64),
+            };
+            for entry in idx.range(start..)? {
                 let (k, _) = entry?;
                 let iid = k.value().1;
                 let Some(v) = t.get(iid)? else {
@@ -1270,6 +1307,10 @@ impl Engine {
                 .saturating_mul(U256::from(o.want_hive))
                 / U256::from(o.sell_total);
             let rem_hive = u128::try_from(rem_hive_u256).unwrap_or(u128::MAX);
+            // Skip unclaimable dust orders (`rem_hive == 0`) so they cannot pin `best_ask_hive`.
+            if rem_hive == 0 {
+                continue;
+            }
             let slot = ask_by_sym.entry(o.token.into_owned()).or_insert((None, 0, 0));
             if unit_price > 0.0 {
                 slot.0 = Some(match slot.0 {
@@ -1856,6 +1897,7 @@ impl Engine {
                         .and_then(|s| s.parse::<u128>().ok())
                         .unwrap_or(0);
                     // Score contractual `claim.expected_hive`, never seller overpayment tips.
+                    // Never fall back to raw `event_hive` if the claim record is absent.
                     let claim_expected = rec
                         .details
                         .get("claim_id")
@@ -1863,7 +1905,7 @@ impl Engine {
                         .and_then(|cid| claims_tbl.get(cid).ok().flatten())
                         .and_then(|v| serde_json::from_slice::<ClaimRecord>(v.value()).ok())
                         .map(|c| c.expected_hive);
-                    let hive_amt = claim_expected.map_or(event_hive, |exp| event_hive.min(exp));
+                    let hive_amt = claim_expected.map_or(0, |exp| event_hive.min(exp));
                     if !is_excluded(buyer) && buyer != seller && proto_fee > 0 && hive_amt > 0 {
                         Some((buyer, hive_amt.min(MAX_SINGLE_EVENT_HIVE_RAW)))
                     } else {
@@ -1894,7 +1936,7 @@ impl Engine {
                         .unwrap_or(0);
                     // Score contractual `intent.min_hive`, never solver overpayment tips, and bound
                     // by the SWAP median reference price when established so dust-token intents
-                    // cannot fabricate arbitrary HIVE volume.
+                    // cannot fabricate arbitrary HIVE volume. Never fall back to raw `event_hive`.
                     let intent_min = rec
                         .details
                         .get("intent_id")
@@ -1902,7 +1944,7 @@ impl Engine {
                         .and_then(|iid| intents_tbl.get(iid).ok().flatten())
                         .and_then(|v| serde_json::from_slice::<IntentRecord>(v.value()).ok())
                         .map(|i| i.min_hive);
-                    let mut hive_amt = intent_min.map_or(event_hive, |min_h| event_hive.min(min_h));
+                    let mut hive_amt = intent_min.map_or(0, |min_h| event_hive.min(min_h));
                     if let Some(ref_p) = swap_ref_price {
                         let tok_whole = (token_amt as f64) / 10f64.powi(swap_prec as i32);
                         let cap_hive_f = tok_whole * ref_p * 2.5 * 1_000.0;
@@ -2641,6 +2683,8 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
         let _ = w.open_table(CANDLES)?;
         let _ = w.open_table(CANDLES_BY_BUCKET)?;
         let _ = w.open_table(MARKET_STATS)?;
+        let _ = w.open_table(PRUNE_QUEUE)?;
+        let _ = w.open_table(PRUNE_DUE)?;
         let _ = w.open_table(NODES)?;
         let _ = w.open_table(SOLVERS)?;
         let _ = w.open_table(CHALLENGE_DIGESTS)?;
@@ -2662,6 +2706,18 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
                     db_genesis,
                     cli_genesis,
                 });
+            }
+            if let Some(raw_acts) = meta.get("consensus_activations")? {
+                let recorded: BTreeMap<String, u64> = serde_json::from_slice(raw_acts.value())
+                    .map_err(|e| EngineError::Storage(format!("corrupt consensus_activations: {e}")))?;
+                let synced = read_u64_meta(&meta, "synced_block")?;
+                if let Some(reason) =
+                    find_activation_mismatch(&recorded, CONSENSUS_ACTIVATIONS, synced)
+                {
+                    return Err(EngineError::Storage(format!(
+                        "consensus activation mismatch (resync required): {reason}"
+                    )));
+                }
             }
             let acts_bytes = encode_consensus_activations(CONSENSUS_ACTIVATIONS)?;
             meta.insert("consensus_activations", acts_bytes.as_slice())?;
@@ -2984,10 +3040,29 @@ fn terminal_retention_blocks() -> u64 {
     TERMINAL_RECORD_RETENTION_BLOCKS
 }
 
+/// Schedule `(tag, id)` for prune examination at `due`, superseding any earlier queued entry.
+fn schedule_prune(
+    queue: &mut redb::Table<(u64, u8, u64), ()>,
+    due_tbl: &mut redb::Table<(u8, u64), u64>,
+    tag: u8,
+    id: u64,
+    due: u64,
+) -> Result<(), EngineError> {
+    if let Some(prev) = due_tbl.insert((tag, id), due)? {
+        let old_due = prev.value();
+        if old_due != due {
+            queue.remove((old_due, tag, id))?;
+        }
+    }
+    queue.insert((due, tag, id), ())?;
+    Ok(())
+}
+
 /// Queue every record of `table` that `finished` accepts for examination at `due`.
 fn queue_finished_records<S: serde::de::DeserializeOwned>(
     w: &WriteTransaction,
     queue: &mut redb::Table<(u64, u8, u64), ()>,
+    due_tbl: &mut redb::Table<(u8, u64), u64>,
     table: redb::TableDefinition<u64, &[u8]>,
     tag: u8,
     due: u64,
@@ -3003,7 +3078,7 @@ fn queue_finished_records<S: serde::de::DeserializeOwned>(
         let rec: StatusOnly<S> = serde_json::from_slice(v.value())
             .map_err(|e| EngineError::Storage(e.to_string()))?;
         if finished(&rec.status) {
-            queue.insert((due, tag, k.value()), ())?;
+            schedule_prune(queue, due_tbl, tag, k.value(), due)?;
         }
     }
     Ok(())
@@ -3024,21 +3099,46 @@ fn prune_finished_records(
 ) -> Result<(), EngineError> {
     let retention = terminal_retention_blocks();
     let mut queue = w.open_table(PRUNE_QUEUE)?;
+    let mut due_tbl = w.open_table(PRUNE_DUE)?;
     if block_num == STATE_PRUNE_ACTIVATION_BLOCK {
         // Records that finished before activation were never queued: one retention period from now.
         let due = block_num.saturating_add(retention);
-        queue_finished_records(w, &mut queue, ORDERS, PRUNE_ORDER, due, |s: &OrderStatus| {
-            *s != OrderStatus::Open
-        })?;
-        queue_finished_records(w, &mut queue, CLAIMS, PRUNE_CLAIM, due, |s: &ClaimStatus| {
-            *s != ClaimStatus::Active
-        })?;
-        queue_finished_records(w, &mut queue, INTENTS, PRUNE_INTENT, due, |s: &IntentStatus| {
-            *s != IntentStatus::Open
-        })?;
-        queue_finished_records(w, &mut queue, UNSTAKES, PRUNE_UNSTAKE, due, |s: &UnstakeStatus| {
-            *s != UnstakeStatus::Pending
-        })?;
+        queue_finished_records(
+            w,
+            &mut queue,
+            &mut due_tbl,
+            ORDERS,
+            PRUNE_ORDER,
+            due,
+            |s: &OrderStatus| *s != OrderStatus::Open,
+        )?;
+        queue_finished_records(
+            w,
+            &mut queue,
+            &mut due_tbl,
+            CLAIMS,
+            PRUNE_CLAIM,
+            due,
+            |s: &ClaimStatus| *s != ClaimStatus::Active,
+        )?;
+        queue_finished_records(
+            w,
+            &mut queue,
+            &mut due_tbl,
+            INTENTS,
+            PRUNE_INTENT,
+            due,
+            |s: &IntentStatus| *s != IntentStatus::Open,
+        )?;
+        queue_finished_records(
+            w,
+            &mut queue,
+            &mut due_tbl,
+            UNSTAKES,
+            PRUNE_UNSTAKE,
+            due,
+            |s: &UnstakeStatus| *s != UnstakeStatus::Pending,
+        )?;
     }
 
     let due_keys: Vec<(u64, u8, u64)> = queue
@@ -3048,39 +3148,47 @@ fn prune_finished_records(
         .collect::<Result<_, _>>()?;
     for key in due_keys {
         queue.remove(key)?;
-        let (_, tag, id) = key;
+        let (due, tag, id) = key;
+        if due_tbl.get((tag, id))?.map(|v| v.value()) != Some(due) {
+            continue;
+        }
+        let mut rescheduled = false;
         match tag {
             PRUNE_ORDER => {
-                if m.orders.contains_key(&id) {
-                    continue;
-                }
-                if read_order_w(w, id)?
-                    .is_some_and(|o| o.status != OrderStatus::Open && o.sell_claimed == 0)
+                if !m.orders.contains_key(&id)
+                    && read_order_w(w, id)?
+                        .is_some_and(|o| o.status != OrderStatus::Open && o.sell_claimed == 0)
                 {
                     m.orders_del.insert(id);
                 }
             }
             PRUNE_CLAIM => {
-                if m.claims.contains_key(&id) {
-                    continue;
-                }
-                let Some(claim) = read_claim_w(w, id)? else {
-                    continue;
-                };
-                match claim.status {
-                    ClaimStatus::Active => {}
-                    ClaimStatus::Filled => {
-                        m.claims_del.insert(id);
+                if !m.claims.contains_key(&id) {
+                    if let Some(claim) = read_claim_w(w, id)? {
+                        match claim.status {
+                            ClaimStatus::Active => {}
+                            ClaimStatus::Filled => {
+                                m.claims_del.insert(id);
+                            }
+                            ClaimStatus::Expired => match staged_order(w, m, claim.order_id)? {
+                                Some(order) if order.status == OrderStatus::Open => {
+                                    let again =
+                                        order.expiry_block.max(block_num).saturating_add(retention);
+                                    schedule_prune(
+                                        &mut queue,
+                                        &mut due_tbl,
+                                        PRUNE_CLAIM,
+                                        id,
+                                        again,
+                                    )?;
+                                    rescheduled = true;
+                                }
+                                _ => {
+                                    m.claims_del.insert(id);
+                                }
+                            },
+                        }
                     }
-                    ClaimStatus::Expired => match staged_order(w, m, claim.order_id)? {
-                        Some(order) if order.status == OrderStatus::Open => {
-                            let again = order.expiry_block.max(block_num).saturating_add(retention);
-                            queue.insert((again, PRUNE_CLAIM, id), ())?;
-                        }
-                        _ => {
-                            m.claims_del.insert(id);
-                        }
-                    },
                 }
             }
             PRUNE_INTENT => {
@@ -3097,6 +3205,9 @@ fn prune_finished_records(
                     m.unstakes_del.insert(id);
                 }
             }
+        }
+        if !rescheduled {
+            due_tbl.remove((tag, id))?;
         }
     }
     Ok(())
@@ -3412,6 +3523,7 @@ fn execute_protocol_op(
                     claimed_total: 0,
                     total_delegated_vests: 0,
                     acc_tokens_per_vest: "0".into(),
+                    acc_remainder: None,
                 })
             } else {
                 if !*mintable && init_supply == 0 {
@@ -3582,14 +3694,34 @@ fn execute_protocol_op(
                 .insert(balance_key(sender, symbol.as_str()), from_bal - *amount);
 
             let prev_acc = parse_u256_str(&tok.stake_rewards.acc_reward_per_share)?;
-            let delta = (U256::from(*amount) * U256::from(REWARD_ACC_SCALE))
-                / U256::from(tok.stake_rewards.total_owned_stake);
-            if delta.is_zero() {
-                return Err(EngineError::Rejected(
-                    "distribution amount too small for current total_owned_stake".into(),
-                ));
-            }
-            let next_acc = prev_acc.checked_add(delta).ok_or(ProtocolError::Overflow)?;
+            let next_acc = if block_num >= SECURITY_V5_ACTIVATION_BLOCK {
+                let total_stake = U256::from(tok.stake_rewards.total_owned_stake);
+                let prev_rem = match tok.stake_rewards.acc_remainder.as_deref() {
+                    Some(s) => parse_u256_str(s)?,
+                    None => U256::ZERO,
+                };
+                let scaled = U256::from(*amount)
+                    .checked_mul(U256::from(REWARD_ACC_SCALE))
+                    .and_then(|v| v.checked_add(prev_rem))
+                    .ok_or(ProtocolError::Overflow)?;
+                let delta = scaled / total_stake;
+                let next_rem = scaled % total_stake;
+                tok.stake_rewards.acc_remainder = if next_rem.is_zero() {
+                    None
+                } else {
+                    Some(next_rem.to_string())
+                };
+                prev_acc.checked_add(delta).ok_or(ProtocolError::Overflow)?
+            } else {
+                let delta = (U256::from(*amount) * U256::from(REWARD_ACC_SCALE))
+                    / U256::from(tok.stake_rewards.total_owned_stake);
+                if delta.is_zero() {
+                    return Err(EngineError::Rejected(
+                        "distribution amount too small for current total_owned_stake".into(),
+                    ));
+                }
+                prev_acc.checked_add(delta).ok_or(ProtocolError::Overflow)?
+            };
             tok.stake_rewards.acc_reward_per_share = next_acc.to_string();
             tok.stake_rewards.total_distributed = tok
                 .stake_rewards
@@ -4935,7 +5067,7 @@ fn execute_l1_transfer(
                     return Err(EngineError::Rejected("symbol reservation already active".into()));
                 }
             }
-            let expires_block = block_num + RESERVATION_TTL_BLOCKS;
+            let expires_block = block_num.saturating_add(RESERVATION_TTL_BLOCKS);
             m.reservations_set.insert(
                 symbol.as_str().to_string(),
                 ReservationRecord {
@@ -5014,9 +5146,19 @@ fn execute_l1_transfer(
             } else {
                 hive_amount
             };
+            // SECURITY_V5: after SECURITY_V4 adjusts a partial claim's price downward, ensure it
+            // still satisfies the order's `min_fill_hive` (full sweeps are exempt).
+            if block_num >= SECURITY_V5_ACTIVATION_BLOCK
+                && expected_hive < order.min_fill_hive
+                && tok_amt < order.sell_available
+            {
+                return Err(EngineError::Rejected(
+                    "adjusted expected_hive below order min_fill_hive".into(),
+                ));
+            }
 
             let claim_id = read_meta_u64_w(w, "next_claim_id")?;
-            let expires_block = block_num + CLAIM_WINDOW_BLOCKS;
+            let expires_block = block_num.saturating_add(CLAIM_WINDOW_BLOCKS);
             order.sell_available -= tok_amt;
             order.sell_claimed = order
                 .sell_claimed
@@ -5200,7 +5342,29 @@ fn execute_l1_transfer(
                     o
                 }),
             };
+            let mut dust_refunded = 0u128;
             if let Some(mut order) = order {
+                if block_num >= SECURITY_V5_ACTIVATION_BLOCK
+                    && order.status == OrderStatus::Open
+                    && order.sell_claimed == 0
+                    && order.sell_available > 0
+                {
+                    let rem_hive_u256 = floor_div(
+                        U256::from(order.sell_available)
+                            .checked_mul(U256::from(order.want_hive))
+                            .ok_or(ProtocolError::Overflow)?,
+                        U256::from(order.sell_total),
+                    )?;
+                    if rem_hive_u256.is_zero() {
+                        dust_refunded = order.sell_available;
+                        let seller_bal = staged_balance(w, &m, &order.seller, &order.token)?
+                            .checked_add(dust_refunded)
+                            .ok_or(ProtocolError::Overflow)?;
+                        m.balances
+                            .insert(balance_key(&order.seller, &order.token), seller_bal);
+                        order.sell_available = 0;
+                    }
+                }
                 if order.sell_available == 0 && order.sell_claimed == 0 && order.status == OrderStatus::Open {
                     order.status = OrderStatus::Filled;
                     m.open_orders_expiry_del.insert((order.expiry_block, oid));
@@ -5229,6 +5393,9 @@ fn execute_l1_transfer(
             });
             if late {
                 details["late"] = serde_json::Value::Bool(true);
+            }
+            if dust_refunded > 0 {
+                details["dust_refunded"] = serde_json::json!(dust_refunded.to_string());
             }
             m.events.push(("order.filled".into(), buyer, details));
             // Candles use the order's price; any overpayment is a tip to the seller, not a trade price.
@@ -5615,8 +5782,9 @@ fn apply_mutations(
         if !finished.is_empty() {
             let due = block_num.saturating_add(terminal_retention_blocks());
             let mut queue = w.open_table(PRUNE_QUEUE)?;
+            let mut due_tbl = w.open_table(PRUNE_DUE)?;
             for (tag, id) in finished {
-                queue.insert((due, tag, id), ())?;
+                schedule_prune(&mut queue, &mut due_tbl, tag, id, due)?;
             }
         }
     }
@@ -5790,6 +5958,33 @@ fn compute_checkpoint_hashes(
         hash_u64_pair_set!(b"active_claims_by_expiry", ACTIVE_CLAIMS_BY_EXPIRY);
         hash_u64_pair_set!(b"open_intents_by_expiry", OPEN_INTENTS_BY_EXPIRY);
         hash_u64_pair_set!(b"pending_unstakes_by_unlock", PENDING_UNSTAKES_BY_UNLOCK);
+    }
+
+    // STATE_PRUNE: cover the prune schedule tables in checkpoints so any queue divergence is
+    // caught immediately at the next checkpoint instead of waiting `TERMINAL_RECORD_RETENTION_BLOCKS`.
+    if block_num >= STATE_PRUNE_ACTIVATION_BLOCK {
+        hash_framed(&mut h, b"prune_queue");
+        {
+            let t = w.open_table(PRUNE_QUEUE)?;
+            for entry in t.iter()? {
+                let (k, _) = entry?;
+                let (due, tag, id) = k.value();
+                h.update(&due.to_be_bytes());
+                h.update(&[tag]);
+                h.update(&id.to_be_bytes());
+            }
+        }
+        hash_framed(&mut h, b"prune_due");
+        {
+            let t = w.open_table(PRUNE_DUE)?;
+            for entry in t.iter()? {
+                let (k, v) = entry?;
+                let (tag, id) = k.value();
+                h.update(&[tag]);
+                h.update(&id.to_be_bytes());
+                h.update(&v.value().to_be_bytes());
+            }
+        }
     }
 
     Ok((h.root.finalize(), h.challenge.finalize()))
@@ -6147,10 +6342,29 @@ fn advance_hp_launch_pool(hp: &mut HpLaunchState, block_num: u64) -> Result<(), 
             old_elapsed,
             new_elapsed,
         )?;
-        if emitted > 0 {
+        if emitted > 0 || (block_num >= SECURITY_V5_ACTIVATION_BLOCK && hp.acc_remainder.is_some()) {
             let prev_acc = parse_u256_str(&hp.acc_tokens_per_vest)?;
-            let delta_acc = (U256::from(emitted) * U256::from(REWARD_ACC_SCALE))
-                / U256::from(hp.total_delegated_vests);
+            let vests = U256::from(hp.total_delegated_vests);
+            let delta_acc = if block_num >= SECURITY_V5_ACTIVATION_BLOCK {
+                let prev_rem = match hp.acc_remainder.as_deref() {
+                    Some(s) => parse_u256_str(s)?,
+                    None => U256::ZERO,
+                };
+                let scaled = U256::from(emitted)
+                    .checked_mul(U256::from(REWARD_ACC_SCALE))
+                    .and_then(|v| v.checked_add(prev_rem))
+                    .ok_or(ProtocolError::Overflow)?;
+                let delta = scaled / vests;
+                let next_rem = scaled % vests;
+                hp.acc_remainder = if next_rem.is_zero() {
+                    None
+                } else {
+                    Some(next_rem.to_string())
+                };
+                delta
+            } else {
+                (U256::from(emitted) * U256::from(REWARD_ACC_SCALE)) / vests
+            };
             let next_acc = prev_acc
                 .checked_add(delta_acc)
                 .ok_or(ProtocolError::Overflow)?;

@@ -37,11 +37,15 @@ const MAX_BLOCKING_QUERIES: usize = 32;
 /// for at most this long.
 const MARKETS_CACHE_TTL: Duration = Duration::from_secs(3);
 
-/// Holder lists, staker lists and the usage leaderboard read whole tables. Each listener runs
-/// one such query at a time and reuses an answer for the same request while the synced block is
-/// unchanged, for at most this long.
+/// Holder lists, staker lists and the usage leaderboard read whole tables. Each listener caches
+/// the full sorted scan per base key (`holders:{sym}`, `stakers:{sym}`, `leaderboard:{bucket}`)
+/// while the synced block is unchanged, slicing `offset`/`limit` in memory and capping concurrent
+/// heavy scans via `scan_permits` without holding a global mutex across `.await`.
 const SCAN_CACHE_TTL: Duration = Duration::from_secs(3);
 const SCAN_CACHE_MAX_ENTRIES: usize = 64;
+const MAX_CONCURRENT_HEAVY_SCANS: usize = 2;
+const MAX_SCAN_OFFSET: usize = 10_000;
+const LEADERBOARD_WINDOW_QUANTUM_BLOCKS: u64 = 1_200; // 1 hour
 
 /// `/health` returns 503 when the chain's last irreversible block has not advanced for this long.
 pub const DEFAULT_HEALTH_MAX_LIB_STALL: Duration = Duration::from_secs(300);
@@ -96,19 +100,24 @@ pub struct AppState {
     /// Set only by [`build_internal_router`]: `/v1/challenge` answers for any operator.
     internal: bool,
     engine_permits: Arc<Semaphore>,
+    scan_permits: Arc<Semaphore>,
     markets_cache: Arc<tokio::sync::Mutex<Option<MarketsCache>>>,
-    scan_cache: Arc<tokio::sync::Mutex<ScanCache>>,
+    scan_cache: Arc<Mutex<ScanCache>>,
 }
 
 struct ScanCache {
     synced_block: u64,
     at: Instant,
-    bodies: HashMap<String, axum::body::Bytes>,
+    entries: HashMap<String, (Instant, Arc<serde_json::Value>)>,
 }
 
 impl ScanCache {
     fn new(synced_block: u64) -> Self {
-        Self { synced_block, at: Instant::now(), bodies: HashMap::new() }
+        Self {
+            synced_block,
+            at: Instant::now(),
+            entries: HashMap::new(),
+        }
     }
 }
 
@@ -137,8 +146,9 @@ impl AppState {
             operator_account: None,
             internal: false,
             engine_permits: Arc::new(Semaphore::new(MAX_BLOCKING_QUERIES)),
+            scan_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_HEAVY_SCANS)),
             markets_cache: Arc::new(tokio::sync::Mutex::new(None)),
-            scan_cache: Arc::new(tokio::sync::Mutex::new(ScanCache::new(0))),
+            scan_cache: Arc::new(Mutex::new(ScanCache::new(0))),
         }
     }
 
@@ -505,7 +515,8 @@ pub fn build_internal_router(state: AppState) -> Router {
     build_router(AppState {
         internal: true,
         engine_permits: Arc::new(Semaphore::new(MAX_BLOCKING_QUERIES)),
-        scan_cache: Arc::new(tokio::sync::Mutex::new(ScanCache::new(0))),
+        scan_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_HEAVY_SCANS)),
+        scan_cache: Arc::new(Mutex::new(ScanCache::new(0))),
         ..state.without_public_limits()
     })
 }
@@ -703,47 +714,68 @@ where
     }
 }
 
-/// Run one whole-table list query through this listener's scan cache (see [`SCAN_CACHE_TTL`]).
-/// `f` returns `None` for "not found"; only found results are stored.
-async fn cached_scan<F>(
+/// Fetch a whole-table scan value through this listener's scan cache without holding the cache
+/// mutex across `.await`. Cache misses acquire a bounded `scan_permits` slot and evict only the
+/// oldest entry when at capacity instead of clearing the whole cache.
+async fn cached_scan_value<F>(
     ctx: &'static str,
     st: &AppState,
     key: String,
     not_found: &'static str,
     f: F,
-) -> Response
+) -> Result<Arc<serde_json::Value>, Response>
 where
     F: FnOnce(&Engine) -> Result<Option<serde_json::Value>, EngineError> + Send + 'static,
 {
-    let json_body = |b: axum::body::Bytes| {
-        ([(header::CONTENT_TYPE, "application/json")], b).into_response()
-    };
-    // Held across the computation: one scan at a time, and concurrent misses wait for it.
-    let mut cache = st.scan_cache.lock().await;
-    let synced = match run_engine(ctx, st, |e| e.synced_block()).await {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
-    if cache.synced_block != synced
-        || cache.at.elapsed() >= SCAN_CACHE_TTL
-        || cache.bodies.len() >= SCAN_CACHE_MAX_ENTRIES
+    let synced = run_engine(ctx, st, |e| e.synced_block()).await?;
     {
-        *cache = ScanCache::new(synced);
-    }
-    if let Some(body) = cache.bodies.get(&key) {
-        return json_body(body.clone());
-    }
-    match run_engine(ctx, st, f).await {
-        Ok(Some(value)) => {
-            let body = match serde_json::to_vec(&value) {
-                Ok(v) => axum::body::Bytes::from(v),
-                Err(e) => return internal_err(ctx, e),
-            };
-            cache.bodies.insert(key, body.clone());
-            json_body(body)
+        let mut cache = st.scan_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.synced_block != synced || cache.at.elapsed() >= SCAN_CACHE_TTL {
+            *cache = ScanCache::new(synced);
+        } else if let Some((ts, val)) = cache.entries.get_mut(&key) {
+            *ts = Instant::now();
+            return Ok(Arc::clone(val));
         }
-        Ok(None) => api_err(StatusCode::NOT_FOUND, "NOT_FOUND", not_found),
-        Err(resp) => resp,
+    }
+
+    let _scan_permit = st
+        .scan_permits
+        .acquire()
+        .await
+        .map_err(|_| api_err(StatusCode::SERVICE_UNAVAILABLE, "BUSY", "scan queue closed"))?;
+
+    // Re-check after acquiring the scan permit in case a concurrent caller just populated it.
+    {
+        let mut cache = st.scan_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.synced_block == synced && cache.at.elapsed() < SCAN_CACHE_TTL {
+            if let Some((ts, val)) = cache.entries.get_mut(&key) {
+                *ts = Instant::now();
+                return Ok(Arc::clone(val));
+            }
+        }
+    }
+
+    match run_engine(ctx, st, f).await? {
+        Some(value) => {
+            let arc = Arc::new(value);
+            let mut cache = st.scan_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.synced_block != synced || cache.at.elapsed() >= SCAN_CACHE_TTL {
+                *cache = ScanCache::new(synced);
+            }
+            if cache.entries.len() >= SCAN_CACHE_MAX_ENTRIES && !cache.entries.contains_key(&key) {
+                if let Some(oldest_key) = cache
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.entries.remove(&oldest_key);
+                }
+            }
+            cache.entries.insert(key, (Instant::now(), Arc::clone(&arc)));
+            Ok(arc)
+        }
+        None => Err(api_err(StatusCode::NOT_FOUND, "NOT_FOUND", not_found)),
     }
 }
 
@@ -975,21 +1007,42 @@ async fn list_token_holders(
     let sym = symbol.to_ascii_uppercase();
     let sym_resp = sym.clone();
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
-    let offset = q.offset.unwrap_or(0);
-    let key = format!("holders:{sym}:{limit}:{offset}");
-    cached_scan("list_token_holders", &st, key, "token not found", move |e| {
-        if e.get_token(&sym)?.is_none() {
-            return Ok(None);
-        }
-        let (holders, total_holders) = e.list_symbol_holders(&sym, limit, offset)?;
-        Ok(Some(json!({
-            "ok": true,
-            "symbol": sym_resp,
-            "total_holders": total_holders,
-            "holders": holders,
-        })))
-    })
+    let offset = q.offset.unwrap_or(0).min(MAX_SCAN_OFFSET);
+    let key = format!("holders:{sym}");
+    let cached = match cached_scan_value(
+        "list_token_holders",
+        &st,
+        key,
+        "token not found",
+        move |e| {
+            if e.get_token(&sym)?.is_none() {
+                return Ok(None);
+            }
+            let (holders, total_holders) =
+                e.list_symbol_holders(&sym, MAX_SCAN_OFFSET + 500, 0)?;
+            Ok(Some(json!({
+                "total_holders": total_holders,
+                "holders": holders,
+            })))
+        },
+    )
     .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let total_holders = cached["total_holders"].as_u64().unwrap_or(0);
+    let page: Vec<serde_json::Value> = cached["holders"]
+        .as_array()
+        .map(|arr| arr.iter().skip(offset).take(limit).cloned().collect())
+        .unwrap_or_default();
+    Json(json!({
+        "ok": true,
+        "symbol": sym_resp,
+        "total_holders": total_holders,
+        "holders": page,
+    }))
+    .into_response()
 }
 
 async fn list_hp_launch_delegators(
@@ -1035,13 +1088,22 @@ async fn list_stakers(
     let sym = symbol.to_ascii_uppercase();
     let sym_resp = sym.clone();
     let limit = q.limit.unwrap_or(200).clamp(1, 500);
-    let offset = q.offset.unwrap_or(0);
-    let key = format!("stakers:{sym}:{limit}:{offset}");
-    cached_scan("list_stakers", &st, key, "token not found", move |e| {
-        let stakers = e.list_symbol_stakers(&sym, limit, offset)?;
-        Ok(Some(json!({ "ok": true, "symbol": sym_resp, "stakers": stakers })))
+    let offset = q.offset.unwrap_or(0).min(MAX_SCAN_OFFSET);
+    let key = format!("stakers:{sym}");
+    let cached = match cached_scan_value("list_stakers", &st, key, "token not found", move |e| {
+        let stakers = e.list_symbol_stakers(&sym, MAX_SCAN_OFFSET + 500, 0)?;
+        Ok(Some(json!({ "stakers": stakers })))
     })
     .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let page: Vec<serde_json::Value> = cached["stakers"]
+        .as_array()
+        .map(|arr| arr.iter().skip(offset).take(limit).cloned().collect())
+        .unwrap_or_default();
+    Json(json!({ "ok": true, "symbol": sym_resp, "stakers": page })).into_response()
 }
 
 async fn get_balances(State(st): State<AppState>, Path(account): Path<String>) -> Response {
@@ -1169,11 +1231,17 @@ struct OrdersQuery {
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
+    claim_buyer: Option<String>,
+    #[serde(default)]
     limit: Option<usize>,
 }
 
 async fn list_orders(State(st): State<AppState>, Query(q): Query<OrdersQuery>) -> Response {
     let tok = q.token.map(|s| s.to_ascii_uppercase());
+    let claim_buyer = q
+        .claim_buyer
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
     let status = match q.status.as_deref() {
         None | Some("open") => Some(OrderStatus::Open),
         Some("all") => None,
@@ -1191,7 +1259,8 @@ async fn list_orders(State(st): State<AppState>, Query(q): Query<OrdersQuery>) -
     let limit = q.limit.unwrap_or(100).clamp(1, 200);
     match run_engine("list_orders", &st, move |e| {
         let orders = e.list_orders(tok.as_deref(), status, limit)?;
-        let active_claims = e.list_active_claims(tok.as_deref(), limit)?;
+        let active_claims =
+            e.list_active_claims_filtered(tok.as_deref(), claim_buyer.as_deref(), limit)?;
         Ok((orders, active_claims))
     })
     .await
@@ -1217,6 +1286,10 @@ struct IntentsQuery {
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
+    after_expiry_block: Option<u64>,
+    #[serde(default)]
+    after_intent_id: Option<u64>,
+    #[serde(default)]
     limit: Option<usize>,
 }
 
@@ -1224,6 +1297,10 @@ async fn list_intents(State(st): State<AppState>, Query(q): Query<IntentsQuery>)
     let tok = q.token.map(|s| s.to_ascii_uppercase());
     let seller = q.seller.map(|s| s.to_ascii_lowercase());
     let solver = q.solver.map(|s| s.to_ascii_lowercase());
+    let after_cursor = match (q.after_expiry_block, q.after_intent_id) {
+        (Some(exp), Some(iid)) => Some((exp, iid)),
+        _ => None,
+    };
     let status = match q.status.as_deref() {
         None | Some("open") => Some(IntentStatus::Open),
         Some("all") => None,
@@ -1240,11 +1317,12 @@ async fn list_intents(State(st): State<AppState>, Query(q): Query<IntentsQuery>)
     };
     let limit = q.limit.unwrap_or(100).clamp(1, 200);
     match run_engine("list_intents", &st, move |e| {
-        e.list_intents(
+        e.list_intents_paged(
             tok.as_deref(),
             seller.as_deref(),
             solver.as_deref(),
             status,
+            after_cursor,
             limit,
         )
     })
@@ -1355,14 +1433,29 @@ async fn usage_leaderboard(
     State(st): State<AppState>,
     Query(q): Query<LeaderboardQuery>,
 ) -> Response {
-    let window = q
+    let requested_window = q
         .window_blocks
         .unwrap_or(hivedex_protocol::HISTORY_RETENTION_BLOCKS)
         .clamp(1, hivedex_protocol::HISTORY_RETENTION_BLOCKS);
+    // On the public listener, quantize windows to 1-hour (1,200-block) buckets so arbitrary
+    // `window_blocks` values cannot bust the scan cache.
+    let window = if !st.internal && requested_window > LEADERBOARD_WINDOW_QUANTUM_BLOCKS {
+        ((requested_window + LEADERBOARD_WINDOW_QUANTUM_BLOCKS / 2)
+            / LEADERBOARD_WINDOW_QUANTUM_BLOCKS)
+            .saturating_mul(LEADERBOARD_WINDOW_QUANTUM_BLOCKS)
+            .clamp(
+                LEADERBOARD_WINDOW_QUANTUM_BLOCKS,
+                hivedex_protocol::HISTORY_RETENTION_BLOCKS,
+            )
+    } else if !st.internal {
+        LEADERBOARD_WINDOW_QUANTUM_BLOCKS
+    } else {
+        requested_window
+    };
     let limit = q.limit.unwrap_or(25).clamp(1, 100);
-    let key = format!("leaderboard:{window}:{limit}");
-    cached_scan("usage_leaderboard", &st, key, "not found", move |e| {
-        let (from_block, to_block, rows, truncated) = e.usage_leaderboard(window, limit)?;
+    let key = format!("leaderboard:{window}");
+    let cached = match cached_scan_value("usage_leaderboard", &st, key, "not found", move |e| {
+        let (from_block, to_block, rows, truncated) = e.usage_leaderboard(window, 100)?;
         let formatted: Vec<serde_json::Value> = rows
             .into_iter()
             .enumerate()
@@ -1377,7 +1470,6 @@ async fn usage_leaderboard(
             })
             .collect();
         Ok(Some(json!({
-            "ok": true,
             "from_block": from_block,
             "to_block": to_block,
             "window_blocks": window,
@@ -1386,6 +1478,23 @@ async fn usage_leaderboard(
         })))
     })
     .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let rows: Vec<serde_json::Value> = cached["rows"]
+        .as_array()
+        .map(|arr| arr.iter().take(limit).cloned().collect())
+        .unwrap_or_default();
+    Json(json!({
+        "ok": true,
+        "from_block": cached["from_block"],
+        "to_block": cached["to_block"],
+        "window_blocks": cached["window_blocks"],
+        "truncated": cached["truncated"],
+        "rows": rows,
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1786,19 +1895,19 @@ mod tests {
         assert_eq!(code, StatusCode::OK);
         assert_eq!(first["total_holders"], 1);
         {
-            let cache = st.scan_cache.lock().await;
-            assert_eq!((cache.synced_block, cache.bodies.len()), (100, 1));
+            let cache = st.scan_cache.lock().unwrap();
+            assert_eq!((cache.synced_block, cache.entries.len()), (100, 1));
         }
-        // The same request is answered from the stored body; another page is its own entry.
+        // Repeated requests with different page params slice from the SAME cached entry.
         let (_, again) = get_json(&app, "/v1/tokens/cached/holders").await;
         assert_eq!(again, first);
-        assert_eq!(st.scan_cache.lock().await.bodies.len(), 1);
-        get_json(&app, "/v1/tokens/CACHED/holders?limit=5").await;
-        assert_eq!(st.scan_cache.lock().await.bodies.len(), 2);
+        assert_eq!(st.scan_cache.lock().unwrap().entries.len(), 1);
+        get_json(&app, "/v1/tokens/CACHED/holders?limit=5&offset=0").await;
+        assert_eq!(st.scan_cache.lock().unwrap().entries.len(), 1);
         // Errors are not stored.
         let (code, _) = get_json(&app, "/v1/tokens/NOSUCH/holders").await;
         assert_eq!(code, StatusCode::NOT_FOUND);
-        assert_eq!(st.scan_cache.lock().await.bodies.len(), 2);
+        assert_eq!(st.scan_cache.lock().unwrap().entries.len(), 1);
 
         // A new block is never answered from the previous block's entries.
         st.engine
@@ -1809,8 +1918,8 @@ mod tests {
             .unwrap();
         let (_, v) = get_json(&app, "/v1/tokens/CACHED/holders").await;
         assert_eq!(v["total_holders"], 2);
-        let cache = st.scan_cache.lock().await;
-        assert_eq!((cache.synced_block, cache.bodies.len()), (101, 1));
+        let cache = st.scan_cache.lock().unwrap();
+        assert_eq!((cache.synced_block, cache.entries.len()), (101, 1));
     }
 
     #[tokio::test]

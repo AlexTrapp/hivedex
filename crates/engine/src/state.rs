@@ -23,6 +23,10 @@ pub struct HpLaunchState {
     pub total_delegated_vests: u128,
     /// `U256` base-10 string scaled by `REWARD_ACC_SCALE` (`10^18`).
     pub acc_tokens_per_vest: String,
+    /// SECURITY_V5: carried remainder (`< total_delegated_vests`) of
+    /// `(emitted * 10^18 + rem) % total_delegated_vests`, omitted when zero so pre-activation JSON is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acc_remainder: Option<String>,
 }
 
 /// Per-delegator HP Delegation Fair Launch state persisted in `HP_DELEGATORS`.
@@ -65,6 +69,10 @@ pub struct StakeRewardPoolState {
     pub total_distributed: u128,
     #[serde(with = "u128_str")]
     pub total_claimed: u128,
+    /// SECURITY_V5: carried remainder (`< total_owned_stake`) of
+    /// `(amount * 10^18 + rem) % total_owned_stake`, omitted when zero so pre-activation JSON is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acc_remainder: Option<String>,
 }
 
 impl Default for StakeRewardPoolState {
@@ -74,6 +82,7 @@ impl Default for StakeRewardPoolState {
             acc_reward_per_share: "0".into(),
             total_distributed: 0,
             total_claimed: 0,
+            acc_remainder: None,
         }
     }
 }

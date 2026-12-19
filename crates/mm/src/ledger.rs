@@ -131,9 +131,12 @@ pub struct PendingProfitSplit {
 }
 
 impl PendingProfitSplit {
-    /// See [`pending_ready`].
+    /// Ready for reconciliation once the signed tx has expired on chain (`PENDING_SETTLE_SECS`).
+    /// Unlike per-intent markers, has no upper age cap so a >1h outage cannot permanently deadlock
+    /// future profit splits (`history_reaches_back` still fails closed as `Unknown` if history
+    /// no longer covers `since_unix`).
     pub fn ready(&self, now_unix: u64) -> bool {
-        in_reconcile_window(self.since_unix, now_unix)
+        now_unix >= self.since_unix.saturating_add(crate::hive_tx::PENDING_SETTLE_SECS)
     }
 }
 
@@ -419,6 +422,20 @@ impl MmLedger {
         let r = self.db.begin_read()?;
         let t = r.open_table(TOKEN_DAILY_SPENT_HIVE)?;
         Ok(t.get(key.as_str())?.map(|v| v.value()).unwrap_or(0))
+    }
+
+    /// Read-only lookup of per-token state (returns `None` if not yet initialized; never writes).
+    pub fn get_token_state(&self, token: &str) -> Result<Option<TokenMarketState>> {
+        let r = self.db.begin_read()?;
+        let t = r.open_table(TOKEN_STATE)?;
+        if let Some(v) = t.get(token)? {
+            if let Ok(st) = serde_json::from_str::<TokenMarketState>(v.value()) {
+                if st.fair_price_hive > 0.0 {
+                    return Ok(Some(st));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Load isolated per-token state, initializing with `initial_price_hive` on first sight.
