@@ -1081,6 +1081,15 @@ impl Engine {
         token: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ClaimRecord>, EngineError> {
+        self.list_active_claims_filtered(token, None, limit)
+    }
+
+    pub fn list_active_claims_filtered(
+        &self,
+        token: Option<&str>,
+        buyer: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ClaimRecord>, EngineError> {
         let r = self.begin_read()?;
         let t = r.open_table(CLAIMS)?;
         let idx = r.open_table(ACTIVE_CLAIMS_BY_EXPIRY)?;
@@ -1101,6 +1110,11 @@ impl Engine {
                     continue;
                 }
             }
+            if let Some(b) = buyer {
+                if c.buyer != b {
+                    continue;
+                }
+            }
             out.push(c);
             if out.len() >= limit {
                 break;
@@ -1117,13 +1131,33 @@ impl Engine {
         status: Option<IntentStatus>,
         limit: usize,
     ) -> Result<Vec<IntentRecord>, EngineError> {
+        self.list_intents_paged(token, seller, solver, status, None, limit)
+    }
+
+    /// Paginated intent listing. When `status == Some(IntentStatus::Open)` and `after_cursor`
+    /// is `Some((expiry_block, intent_id))`, resumes strictly after that `(expiry_block, intent_id)`
+    /// in `OPEN_INTENTS_BY_EXPIRY` so solvers can walk past short-TTL spam pages.
+    pub fn list_intents_paged(
+        &self,
+        token: Option<&str>,
+        seller: Option<&str>,
+        solver: Option<&str>,
+        status: Option<IntentStatus>,
+        after_cursor: Option<(u64, u64)>,
+        limit: usize,
+    ) -> Result<Vec<IntentRecord>, EngineError> {
         let r = self.begin_read()?;
         let t = r.open_table(INTENTS)?;
         let mut out = Vec::new();
         let cap = limit.clamp(1, 200);
         if status == Some(IntentStatus::Open) {
             let idx = r.open_table(OPEN_INTENTS_BY_EXPIRY)?;
-            for entry in idx.iter()? {
+            let start = match after_cursor {
+                Some((exp, u64::MAX)) => (exp.saturating_add(1), 0u64),
+                Some((exp, iid)) => (exp, iid + 1),
+                None => (0u64, 0u64),
+            };
+            for entry in idx.range(start..)? {
                 let (k, _) = entry?;
                 let iid = k.value().1;
                 let Some(v) = t.get(iid)? else {
@@ -1273,6 +1307,10 @@ impl Engine {
                 .saturating_mul(U256::from(o.want_hive))
                 / U256::from(o.sell_total);
             let rem_hive = u128::try_from(rem_hive_u256).unwrap_or(u128::MAX);
+            // Skip unclaimable dust orders (`rem_hive == 0`) so they cannot pin `best_ask_hive`.
+            if rem_hive == 0 {
+                continue;
+            }
             let slot = ask_by_sym.entry(o.token.into_owned()).or_insert((None, 0, 0));
             if unit_price > 0.0 {
                 slot.0 = Some(match slot.0 {

@@ -286,13 +286,21 @@ export function buildTokenIssue(params: {
   amountRaw: string;
   memo?: string;
 }): HiveCustomJsonTuple {
-  return makeCustomJson(params.issuer, {
-    op: 'token.issue',
-    symbol: assertValidSymbol(params.symbol),
-    to: assertValidHiveAccount(params.to),
-    amount: parseU128(params.amountRaw, 'amountRaw').toString(),
-    ...(params.memo ? { memo: params.memo } : {}),
-  });
+  const issuer = assertValidHiveAccount(params.issuer);
+  const to = assertValidHiveAccount(params.to);
+  if (to === 'null') throw new Error('to cannot be @null');
+  const amt = parseU128(params.amountRaw, 'amountRaw');
+  if (amt === BigInt(0)) throw new Error('amountRaw must be > 0');
+  return assertPayloadFits(
+    makeCustomJson(issuer, {
+      op: 'token.issue',
+      symbol: assertValidSymbol(params.symbol),
+      to,
+      amount: amt.toString(),
+      ...(params.memo ? { memo: params.memo } : {}),
+    }),
+    params.memo,
+  );
 }
 
 function encodeBatchRecipients(
@@ -405,11 +413,13 @@ export function buildTokenStake(params: {
 }): HiveCustomJsonTuple {
   const amt = parseU128(params.amountRaw, 'amountRaw');
   if (amt === BigInt(0)) throw new Error('amountRaw must be > 0');
+  const to = params.to ? assertValidHiveAccount(params.to) : undefined;
+  if (to === 'null') throw new Error('to cannot be @null');
   return makeCustomJson(params.sender, {
     op: 'token.stake',
     symbol: assertValidSymbol(params.symbol),
     amount: amt.toString(),
-    ...(params.to ? { to: assertValidHiveAccount(params.to) } : {}),
+    ...(to ? { to } : {}),
   });
 }
 
@@ -465,12 +475,16 @@ export function buildTokenDelegate(params: {
   to: string;
   amountRaw: string;
 }): HiveCustomJsonTuple {
+  const sender = assertValidHiveAccount(params.sender);
+  const to = assertValidHiveAccount(params.to);
+  if (to === 'null') throw new Error('to cannot be @null');
+  if (to === sender) throw new Error('to cannot be sender');
   const amt = parseU128(params.amountRaw, 'amountRaw');
   if (amt === BigInt(0)) throw new Error('amountRaw must be > 0');
-  return makeCustomJson(params.sender, {
+  return makeCustomJson(sender, {
     op: 'token.delegate',
     symbol: assertValidSymbol(params.symbol),
-    to: assertValidHiveAccount(params.to),
+    to,
     amount: amt.toString(),
   });
 }
@@ -498,13 +512,22 @@ export function buildTokenTransfer(params: {
   amountRaw: string;
   memo?: string;
 }): HiveCustomJsonTuple {
-  return makeCustomJson(params.sender, {
-    op: 'token.transfer',
-    symbol: assertValidSymbol(params.symbol),
-    to: assertValidHiveAccount(params.to),
-    amount: parseU128(params.amountRaw, 'amountRaw').toString(),
-    ...(params.memo ? { memo: params.memo } : {}),
-  });
+  const sender = assertValidHiveAccount(params.sender);
+  const to = assertValidHiveAccount(params.to);
+  if (to === 'null') throw new Error('to cannot be @null');
+  if (to === sender) throw new Error('to cannot be sender');
+  const amt = parseU128(params.amountRaw, 'amountRaw');
+  if (amt === BigInt(0)) throw new Error('amountRaw must be > 0');
+  return assertPayloadFits(
+    makeCustomJson(sender, {
+      op: 'token.transfer',
+      symbol: assertValidSymbol(params.symbol),
+      to,
+      amount: amt.toString(),
+      ...(params.memo ? { memo: params.memo } : {}),
+    }),
+    params.memo,
+  );
 }
 
 /** Batch-transfer tokens to 1..=200 recipients in one atomic Active-key custom_json op. */
@@ -533,12 +556,17 @@ export function buildTokenBurn(params: {
   amountRaw: string;
   memo?: string;
 }): HiveCustomJsonTuple {
-  return makeCustomJson(params.sender, {
-    op: 'token.burn',
-    symbol: assertValidSymbol(params.symbol),
-    amount: parseU128(params.amountRaw, 'amountRaw').toString(),
-    ...(params.memo ? { memo: params.memo } : {}),
-  });
+  const amt = parseU128(params.amountRaw, 'amountRaw');
+  if (amt === BigInt(0)) throw new Error('amountRaw must be > 0');
+  return assertPayloadFits(
+    makeCustomJson(params.sender, {
+      op: 'token.burn',
+      symbol: assertValidSymbol(params.symbol),
+      amount: amt.toString(),
+      ...(params.memo ? { memo: params.memo } : {}),
+    }),
+    params.memo,
+  );
 }
 
 /** Post a Token -> native L1 HIVE sell order (Active key). Amounts are raw integers (HIVE has 3 decimals). */
@@ -558,6 +586,9 @@ export function buildOrderCreate(params: {
   const minFill = params.minFillHiveRaw ? parseU128(params.minFillHiveRaw, 'minFillHiveRaw') : undefined;
   if (minFill !== undefined && (minFill < minHive || minFill > wantHive)) {
     throw new Error('minFillHiveRaw must be 0.100 HIVE (100 raw)..=wantHiveRaw');
+  }
+  if (!Number.isInteger(params.expiryBlock) || params.expiryBlock <= 0) {
+    throw new Error('expiryBlock must be a positive integer');
   }
   return makeCustomJson(params.seller, {
     op: 'order.create',
@@ -627,10 +658,19 @@ export function buildOrderFill(params: {
   if (!Number.isInteger(params.claimId) || params.claimId <= 0) {
     throw new Error('claimId must be a positive integer');
   }
+  const buyer = assertValidHiveAccount(params.buyer);
+  const seller = assertValidHiveAccount(params.seller);
+  if (buyer === seller) {
+    throw new Error('buyer cannot be seller');
+  }
+  const amt = parseU128(params.l1AmountRaw, 'l1AmountRaw');
+  if (amt === BigInt(0)) {
+    throw new Error('l1AmountRaw must be > 0');
+  }
   return makeHiveTransfer(
-    params.buyer,
-    params.seller,
-    parseU128(params.l1AmountRaw, 'l1AmountRaw'),
+    buyer,
+    seller,
+    amt,
     `hivedex:fill:${params.claimId}`,
   );
 }

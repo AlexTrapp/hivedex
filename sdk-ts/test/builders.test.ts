@@ -3,13 +3,20 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import * as sdk from '../dist/index.js';
 import {
+  HiveDexClient,
   buildOrderClaim,
   buildOrderCreate,
+  buildOrderFill,
+  buildTokenBurn,
   buildTokenCreate,
+  buildTokenDelegate,
+  buildTokenIssue,
   buildTokenIssueMany,
   buildTokenReserveAndCreate,
   buildTokenSetMeta,
+  buildTokenStake,
   buildTokenStakeMany,
+  buildTokenTransfer,
   buildTokenTransferMany,
   computeRequiredClaimBurn,
   formatRawAmount,
@@ -440,4 +447,102 @@ test('token.create and token.set_meta builders mirror protocol supply and metada
   }
   accepts({ name: '  ' });
   accepts({ name: 'Cafe\u0301' });
+});
+
+test('single-op token and order builders enforce consensus pre-flight checks', () => {
+  assert.throws(() => buildTokenIssue({ issuer: 'alice', symbol: 'PIZZA', to: 'bob', amountRaw: '0' }));
+  assert.throws(() => buildTokenIssue({ issuer: 'alice', symbol: 'PIZZA', to: 'null', amountRaw: '10' }));
+  assert.throws(() =>
+    buildTokenIssue({ issuer: 'alice', symbol: 'PIZZA', to: 'bob', amountRaw: '10', memo: 'x'.repeat(257) }),
+  );
+  assert.throws(() =>
+    buildTokenIssue({ issuer: 'alice', symbol: 'PIZZA', to: 'bob', amountRaw: '10', memo: 'bad\nline' }),
+  );
+
+  assert.throws(() => buildTokenTransfer({ sender: 'alice', symbol: 'PIZZA', to: 'bob', amountRaw: '0' }));
+  assert.throws(() => buildTokenTransfer({ sender: 'alice', symbol: 'PIZZA', to: 'null', amountRaw: '10' }));
+  assert.throws(() => buildTokenTransfer({ sender: 'alice', symbol: 'PIZZA', to: 'alice', amountRaw: '10' }));
+  assert.throws(() =>
+    buildTokenTransfer({ sender: 'alice', symbol: 'PIZZA', to: 'bob', amountRaw: '10', memo: 'x'.repeat(257) }),
+  );
+
+  assert.throws(() => buildTokenBurn({ sender: 'alice', symbol: 'PIZZA', amountRaw: '0' }));
+  assert.throws(() => buildTokenBurn({ sender: 'alice', symbol: 'PIZZA', amountRaw: '10', memo: 'x'.repeat(257) }));
+
+  assert.throws(() => buildTokenStake({ sender: 'alice', symbol: 'PIZZA', amountRaw: '10', to: 'null' }));
+  assert.doesNotThrow(() => buildTokenStake({ sender: 'alice', symbol: 'PIZZA', amountRaw: '10', to: 'alice' }));
+
+  assert.throws(() => buildTokenDelegate({ sender: 'alice', symbol: 'PIZZA', to: 'null', amountRaw: '10' }));
+  assert.throws(() => buildTokenDelegate({ sender: 'alice', symbol: 'PIZZA', to: 'alice', amountRaw: '10' }));
+
+  const order = { seller: 'alice', token: 'PIZZA', sellAmountRaw: '1', wantHiveRaw: '100', expiryBlock: 1 };
+  assert.throws(() => buildOrderCreate({ ...order, expiryBlock: 0 }));
+  assert.throws(() => buildOrderCreate({ ...order, expiryBlock: -5 }));
+  assert.throws(() => buildOrderCreate({ ...order, expiryBlock: 1.5 }));
+
+  assert.throws(() => buildOrderFill({ buyer: 'bob', seller: 'alice', claimId: 1, l1AmountRaw: '0' }));
+  assert.throws(() => buildOrderFill({ buyer: 'bob', seller: 'bob', claimId: 1, l1AmountRaw: '100' }));
+});
+
+test('HiveDexClient.verifyConsensus excludes unverified/404 nodes and resists height outliers', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    const jsonRes = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+    // Case 1: One lagging outlier (block 50) + two honest nodes (1000, 1002) -> quorum at 1000.
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === 'https://n1.test/v1/status') return jsonRes({ synced_block: 50, state_root: 'old' });
+      if (url === 'https://n2.test/v1/status') return jsonRes({ synced_block: 1000, state_root: 'root1000' });
+      if (url === 'https://n3.test/v1/status') return jsonRes({ synced_block: 1002, state_root: 'root1002' });
+      if (url === 'https://n3.test/v1/state-root/1000') return jsonRes({ block: 1000, state_root: 'root1000' });
+      return jsonRes({ error: { code: 'NOT_FOUND', message: 'missing' } }, 404);
+    }) as typeof fetch;
+
+    const c1 = new HiveDexClient(['https://n1.test', 'https://n2.test', 'https://n3.test']);
+    const r1 = await c1.verifyConsensus();
+    assert.equal(r1.agreed, true);
+    assert.equal(r1.commonBlock, 1000);
+    assert.deepEqual(
+      r1.checkedNodes.map((n) => n.url),
+      ['https://n2.test', 'https://n3.test'],
+    );
+    assert.deepEqual(r1.failedNodes, ['https://n1.test']);
+
+    // Case 2: Node returns 404 on /v1/state-root/1000 -> excluded from checkedNodes; 2 agreeing nodes still pass.
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === 'https://n1.test/v1/status') return jsonRes({ synced_block: 1005, state_root: 'root1005' });
+      if (url === 'https://n2.test/v1/status') return jsonRes({ synced_block: 1000, state_root: 'root1000' });
+      if (url === 'https://n3.test/v1/status') return jsonRes({ synced_block: 1002, state_root: 'root1002' });
+      if (url === 'https://n1.test/v1/state-root/1000') return jsonRes({}, 404);
+      if (url === 'https://n3.test/v1/state-root/1000') return jsonRes({ block: 1000, state_root: 'root1000' });
+      return jsonRes({}, 404);
+    }) as typeof fetch;
+
+    const c2 = new HiveDexClient(['https://n1.test', 'https://n2.test', 'https://n3.test']);
+    const r2 = await c2.verifyConsensus();
+    assert.equal(r2.agreed, true);
+    assert.deepEqual(
+      r2.checkedNodes.map((n) => n.url),
+      ['https://n2.test', 'https://n3.test'],
+    );
+    assert.deepEqual(r2.failedNodes, ['https://n1.test']);
+
+    // Case 3: Divergent state_root at commonBlock fails closed.
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === 'https://n1.test/v1/status') return jsonRes({ synced_block: 1000, state_root: 'rootA' });
+      if (url === 'https://n2.test/v1/status') return jsonRes({ synced_block: 1000, state_root: 'rootB' });
+      return jsonRes({}, 404);
+    }) as typeof fetch;
+
+    const c3 = new HiveDexClient(['https://n1.test', 'https://n2.test']);
+    const r3 = await c3.verifyConsensus();
+    assert.equal(r3.agreed, false);
+    assert.match(r3.disagreementReason ?? '', /divergence/i);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

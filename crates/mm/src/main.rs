@@ -24,8 +24,9 @@ use hivedex_engine::state::{
 };
 use hivedex_protocol::constants::{
     BATCH_TOKEN_OPS_ACTIVATION_BLOCK, CLAIM_FEE_ACCOUNT, DEFAULT_MIN_FILL_HIVE,
-    MAX_PARTNER_FEE_BPS, MIN_INTENT_HIVE_RAW, MIN_ORDER_HIVE_V2_RAW, PROTOCOL_ID,
-    PROTOCOL_TRADE_FEE_BPS, UNIFIED_MIN_TRADE_ACTIVATION_BLOCK,
+    MAX_PARTNER_FEE_BPS, MIN_CLAIM_REMAINING_ORDER_BLOCKS, MIN_INTENT_HIVE_RAW,
+    MIN_ORDER_HIVE_V2_RAW, PROTOCOL_ID, PROTOCOL_TRADE_FEE_BPS,
+    UNIFIED_MIN_TRADE_ACTIVATION_BLOCK,
 };
 use hivedex_protocol::math::{compute_bps_ceil, required_claim_burn_for_block};
 use hivedex_protocol::types::{AccountName, Symbol};
@@ -439,6 +440,8 @@ struct SharedState {
     last_hive_forward_unix: RwLock<u64>,
     last_announce_tokens: RwLock<Vec<String>>,
     last_announce_attempt_unix: RwLock<u64>,
+    /// Third-party solver accounts temporarily cooled down after letting a sweep intent expire unfilled.
+    sweep_solver_cooldowns: RwLock<BTreeMap<String, u64>>,
     last_poll_unix: AtomicU64,
     ledger: Arc<MmLedger>,
     rpc_client: Client,
@@ -1675,7 +1678,7 @@ fn build_auto_market_config(tok: &TokenRecord, seed_hive_raw: u128) -> ResolvedM
     let max_whole = (tok.max_supply as f64) / scale;
     let seed_hive = (seed_hive_raw as f64) / 1_000.0;
     let init_price = if max_whole > 0.0 && max_whole.is_finite() {
-        (seed_hive / max_whole).clamp(1e-6, 100.0)
+        (seed_hive / max_whole).clamp(1e-12, 100.0)
     } else {
         0.001
     };
@@ -1702,7 +1705,8 @@ fn build_auto_market_config(tok: &TokenRecord, seed_hive_raw: u128) -> ResolvedM
         hp_adaptive_floor: tok.hp_launch.is_some(),
         hp_curation_apr_bps: 800,
         hp_floor_discount_ratio: 0.50,
-        min_price_hive: init_price.min(1e-6),
+        // Never clamp floor upward above implied `seed_hive / max_whole` so solvency_cap governs high-supply tokens.
+        min_price_hive: 0.0,
         max_price_hive: 0.0,
     }
 }
@@ -2420,12 +2424,46 @@ fn cap_l2_fee_sell_slice_raw(
     (max_tokens_raw_f.floor() as u128).max(1)
 }
 
+/// Maximum multiple of the official solver quote (or candle ref) accepted from a third-party solver
+/// during L2 fee sweeping; rejects fake highball quotes intended to grief-lock fee tokens.
+const L2_FEE_SWEEP_MAX_THIRD_PARTY_PREMIUM: f64 = 1.5;
+const L2_FEE_SWEEP_SOLVER_COOLDOWN_SECS: u64 = 1_800;
+
+/// Returns `Some(rem_hive_raw)` when `ord` is strictly claimable within `max_hive_raw`
+/// (enough blocks before expiry, remaining depth >= effective min_fill, and min_fill affordable).
+fn claimable_ask_rem_hive(
+    ord: &OrderRecord,
+    head_block: u64,
+    active_min_order_hive: u128,
+    max_hive_raw: u128,
+) -> Option<u128> {
+    if ord.sell_available == 0 || ord.sell_total == 0 || ord.want_hive == 0 {
+        return None;
+    }
+    // Require MIN_CLAIM_REMAINING_ORDER_BLOCKS (30) + 20 blocks headroom past live Hive head.
+    if ord.expiry_block < head_block.saturating_add(MIN_CLAIM_REMAINING_ORDER_BLOCKS + 20) {
+        return None;
+    }
+    let rem_hive_u256 =
+        (U256::from(ord.sell_available) * U256::from(ord.want_hive)) / U256::from(ord.sell_total);
+    let rem_hive = u128::try_from(rem_hive_u256).ok()?;
+    let min_req = ord.min_fill_hive.max(active_min_order_hive);
+    if rem_hive < min_req {
+        return None;
+    }
+    if max_hive_raw > 0 && min_req > max_hive_raw {
+        return None;
+    }
+    Some(rem_hive)
+}
+
 /// Choose the highest valid solver quote for sweeping an L2 fee token to HIVE.
 /// - Rejects dust quotes below `MIN_INTENT_HIVE_RAW` (0.100 HIVE).
 /// - When a 1h candle reference exists, rejects rogue/lowball quotes below `L2_FEE_SWEEP_MIN_CANDLE_RATIO` (60%).
 /// - When no candle history exists yet, only trusts quotes from `OFFICIAL_RPC_ACCOUNT` (`hive-swap.com`).
 /// - A third-party quote is accepted only when `OFFICIAL_RPC_ACCOUNT` also returned a valid quote
-///   for the same slice, which it then has to beat.
+///   for the same slice, AND the third-party quote does not exceed `1.5x` the official quote (or
+///   `1.5x` the candle reference), blocking fake highball griefing.
 fn select_best_l2_fee_sweep_quote(
     quotes: &[(String, u128, u64)],
     net_sell_raw: u128,
@@ -2439,45 +2477,67 @@ fn select_best_l2_fee_sweep_quote(
     if !net_tokens.is_finite() || net_tokens <= 0.0 {
         return None;
     }
-    let mut best: Option<(String, u128, u64)> = None;
-    let mut official_quoted = false;
+    let valid_ref = candle_ref_hive.filter(|p| p.is_finite() && *p > 0.0);
+
+    let mut official_best: Option<(u128, u64)> = None;
     for (solver, hive_out_raw, ttl_blocks) in quotes {
-        if *hive_out_raw < MIN_INTENT_HIVE_RAW {
+        if solver != OFFICIAL_RPC_ACCOUNT || *hive_out_raw < MIN_INTENT_HIVE_RAW {
             continue;
         }
         let eff_price = ((*hive_out_raw as f64) / 1_000.0) / net_tokens;
         if !eff_price.is_finite() || eff_price <= 0.0 {
             continue;
         }
-        if let Some(ref_p) = candle_ref_hive.filter(|p| p.is_finite() && *p > 0.0) {
+        if let Some(ref_p) = valid_ref {
             if eff_price < ref_p * L2_FEE_SWEEP_MIN_CANDLE_RATIO {
                 continue;
             }
-        } else if solver != OFFICIAL_RPC_ACCOUNT {
-            continue;
         }
-        official_quoted |= solver == OFFICIAL_RPC_ACCOUNT;
-        if best
-            .as_ref()
-            .map_or(true, |(_, bh, _)| *hive_out_raw > *bh)
-        {
-            best = Some((solver.clone(), *hive_out_raw, *ttl_blocks));
+        if official_best.map_or(true, |(bh, _)| *hive_out_raw > bh) {
+            official_best = Some((*hive_out_raw, *ttl_blocks));
         }
     }
-    best.filter(|_| official_quoted)
+    let (official_hive_raw, official_ttl) = official_best?;
+    let mut best = (OFFICIAL_RPC_ACCOUNT.to_string(), official_hive_raw, official_ttl);
+    let Some(ref_p) = valid_ref else {
+        return Some(best);
+    };
+
+    let max_third_party_hive = ((official_hive_raw as f64) * L2_FEE_SWEEP_MAX_THIRD_PARTY_PREMIUM)
+        .floor() as u128;
+    for (solver, hive_out_raw, ttl_blocks) in quotes {
+        if solver == OFFICIAL_RPC_ACCOUNT || *hive_out_raw < MIN_INTENT_HIVE_RAW {
+            continue;
+        }
+        if *hive_out_raw > max_third_party_hive {
+            continue;
+        }
+        let eff_price = ((*hive_out_raw as f64) / 1_000.0) / net_tokens;
+        if !eff_price.is_finite()
+            || eff_price < ref_p * L2_FEE_SWEEP_MIN_CANDLE_RATIO
+            || eff_price > ref_p * L2_FEE_SWEEP_MAX_THIRD_PARTY_PREMIUM
+        {
+            continue;
+        }
+        if *hive_out_raw > best.1 {
+            best = (solver.clone(), *hive_out_raw, *ttl_blocks);
+        }
+    }
+    Some(best)
 }
 
 /// Returns `Some((root, count))` if at least 2 distinct staked peers at our exact `synced_block`
-/// agree on a different `state_root` AND outnumber peers matching our own node's `state_root`.
+/// agree on a different `state_root` AND their combined staked SWAP weight exceeds the combined
+/// staked weight of peers matching our own node's `state_root`.
 fn has_peer_consensus_divergence(
-    matching_peers: usize,
-    divergent_roots: &BTreeMap<String, usize>,
+    matching_weight: u128,
+    divergent_roots: &BTreeMap<String, (usize, u128)>,
 ) -> Option<(String, usize)> {
     divergent_roots
         .iter()
-        .filter(|(_, &cnt)| cnt >= 2 && cnt > matching_peers)
-        .max_by_key(|(_, &cnt)| cnt)
-        .map(|(root, &cnt)| (root.clone(), cnt))
+        .filter(|(_, &(cnt, weight))| cnt >= 2 && weight > matching_weight)
+        .max_by_key(|(_, &(cnt, weight))| (weight, cnt))
+        .map(|(root, &(cnt, _))| (root.clone(), cnt))
 }
 
 /// Accept a candidate's `/v1/challenge` answer only if it is for the on-chain announcer `operator`,
@@ -2853,7 +2913,10 @@ async fn sweep_l2_fee_tokens_to_hive(
 
     let open_intent_tokens: BTreeSet<String> = match st
         .rpc_client
-        .get(format!("{}/v1/intents?status=open&limit=200", st.hivedex_rpc_url))
+        .get(format!(
+            "{}/v1/intents?seller={}&status=open&limit=200",
+            st.hivedex_rpc_url, st.account
+        ))
         .timeout(Duration::from_secs(4))
         .send()
         .await
@@ -2887,6 +2950,37 @@ async fn sweep_l2_fee_tokens_to_hive(
             .unwrap_or_default(),
         _ => vec![],
     };
+    // Record cooldowns for third-party solvers that recently let our sweep intents expire unfilled.
+    if let Ok(r) = st
+        .rpc_client
+        .get(format!(
+            "{}/v1/intents?seller={}&status=expired&limit=50",
+            st.hivedex_rpc_url, st.account
+        ))
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+    {
+        if r.status().is_success() {
+            if let Ok(ir) = r.json::<IntentsResp>().await {
+                let recent_cutoff = status.synced_block.saturating_sub(600); // last ~30 min
+                let mut cds = st.sweep_solver_cooldowns.write().await;
+                cds.retain(|_, &mut until| until > now);
+                for intent in ir.intents {
+                    if intent.solver != OFFICIAL_RPC_ACCOUNT
+                        && intent.expiry_block >= recent_cutoff
+                    {
+                        cds.insert(
+                            intent.solver,
+                            now.saturating_add(L2_FEE_SWEEP_SOLVER_COOLDOWN_SECS),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let cooled_down_solvers = st.sweep_solver_cooldowns.read().await.clone();
     // Probe the official solver first: no quote is accepted without its own.
     solvers.sort_by_key(|s| s.account != OFFICIAL_RPC_ACCOUNT);
 
@@ -2934,12 +3028,18 @@ async fn sweep_l2_fee_tokens_to_hive(
             continue;
         }
 
-        let mut candidate_quotes: Vec<(String, u128, u64)> = Vec::new();
-        for solver in &solvers {
-            if Instant::now() >= probe_deadline {
-                break;
-            }
+        // Probe matching solvers concurrently with a strict 4s per-token cap so stalling solvers on
+        // an alphabetically-early dust token cannot exhaust the overall 20s probe budget.
+        let mut join_set = tokio::task::JoinSet::new();
+        for solver in solvers.iter().take(16) {
             if solver.account == st.account || solver.url.trim().is_empty() {
+                continue;
+            }
+            if solver.account != OFFICIAL_RPC_ACCOUNT
+                && cooled_down_solvers
+                    .get(&solver.account)
+                    .is_some_and(|&until| until > now)
+            {
                 continue;
             }
             if !solver.tokens.is_empty()
@@ -2947,36 +3047,45 @@ async fn sweep_l2_fee_tokens_to_hive(
             {
                 continue;
             }
-            let base_url = solver.url.trim().trim_end_matches('/');
-            let Some((host, port, ip)) = resolve_safe_https_host(base_url).await else {
-                continue;
-            };
-            let Some(client) = build_pinned_probe_client(&host, port, ip) else {
-                continue;
-            };
-            let quote_url = format!("{base_url}/quote?token={sym}&sell_amount={net_sell_raw}");
-            let env_opt = match client
-                .get(&quote_url)
-                .timeout(Duration::from_secs(3))
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => {
-                    read_bounded_json::<SolverQuoteEnvelope>(resp, MAX_HEALTH_PROBE_BYTES).await
+            let solver_acct = solver.account.clone();
+            let base_url = solver.url.trim().trim_end_matches('/').to_string();
+            let sym_clone = sym.clone();
+            join_set.spawn(async move {
+                let (host, port, ip) = resolve_safe_https_host(&base_url).await?;
+                let client = build_pinned_probe_client(&host, port, ip)?;
+                let quote_url =
+                    format!("{base_url}/quote?token={sym_clone}&sell_amount={net_sell_raw}");
+                let resp = client
+                    .get(&quote_url)
+                    .timeout(Duration::from_secs(3))
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
                 }
-                _ => None,
-            };
-            let Some(q) = env_opt.filter(|e| e.ok).and_then(|e| e.quote) else {
-                continue;
-            };
-            if q.solver != solver.account || !q.token.eq_ignore_ascii_case(&sym) {
-                continue;
-            }
-            let Ok(hive_out_raw) = q.hive_out_raw.trim().parse::<u128>() else {
-                continue;
-            };
-            candidate_quotes.push((solver.account.clone(), hive_out_raw, q.ttl_blocks));
+                let q = read_bounded_json::<SolverQuoteEnvelope>(resp, MAX_HEALTH_PROBE_BYTES)
+                    .await
+                    .filter(|e| e.ok)
+                    .and_then(|e| e.quote)?;
+                if q.solver != solver_acct || !q.token.eq_ignore_ascii_case(&sym_clone) {
+                    return None;
+                }
+                let hive_out_raw = q.hive_out_raw.trim().parse::<u128>().ok()?;
+                Some((solver_acct, hive_out_raw, q.ttl_blocks))
+            });
         }
+        let mut candidate_quotes: Vec<(String, u128, u64)> = Vec::new();
+        let token_cap = probe_deadline.min(Instant::now() + Duration::from_secs(4));
+        let _ = tokio::time::timeout_at(tokio::time::Instant::from_std(token_cap), async {
+            while let Some(res) = join_set.join_next().await {
+                if let Ok(Some(q)) = res {
+                    candidate_quotes.push(q);
+                }
+            }
+        })
+        .await;
+        join_set.abort_all();
 
         if let Some((best_solver, best_hive_raw, ttl_blocks)) = select_best_l2_fee_sweep_quote(
             &candidate_quotes,
@@ -3541,8 +3650,8 @@ async fn run_buyback_tick(
     let orders_resp: OrdersResp = match st
         .rpc_client
         .get(format!(
-            "{}/v1/orders?token={}&status=open&limit=100",
-            st.hivedex_rpc_url, bb.token
+            "{}/v1/orders?token={}&status=open&limit=100&claim_buyer={}",
+            st.hivedex_rpc_url, bb.token, st.account
         ))
         .send()
         .await
@@ -3766,8 +3875,8 @@ async fn run_buyback_tick(
                 let mut seen_accts = BTreeSet::new();
                 let mut seen_hosts = BTreeSet::new();
                 let mut seen_ips = BTreeSet::new();
-                let mut matching_peers = 0usize;
-                let mut divergent_roots: BTreeMap<String, usize> = BTreeMap::new();
+                let mut matching_weight: u128 = 0;
+                let mut divergent_roots: BTreeMap<String, (usize, u128)> = BTreeMap::new();
                 let mut own_roots_cache: BTreeMap<u64, Option<String>> = BTreeMap::new();
                 let mut probe_budget = 0usize;
                 let probe_started = Instant::now();
@@ -3786,7 +3895,9 @@ async fn run_buyback_tick(
                     if host == OFFICIAL_RPC_HOST && node.account != OFFICIAL_RPC_ACCOUNT {
                         continue;
                     }
-                    if !seen_hosts.insert(host.clone()) || !seen_ips.insert(ip) {
+                    // Check without inserting yet: only verified nodes claim a host/IP slot so a
+                    // higher-stake decoy pointing at a victim's URL/IP cannot disqualify the victim.
+                    if seen_hosts.contains(&host) || seen_ips.contains(&ip) {
                         continue;
                     }
                     let Some(peer_client) = build_pinned_probe_client(&host, port, ip) else {
@@ -3805,6 +3916,7 @@ async fn run_buyback_tick(
                         }
                         _ => None,
                     };
+                    let mut divergent_root_seen: Option<String> = None;
                     let live_ok = match probe {
                         Some(p)
                             if p.ok
@@ -3824,10 +3936,9 @@ async fn run_buyback_tick(
                                 false
                             } else if p.synced_block == status.synced_block {
                                 if p.state_root == status.state_root {
-                                    matching_peers += 1;
                                     true
                                 } else {
-                                    *divergent_roots.entry(p.state_root.clone()).or_insert(0) += 1;
+                                    divergent_root_seen = Some(p.state_root.clone());
                                     warn!(
                                         account = %node.account,
                                         url = %base_url,
@@ -3871,10 +3982,7 @@ async fn run_buyback_tick(
                                     fetched
                                 };
                                 match own_root_at_peer {
-                                    Some(expected) if expected == p.state_root => {
-                                        matching_peers += 1;
-                                        true
-                                    }
+                                    Some(expected) if expected == p.state_root => true,
                                     Some(expected) => {
                                         warn!(
                                             account = %node.account,
@@ -3920,12 +4028,9 @@ async fn run_buyback_tick(
                                     _ => None,
                                 };
                                 match peer_root_at_own {
-                                    Some(pr) if pr == status.state_root => {
-                                        matching_peers += 1;
-                                        true
-                                    }
+                                    Some(pr) if pr == status.state_root => true,
                                     Some(pr) => {
-                                        *divergent_roots.entry(pr.clone()).or_insert(0) += 1;
+                                        divergent_root_seen = Some(pr.clone());
                                         warn!(
                                             account = %node.account,
                                             url = %base_url,
@@ -3969,6 +4074,11 @@ async fn run_buyback_tick(
                             false
                         }
                     };
+                    if let Some(div_root) = divergent_root_seen {
+                        let entry = divergent_roots.entry(div_root).or_insert((0, 0));
+                        entry.0 += 1;
+                        entry.1 = entry.1.saturating_add(weight);
+                    }
                     if !live_ok || own_checkpoints.is_empty() {
                         continue;
                     }
@@ -3983,6 +4093,11 @@ async fn run_buyback_tick(
                     .await
                     {
                         Ok(block) => {
+                            // Claim host & IP only after full health + challenge verification.
+                            if !seen_hosts.insert(host) || !seen_ips.insert(ip) {
+                                continue;
+                            }
+                            matching_weight = matching_weight.saturating_add(weight);
                             info!(account = %node.account, block, "node passed proof-of-indexing challenge");
                             active_node_weights.push((node.account, weight));
                         }
@@ -3992,14 +4107,14 @@ async fn run_buyback_tick(
                     }
                 }
                 if let Some((peer_root, peer_cnt)) =
-                    has_peer_consensus_divergence(matching_peers, &divergent_roots)
+                    has_peer_consensus_divergence(matching_weight, &divergent_roots)
                 {
                     error!(
                         own_root = %status.state_root,
                         peer_root = %peer_root,
                         divergent_peers = peer_cnt,
-                        matching_peers,
-                        "peer consensus divergence detected at synced_block; pausing node rewards this round"
+                        matching_weight,
+                        "stake-weighted peer consensus divergence detected at synced_block; pausing node rewards this round"
                     );
                     active_node_weights.clear();
                 }
@@ -4253,19 +4368,17 @@ async fn run_buyback_tick(
     } else {
         DEFAULT_MIN_FILL_HIVE
     };
-    // Pick cheapest open Ask order not owned by this account with enough remaining depth
+    // Pick cheapest strictly claimable open Ask order not owned by this account whose min_fill fits our slice
     let mut best: Option<(&OrderRecord, u128, f64)> = None;
     for ord in &orders_resp.orders {
-        if ord.seller == st.account || ord.sell_available == 0 || ord.sell_total == 0 || ord.want_hive == 0 {
+        if ord.seller == st.account {
             continue;
         }
-        let rem_hive_u256 =
-            (U256::from(ord.sell_available) * U256::from(ord.want_hive)) / U256::from(ord.sell_total);
-        let rem_hive = u128::try_from(rem_hive_u256).unwrap_or(0);
-        let min_req = ord.min_fill_hive.max(active_min_order_hive);
-        if rem_hive < min_req {
+        let Some(rem_hive) =
+            claimable_ask_rem_hive(ord, head_block, active_min_order_hive, slice_hive_raw)
+        else {
             continue;
-        }
+        };
         let price_hive =
             ((ord.want_hive as f64) / 1_000.0) / ((ord.sell_total as f64) / tok_scale);
         if !price_hive.is_finite() || price_hive <= 0.0 {
@@ -4644,10 +4757,24 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 },
             };
             let tok_scale = 10f64.powi(prec as i32);
+            let min_ask_hive_raw = if status.synced_block >= UNIFIED_MIN_TRADE_ACTIVATION_BLOCK {
+                MIN_ORDER_HIVE_V2_RAW
+            } else {
+                DEFAULT_MIN_FILL_HIVE
+            };
             let best_external_ask_hive = orders_resp
                 .orders
                 .iter()
-                .filter(|o| o.seller != st.account && o.sell_available > 0 && o.sell_total > 0 && o.want_hive > 0)
+                .filter(|o| {
+                    o.seller != st.account
+                        && claimable_ask_rem_hive(
+                            o,
+                            head_block,
+                            min_ask_hive_raw,
+                            eff_cfg.max_single_buy_hive_raw,
+                        )
+                        .is_some()
+                })
                 .map(|o| ((o.want_hive as f64) / 1_000.0) / ((o.sell_total as f64) / tok_scale))
                 .filter(|p| p.is_finite() && *p > 0.0)
                 .fold(None::<f64>, |acc, p| Some(acc.map_or(p, |m| m.min(p))));
@@ -4660,11 +4787,6 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             let locked_in_asks: u128 = my_orders.iter().map(|o| o.sell_available).sum();
             let total_tok_inv = liquid_raw.saturating_add(locked_in_asks);
 
-            let min_ask_hive_raw = if status.synced_block >= UNIFIED_MIN_TRADE_ACTIVATION_BLOCK {
-                MIN_ORDER_HIVE_V2_RAW
-            } else {
-                DEFAULT_MIN_FILL_HIVE
-            };
             let plan = build_market_ladder_with_context(
                 &eff_cfg,
                 &tok_st,
@@ -4733,27 +4855,49 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
     };
     let mut open_intents: Vec<IntentRecord> = Vec::new();
     for tok in &token_filters {
-        let mut intents_url = format!(
-            "{}/v1/intents?solver={}&status=open&limit=200",
-            st.hivedex_rpc_url, st.account
-        );
-        if let Some(sym) = tok {
-            intents_url.push_str(&format!("&token={sym}"));
-        }
-        let resp: Result<IntentsResp> = async {
-            Ok(st
-                .rpc_client
-                .get(&intents_url)
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?)
-        }
-        .await;
-        match resp {
-            Ok(r) => open_intents.extend(r.intents),
-            Err(e) => warn!(token = ?tok, error = %e, "failed to fetch open solver intents"),
+        let mut cursor: Option<(u64, u64)> = None;
+        for _page in 0..10 {
+            let mut intents_url = format!(
+                "{}/v1/intents?solver={}&status=open&limit=200",
+                st.hivedex_rpc_url, st.account
+            );
+            if let Some(sym) = tok {
+                intents_url.push_str(&format!("&token={sym}"));
+            }
+            if let Some((after_exp, after_iid)) = cursor {
+                intents_url.push_str(&format!(
+                    "&after_expiry_block={after_exp}&after_intent_id={after_iid}"
+                ));
+            }
+            let resp: Result<IntentsResp> = async {
+                Ok(st
+                    .rpc_client
+                    .get(&intents_url)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?)
+            }
+            .await;
+            match resp {
+                Ok(r) => {
+                    let count = r.intents.len();
+                    let next_cursor = r
+                        .intents
+                        .last()
+                        .map(|last| (last.expiry_block, last.intent_id));
+                    open_intents.extend(r.intents);
+                    if count < 200 {
+                        break;
+                    }
+                    cursor = next_cursor;
+                }
+                Err(e) => {
+                    warn!(token = ?tok, error = %e, "failed to fetch open solver intents");
+                    break;
+                }
+            }
         }
     }
 
@@ -4881,42 +5025,55 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 }
             }
 
-            // Record flow & update fair price smoothly (volume-weighted EMA clamped to [min, max])
-            tok_st.net_hive_spent_raw = tok_st.net_hive_spent_raw.saturating_add(intent.min_hive);
-            tok_st.recent_flows.push(FlowSample {
-                ts_unix: now,
-                is_sell_into_bot: true,
-                hive_raw: intent.min_hive,
-            });
-            tok_st
-                .recent_flows
-                .retain(|f| f.ts_unix >= now.saturating_sub(3_600));
+            // Only charge strategy budget/flow & adjust strategy fair price when the fill actually
+            // hit the strategy ladder (never let custom Limit Bids eat strategy budgets).
+            if matched.used_strategy_ladder {
+                tok_st.net_hive_spent_raw =
+                    tok_st.net_hive_spent_raw.saturating_add(intent.min_hive);
+                tok_st.recent_flows.push(FlowSample {
+                    ts_unix: now,
+                    is_sell_into_bot: true,
+                    hive_raw: intent.min_hive,
+                });
+                tok_st
+                    .recent_flows
+                    .retain(|f| f.ts_unix >= now.saturating_sub(3_600));
 
-            let exec_price = matched.quote.price_hive;
-            if exec_price > 0.0 && exec_price.is_finite() {
-                let ref_vol = ((mcfg.hive_budget_raw as f64) * 0.25).max(10_000.0);
-                let alpha = ((intent.min_hive as f64) / ref_vol).clamp(0.01, 0.30);
-                let mut next_fair =
-                    (tok_st.fair_price_hive * (1.0 - alpha)) + (exec_price * alpha);
-                next_fair = next_fair.max(mcfg.min_price_hive).max(1e-9);
-                if mcfg.max_price_hive > 0.0 {
-                    next_fair = next_fair.min(mcfg.max_price_hive);
+                // Compute actual executed unit price; a sell INTO the bot may move fair_price_hive
+                // downward, never upward, and has no minimum dust alpha floor.
+                let tok_prec = fetch_token_precision(st, &intent.token).await.unwrap_or(3);
+                let net_tok_whole = (net_tokens_received as f64) / 10f64.powi(tok_prec as i32);
+                let exec_price = if net_tok_whole > 0.0 && net_tok_whole.is_finite() {
+                    ((intent.min_hive as f64) / 1_000.0) / net_tok_whole
+                } else {
+                    0.0
+                };
+                if exec_price > 0.0 && exec_price.is_finite() && exec_price < tok_st.fair_price_hive
+                {
+                    let ref_vol = ((mcfg.hive_budget_raw as f64) * 0.25).max(10_000.0);
+                    let alpha = ((intent.min_hive as f64) / ref_vol).clamp(0.0, 0.30);
+                    let mut next_fair =
+                        (tok_st.fair_price_hive * (1.0 - alpha)) + (exec_price * alpha);
+                    next_fair = next_fair.max(mcfg.min_price_hive).max(1e-12);
+                    if mcfg.max_price_hive > 0.0 {
+                        next_fair = next_fair.min(mcfg.max_price_hive);
+                    }
+                    tok_st.fair_price_hive = next_fair;
                 }
-                tok_st.fair_price_hive = next_fair;
+                let recent_15m =
+                    rolling_sell_flow_hive(&tok_st.recent_flows, now, mcfg.velocity_window_secs);
+                if mcfg.circuit_breaker_15m_hive_raw > 0
+                    && recent_15m >= mcfg.circuit_breaker_15m_hive_raw
+                {
+                    tok_st.circuit_breaker_until_unix = now + mcfg.circuit_cooldown_secs;
+                    warn!(
+                        token = %intent.token,
+                        cooldown_secs = mcfg.circuit_cooldown_secs,
+                        "15m sell velocity circuit breaker tripped; pausing buys for cooldown"
+                    );
+                }
+                updated_tok_state = Some(tok_st);
             }
-            let recent_15m =
-                rolling_sell_flow_hive(&tok_st.recent_flows, now, mcfg.velocity_window_secs);
-            if mcfg.circuit_breaker_15m_hive_raw > 0
-                && recent_15m >= mcfg.circuit_breaker_15m_hive_raw
-            {
-                tok_st.circuit_breaker_until_unix = now + mcfg.circuit_cooldown_secs;
-                warn!(
-                    token = %intent.token,
-                    cooldown_secs = mcfg.circuit_cooldown_secs,
-                    "15m sell velocity circuit breaker tripped; pausing buys for cooldown"
-                );
-            }
-            updated_tok_state = Some(tok_st);
         }
 
         let memo = format!("hivedex:fill_intent:{}", intent.intent_id);
@@ -5392,6 +5549,7 @@ async fn main() -> Result<()> {
         last_hive_forward_unix: RwLock::new(0),
         last_announce_tokens: RwLock::new(Vec::new()),
         last_announce_attempt_unix: RwLock::new(0),
+        sweep_solver_cooldowns: RwLock::new(BTreeMap::new()),
         last_poll_unix: AtomicU64::new(0),
         ledger,
         rpc_client,
@@ -5777,14 +5935,15 @@ mod tests {
     #[test]
     fn peer_consensus_divergence_triggers_only_on_quorum_disagreement() {
         let mut div = BTreeMap::new();
-        // Single disagreeing peer does not halt rewards.
-        div.insert("aaaa".to_string(), 1);
-        assert_eq!(has_peer_consensus_divergence(1, &div), None);
-        // Two peers agreeing on a different root outnumber our single local match -> halt!
-        div.insert("aaaa".to_string(), 2);
-        assert_eq!(has_peer_consensus_divergence(1, &div), Some(("aaaa".to_string(), 2)));
-        // If we match 3 peers and 2 disagree, our root still holds majority -> no halt.
-        assert_eq!(has_peer_consensus_divergence(3, &div), None);
+        // Single disagreeing peer does not halt rewards even with high stake.
+        div.insert("aaaa".to_string(), (1, 10_000));
+        assert_eq!(has_peer_consensus_divergence(1_000, &div), None);
+        // Two peers agreeing on a different root with higher combined stake -> halt!
+        div.insert("aaaa".to_string(), (2, 2_000));
+        assert_eq!(has_peer_consensus_divergence(1_000, &div), Some(("aaaa".to_string(), 2)));
+        // Multiple low-stake Sybils cannot outvote a higher-stake matching set -> no halt.
+        div.insert("aaaa".to_string(), (10, 1_000));
+        assert_eq!(has_peer_consensus_divergence(5_000, &div), None);
     }
 
     #[test]
@@ -6001,6 +6160,17 @@ mod tests {
         assert_eq!(
             select_best_l2_fee_sweep_quote(&weak_official, 10_000, 3, Some(1.0)),
             None
+        );
+
+        //    Fake highball third-party quotes (>1.5x official or candle ref) are rejected so a
+        //    griefing solver cannot lock fee tokens into unfillable intents.
+        let highball_quotes = vec![
+            ("hive-swap.com".to_string(), 8_800, 20),
+            ("griefer-solver".to_string(), 100_000, 20),
+        ];
+        assert_eq!(
+            select_best_l2_fee_sweep_quote(&highball_quotes, 10_000, 3, Some(1.0)),
+            Some(("hive-swap.com".to_string(), 8_800, 20))
         );
 
         // 3. Without candle history (brand-new token), untrusted third-party solvers are ignored;

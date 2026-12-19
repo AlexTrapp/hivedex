@@ -131,9 +131,12 @@ pub struct PendingProfitSplit {
 }
 
 impl PendingProfitSplit {
-    /// See [`pending_ready`].
+    /// Ready for reconciliation once the signed tx has expired on chain (`PENDING_SETTLE_SECS`).
+    /// Unlike per-intent markers, has no upper age cap so a >1h outage cannot permanently deadlock
+    /// future profit splits (`history_reaches_back` still fails closed as `Unknown` if history
+    /// no longer covers `since_unix`).
     pub fn ready(&self, now_unix: u64) -> bool {
-        in_reconcile_window(self.since_unix, now_unix)
+        now_unix >= self.since_unix.saturating_add(crate::hive_tx::PENDING_SETTLE_SECS)
     }
 }
 

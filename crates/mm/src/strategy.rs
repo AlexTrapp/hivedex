@@ -164,17 +164,31 @@ pub fn blend_fair_with_market_candles(
         }
     }
 
+    let apply_hard_caps = |mut price: f64| -> f64 {
+        // Hard solvency ceiling: never bid higher than remaining HIVE budget divided by
+        // circulating supply, even during cold start or when `min_price_hive` is higher.
+        if circulating_supply_raw > 0 && remaining_hive_budget_raw > 0 {
+            let tok_scale = 10f64.powi(token_precision as i32);
+            let circ_whole = (circulating_supply_raw as f64) / tok_scale;
+            let rem_hive = (remaining_hive_budget_raw as f64) / 1_000.0;
+            if circ_whole > 0.0 && rem_hive > 0.0 {
+                let solvency_cap = (rem_hive / circ_whole).max(1e-12);
+                price = price.min(solvency_cap);
+            }
+        }
+        if max_price_hive > 0.0 {
+            price = price.min(max_price_hive);
+        }
+        price.max(1e-12)
+    };
+
     if total_vol < MIN_ANCHOR_VOLUME_HIVE_RAW
         || total_trades < MIN_ANCHOR_TRADES
         || total_vol_w <= 0.0
         || total_time_w <= 0.0
         || time_weighted_closes.is_empty()
     {
-        return if max_price_hive > 0.0 {
-            base.min(max_price_hive).max(floor)
-        } else {
-            base
-        };
+        return apply_hard_caps(base);
     }
 
     let vwap = weighted_sum / total_vol_w;
@@ -193,22 +207,8 @@ pub fn blend_fair_with_market_candles(
 
     let alpha = if anchor > base { 0.15 } else { 0.08 };
     let blended = base * (1.0 - alpha) + anchor * alpha;
-    let mut next = blended.clamp(base * (1.0 - max_step), base * (1.0 + max_step)).max(floor);
-
-    // Hard solvency ceiling: never bid higher than remaining HIVE budget divided by circulating supply.
-    if circulating_supply_raw > 0 && remaining_hive_budget_raw > 0 {
-        let tok_scale = 10f64.powi(token_precision as i32);
-        let circ_whole = (circulating_supply_raw as f64) / tok_scale;
-        let rem_hive = (remaining_hive_budget_raw as f64) / 1_000.0;
-        if circ_whole > 0.0 && rem_hive > 0.0 {
-            let solvency_cap = (rem_hive / circ_whole).max(floor);
-            next = next.min(solvency_cap);
-        }
-    }
-    if max_price_hive > 0.0 {
-        next = next.min(max_price_hive).max(floor);
-    }
-    next
+    let next = blended.clamp(base * (1.0 - max_step), base * (1.0 + max_step)).max(floor);
+    apply_hard_caps(next)
 }
 
 /// Sum rolling net sell flow into the bot over the last `window_secs`.
@@ -379,9 +379,9 @@ pub fn build_market_ladder_with_context(
             if off_bps >= 9_500 {
                 continue;
             }
-            // Preserve positive inventory skew (up to +5% over fair) while staying strictly below
-            // any external best ask so bids tighten naturally when inventory is empty without crossing.
-            let max_bid_vs_fair = fair * 1.05;
+            // Never bid above `fair * (1 - min_spread_bps / 10_000)` even under positive inventory
+            // skew, preventing dump-to-pump feedback loops on token-light markets.
+            let max_bid_vs_fair = fair * (1.0 - (cfg.min_spread_bps as f64) / 10_000.0);
             let mut bid_price =
                 (reservation_price_hive * (1.0 - (off_bps as f64) / 10_000.0)).min(max_bid_vs_fair);
             if let Some(ext_ask) = best_external_ask_hive.filter(|p| p.is_finite() && *p > 0.0) {
