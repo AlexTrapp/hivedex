@@ -973,6 +973,9 @@ mod tests {
             recent_flows: vec![],
             hp_vests_samples: vec![],
             fair_stepped_block: 0,
+            pending_profit_hive_raw: 0,
+            compounded_profit_hive_raw: 0,
+            swept_profit_hive_raw: 0,
         };
         // Balanced: 10,000 TOK (= 100 HIVE) + 100 HIVE budget => inventory_ratio = 0.50, 0 skew
         let plan_calm = build_market_ladder(&cfg, &balanced, 3, 10_000_000, &[0.01, 0.01], 1000);
@@ -995,6 +998,9 @@ mod tests {
             }],
             hp_vests_samples: vec![],
             fair_stepped_block: 0,
+            pending_profit_hive_raw: 0,
+            compounded_profit_hive_raw: 0,
+            swept_profit_hive_raw: 0,
         };
         let plan_stressed =
             build_market_ladder(&cfg, &stressed, 3, 10_000_000, &[0.01, 0.009, 0.0085, 0.0095], 1000);
@@ -1031,6 +1037,9 @@ mod tests {
             recent_flows: vec![],
             hp_vests_samples: vec![],
             fair_stepped_block: 0,
+            pending_profit_hive_raw: 0,
+            compounded_profit_hive_raw: 0,
+            swept_profit_hive_raw: 0,
         };
         let plan = build_market_ladder(&cfg, &st, 3, 10_000_000, &[0.01], 1000);
         // Sweep 1,500 TOK across the top rungs
@@ -1389,6 +1398,9 @@ mod tests {
             recent_flows: vec![],
             hp_vests_samples: vec![],
             fair_stepped_block: 0,
+            pending_profit_hive_raw: 0,
+            compounded_profit_hive_raw: 0,
+            swept_profit_hive_raw: 0,
         };
         let plan = build_market_ladder_with_context(
             &cfg,
@@ -1417,6 +1429,9 @@ mod tests {
             recent_flows: vec![],
             hp_vests_samples: vec![],
             fair_stepped_block: 0,
+            pending_profit_hive_raw: 0,
+            compounded_profit_hive_raw: 0,
+            swept_profit_hive_raw: 0,
         };
         let entry = |token_budget: &str| MarketFileConfig {
             symbol: "JIMMY".into(),

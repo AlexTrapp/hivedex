@@ -22,6 +22,8 @@ const REFUNDED_FILLS_BY_TX: TableDefinition<&str, &str> =
     TableDefinition::new("refunded_fills_by_tx");
 const PROCESSED_ASK_FILLS_BY_TX: TableDefinition<&str, u128> =
     TableDefinition::new("processed_ask_fills_by_tx");
+const PROFIT_SPLITS: TableDefinition<u64, &str> = TableDefinition::new("profit_splits");
+const META_STR: TableDefinition<&str, &str> = TableDefinition::new("meta_str");
 
 /// A `pending:*` marker older than this is left alone: recent account history may no longer cover it.
 pub const PENDING_RECONCILE_MAX_AGE_SECS: u64 = 3_600;
@@ -102,6 +104,38 @@ impl PendingIntentFill {
 const KEY_NEXT_BID_ID: &str = "next_bid_id";
 const KEY_LAST_BUYBACK_UNIX: &str = "last_buyback_unix";
 const KEY_LAST_DIST_BLOCK: &str = "last_dist_ok_block";
+const KEY_NEXT_PROFIT_SPLIT_ID: &str = "next_profit_split_id";
+const KEY_LAST_PROFIT_SPLIT_UNIX: &str = "last_profit_split_unix";
+const KEY_PENDING_PROFIT_SPLIT: &str = "pending_profit_split";
+
+/// Per-token allocation in one atomic 3-way MM profit split sweep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenProfitAllocation {
+    pub token: String,
+    pub settled_profit_raw: u128,
+    pub compound_raw: u128,
+    pub buyback_raw: u128,
+    pub operator_raw: u128,
+}
+
+/// Pre-committed MM profit split awaiting L1 transfer confirmation (crash-safe anti-double-send).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingProfitSplit {
+    pub sweep_id: u64,
+    pub since_unix: u64,
+    pub prev_last_split_unix: u64,
+    pub check_to: String,
+    pub buyback_total_raw: u128,
+    pub operator_total_raw: u128,
+    pub allocations: Vec<TokenProfitAllocation>,
+}
+
+impl PendingProfitSplit {
+    /// See [`pending_ready`].
+    pub fn ready(&self, now_unix: u64) -> bool {
+        in_reconcile_window(self.since_unix, now_unix)
+    }
+}
 
 /// A resting Limit Buy order (either operator Keychain-signed or strategy-generated).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +181,15 @@ pub struct TokenMarketState {
     /// Synced block at which market candles last moved `fair_price_hive`.
     #[serde(default)]
     pub fair_stepped_block: u64,
+    /// Unsettled realized spread profit (raw HIVE) from ask fills exceeding `net_hive_spent_raw`.
+    #[serde(default)]
+    pub pending_profit_hive_raw: u128,
+    /// Cumulative realized profit (raw HIVE) compounded into this token's `extra_hive_budget_raw`.
+    #[serde(default)]
+    pub compounded_profit_hive_raw: u128,
+    /// Cumulative realized profit (raw HIVE) swept externally (buyback + operator fee accounts).
+    #[serde(default)]
+    pub swept_profit_hive_raw: u128,
 }
 
 /// Crash-safe embedded `redb` anti-double-pay ledger, Limit Buy book & isolated per-token MM state.
@@ -199,6 +242,8 @@ impl MmLedger {
             let _ = w.open_table(REFUNDED_FILLS)?;
             let _ = w.open_table(REFUNDED_FILLS_BY_TX)?;
             let _ = w.open_table(PROCESSED_ASK_FILLS_BY_TX)?;
+            let _ = w.open_table(PROFIT_SPLITS)?;
+            let _ = w.open_table(META_STR)?;
         }
         w.commit()?;
         Ok(Self { db })
@@ -402,6 +447,9 @@ impl MmLedger {
             recent_flows: Vec::new(),
             hp_vests_samples: Vec::new(),
             fair_stepped_block: 0,
+            pending_profit_hive_raw: 0,
+            compounded_profit_hive_raw: 0,
+            swept_profit_hive_raw: 0,
         };
         self.save_token_state(token, &fresh)?;
         Ok(fresh)
@@ -451,6 +499,9 @@ impl MmLedger {
                 recent_flows: Vec::new(),
                 hp_vests_samples: Vec::new(),
                 fair_stepped_block: 0,
+                pending_profit_hive_raw: 0,
+                compounded_profit_hive_raw: 0,
+                swept_profit_hive_raw: 0,
             });
             st.extra_hive_budget_raw = st.extra_hive_budget_raw.saturating_add(hive_raw);
             let encoded = serde_json::to_string(&st)?;
@@ -498,8 +549,15 @@ impl MmLedger {
                 recent_flows: Vec::new(),
                 hp_vests_samples: Vec::new(),
                 fair_stepped_block: 0,
+                pending_profit_hive_raw: 0,
+                compounded_profit_hive_raw: 0,
+                swept_profit_hive_raw: 0,
             });
+            let profit_raw = hive_raw.saturating_sub(st.net_hive_spent_raw);
             st.net_hive_spent_raw = st.net_hive_spent_raw.saturating_sub(hive_raw);
+            if profit_raw > 0 {
+                st.pending_profit_hive_raw = st.pending_profit_hive_raw.saturating_add(profit_raw);
+            }
             let encoded = serde_json::to_string(&st)?;
             ts.insert(token, encoded.as_str())?;
         }
@@ -1022,6 +1080,178 @@ impl MmLedger {
         w.commit()?;
         Ok(existed)
     }
+
+    pub fn last_profit_split_unix(&self) -> Result<u64> {
+        let r = self.db.begin_read()?;
+        let meta = r.open_table(META_U64)?;
+        Ok(meta
+            .get(KEY_LAST_PROFIT_SPLIT_UNIX)?
+            .map(|v| v.value())
+            .unwrap_or(0))
+    }
+
+    pub fn pending_profit_split(&self) -> Result<Option<PendingProfitSplit>> {
+        let r = self.db.begin_read()?;
+        let meta = r.open_table(META_STR)?;
+        let Some(raw) = meta.get(KEY_PENDING_PROFIT_SPLIT)? else {
+            return Ok(None);
+        };
+        let parsed: PendingProfitSplit = serde_json::from_str(raw.value())
+            .context("corrupt pending_profit_split record in redb")?;
+        Ok(Some(parsed))
+    }
+
+    /// Atomically apply per-token compounding + record a pending 3-way profit split BEFORE
+    /// broadcasting external L1 HIVE transfers. Returns `Ok(None)` if a prior split is still pending.
+    pub fn begin_profit_split_pending(
+        &self,
+        now_unix: u64,
+        check_to: &str,
+        allocations: &[TokenProfitAllocation],
+        buyback_total_raw: u128,
+        operator_total_raw: u128,
+    ) -> Result<Option<PendingProfitSplit>> {
+        anyhow::ensure!(!allocations.is_empty(), "empty profit split allocations");
+        let w = self.db.begin_write()?;
+        let pending = {
+            let mut meta_str = w.open_table(META_STR)?;
+            if meta_str.get(KEY_PENDING_PROFIT_SPLIT)?.is_some() {
+                return Ok(None);
+            }
+            let mut meta_u64 = w.open_table(META_U64)?;
+            let sweep_id = meta_u64
+                .get(KEY_NEXT_PROFIT_SPLIT_ID)?
+                .map(|v| v.value())
+                .unwrap_or(1);
+            let prev_last_split_unix = meta_u64
+                .get(KEY_LAST_PROFIT_SPLIT_UNIX)?
+                .map(|v| v.value())
+                .unwrap_or(0);
+
+            let mut ts = w.open_table(TOKEN_STATE)?;
+            for alloc in allocations {
+                if alloc.settled_profit_raw == 0 {
+                    continue;
+                }
+                let raw_json = ts
+                    .get(alloc.token.as_str())?
+                    .map(|v| v.value().to_string())
+                    .with_context(|| format!("missing token_state for {}", alloc.token))?;
+                let mut st: TokenMarketState = serde_json::from_str(&raw_json)?;
+                anyhow::ensure!(
+                    st.pending_profit_hive_raw >= alloc.settled_profit_raw,
+                    "pending profit for {} shrank below planned split ({} < {})",
+                    alloc.token,
+                    st.pending_profit_hive_raw,
+                    alloc.settled_profit_raw
+                );
+                st.pending_profit_hive_raw = st
+                    .pending_profit_hive_raw
+                    .saturating_sub(alloc.settled_profit_raw);
+                st.extra_hive_budget_raw = st
+                    .extra_hive_budget_raw
+                    .saturating_add(alloc.compound_raw);
+                st.compounded_profit_hive_raw = st
+                    .compounded_profit_hive_raw
+                    .saturating_add(alloc.compound_raw);
+                st.swept_profit_hive_raw = st
+                    .swept_profit_hive_raw
+                    .saturating_add(alloc.buyback_raw.saturating_add(alloc.operator_raw));
+                let encoded = serde_json::to_string(&st)?;
+                ts.insert(alloc.token.as_str(), encoded.as_str())?;
+            }
+
+            meta_u64.insert(KEY_NEXT_PROFIT_SPLIT_ID, sweep_id + 1)?;
+            meta_u64.insert(KEY_LAST_PROFIT_SPLIT_UNIX, now_unix)?;
+
+            let pending = PendingProfitSplit {
+                sweep_id,
+                since_unix: now_unix,
+                prev_last_split_unix,
+                check_to: check_to.to_string(),
+                buyback_total_raw,
+                operator_total_raw,
+                allocations: allocations.to_vec(),
+            };
+
+            if buyback_total_raw.saturating_add(operator_total_raw) > 0 {
+                let encoded = serde_json::to_string(&pending)?;
+                meta_str.insert(KEY_PENDING_PROFIT_SPLIT, encoded.as_str())?;
+            } else {
+                let mut splits = w.open_table(PROFIT_SPLITS)?;
+                splits.insert(sweep_id, "compound_only")?;
+            }
+            pending
+        };
+        w.commit()?;
+        Ok(Some(pending))
+    }
+
+    pub fn complete_profit_split_pending(&self, sweep_id: u64, tx_id: &str) -> Result<()> {
+        let w = self.db.begin_write()?;
+        {
+            let mut meta_str = w.open_table(META_STR)?;
+            let matches = meta_str
+                .get(KEY_PENDING_PROFIT_SPLIT)?
+                .and_then(|v| serde_json::from_str::<PendingProfitSplit>(v.value()).ok())
+                .is_some_and(|p| p.sweep_id == sweep_id);
+            if matches {
+                let _ = meta_str.remove(KEY_PENDING_PROFIT_SPLIT)?;
+                let mut splits = w.open_table(PROFIT_SPLITS)?;
+                splits.insert(sweep_id, tx_id)?;
+            }
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Atomically roll back a pre-committed pending profit split when L1 broadcast definitely
+    /// failed before landing on-chain.
+    pub fn rollback_profit_split_pending(&self, sweep_id: u64) -> Result<bool> {
+        let w = self.db.begin_write()?;
+        let rolled_back = {
+            let mut meta_str = w.open_table(META_STR)?;
+            let pending = meta_str
+                .get(KEY_PENDING_PROFIT_SPLIT)?
+                .and_then(|v| serde_json::from_str::<PendingProfitSplit>(v.value()).ok());
+            let Some(p) = pending.filter(|p| p.sweep_id == sweep_id) else {
+                return Ok(false);
+            };
+            let mut ts = w.open_table(TOKEN_STATE)?;
+            for alloc in &p.allocations {
+                if alloc.settled_profit_raw == 0 {
+                    continue;
+                }
+                let raw_json_opt = ts
+                    .get(alloc.token.as_str())?
+                    .map(|v| v.value().to_string());
+                if let Some(raw_json) = raw_json_opt {
+                    if let Ok(mut st) = serde_json::from_str::<TokenMarketState>(&raw_json) {
+                        st.pending_profit_hive_raw = st
+                            .pending_profit_hive_raw
+                            .saturating_add(alloc.settled_profit_raw);
+                        st.extra_hive_budget_raw = st
+                            .extra_hive_budget_raw
+                            .saturating_sub(alloc.compound_raw);
+                        st.compounded_profit_hive_raw = st
+                            .compounded_profit_hive_raw
+                            .saturating_sub(alloc.compound_raw);
+                        st.swept_profit_hive_raw = st
+                            .swept_profit_hive_raw
+                            .saturating_sub(alloc.buyback_raw.saturating_add(alloc.operator_raw));
+                        let encoded = serde_json::to_string(&st)?;
+                        ts.insert(alloc.token.as_str(), encoded.as_str())?;
+                    }
+                }
+            }
+            let mut meta_u64 = w.open_table(META_U64)?;
+            meta_u64.insert(KEY_LAST_PROFIT_SPLIT_UNIX, p.prev_last_split_unix)?;
+            let _ = meta_str.remove(KEY_PENDING_PROFIT_SPLIT)?;
+            true
+        };
+        w.commit()?;
+        Ok(rolled_back)
+    }
 }
 
 #[cfg(test)]
@@ -1225,5 +1455,79 @@ mod tests {
         assert!(ledger.release_pending_intent_fill(&pending[0]).unwrap());
         assert_eq!(ledger.daily_spent_hive(day).unwrap(), 0);
         assert_eq!(ledger.load_or_init_token_state("TOKA", 1.0).unwrap().net_hive_spent_raw, 900);
+    }
+
+    #[test]
+    fn ask_fill_overflow_tracks_profit_and_split_commits_or_rolls_back_atomically() {
+        let dir = tempdir().unwrap();
+        let ledger = MmLedger::open(dir.path()).unwrap();
+
+        let mut st = ledger.load_or_init_token_state("SWAP", 0.05).unwrap();
+        st.net_hive_spent_raw = 10_000;
+        ledger.save_token_state("SWAP", &st).unwrap();
+
+        // Selling back for 13.000 HIVE recovers 10.000 principal and records 3.000 realized profit.
+        assert!(ledger
+            .credit_ask_fill_proceeds("tx1:0", 1, "SWAP", 13_000, 0.05)
+            .unwrap());
+        // Replay of the same ask fill is ignored.
+        assert!(!ledger
+            .credit_ask_fill_proceeds("tx1:0", 1, "SWAP", 13_000, 0.05)
+            .unwrap());
+
+        let after_fill = ledger.load_or_init_token_state("SWAP", 0.05).unwrap();
+        assert_eq!(after_fill.net_hive_spent_raw, 0);
+        assert_eq!(after_fill.pending_profit_hive_raw, 3_000);
+
+        let allocs = vec![TokenProfitAllocation {
+            token: "SWAP".into(),
+            settled_profit_raw: 3_000,
+            compound_raw: 1_000,
+            buyback_raw: 1_000,
+            operator_raw: 1_000,
+        }];
+        let p1 = ledger
+            .begin_profit_split_pending(1_700_000_000, "hive-swap-fees", &allocs, 1_000, 1_000)
+            .unwrap()
+            .expect("first pending split accepted");
+        assert_eq!(p1.sweep_id, 1);
+
+        // Concurrent/overlapping split is blocked while pending.
+        assert!(ledger
+            .begin_profit_split_pending(1_700_000_005, "hive-swap-fees", &allocs, 1_000, 1_000)
+            .unwrap()
+            .is_none());
+
+        let mid = ledger.load_or_init_token_state("SWAP", 0.05).unwrap();
+        assert_eq!(mid.pending_profit_hive_raw, 0);
+        assert_eq!(mid.extra_hive_budget_raw, 1_000);
+        assert_eq!(mid.compounded_profit_hive_raw, 1_000);
+        assert_eq!(mid.swept_profit_hive_raw, 2_000);
+        assert_eq!(ledger.last_profit_split_unix().unwrap(), 1_700_000_000);
+
+        // Rollback restores exact pre-split state and clears pending lock.
+        assert!(ledger.rollback_profit_split_pending(p1.sweep_id).unwrap());
+        assert!(!ledger.rollback_profit_split_pending(p1.sweep_id).unwrap());
+        assert!(ledger.pending_profit_split().unwrap().is_none());
+        let restored = ledger.load_or_init_token_state("SWAP", 0.05).unwrap();
+        assert_eq!(restored.pending_profit_hive_raw, 3_000);
+        assert_eq!(restored.extra_hive_budget_raw, 0);
+        assert_eq!(restored.compounded_profit_hive_raw, 0);
+        assert_eq!(restored.swept_profit_hive_raw, 0);
+        assert_eq!(ledger.last_profit_split_unix().unwrap(), 0);
+
+        // Retry and finalize succeeds and clears pending lock while keeping compounded budget.
+        let p2 = ledger
+            .begin_profit_split_pending(1_700_000_100, "hive-swap-fees", &allocs, 1_000, 1_000)
+            .unwrap()
+            .expect("second pending split accepted");
+        assert_eq!(p2.sweep_id, 2);
+        ledger.complete_profit_split_pending(p2.sweep_id, "abc123").unwrap();
+        assert!(ledger.pending_profit_split().unwrap().is_none());
+        let final_st = ledger.load_or_init_token_state("SWAP", 0.05).unwrap();
+        assert_eq!(final_st.pending_profit_hive_raw, 0);
+        assert_eq!(final_st.extra_hive_budget_raw, 1_000);
+        assert_eq!(final_st.compounded_profit_hive_raw, 1_000);
+        assert_eq!(final_st.swept_profit_hive_raw, 2_000);
     }
 }

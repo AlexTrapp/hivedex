@@ -45,8 +45,8 @@ use crate::hive_tx::{
     HiveBroadcaster, HiveOperation, HivePrivateKey, SentTransfer,
 };
 use crate::ledger::{
-    intent_pending_marker, pending_ready, pending_since, FlowSample, IntentFillCommit, LimitBidRecord, MmLedger,
-    TokenMarketState,
+    intent_pending_marker, pending_ready, pending_since, FlowSample, IntentFillCommit,
+    LimitBidRecord, MmLedger, TokenMarketState, TokenProfitAllocation,
 };
 use crate::strategy::{
     blend_fair_with_market_candles, build_market_ladder_with_context, fair_step_limit,
@@ -300,6 +300,42 @@ struct Args {
     /// Optional comma-separated L2 token symbols to leave untouched during fee sweeps (empty = sweep all with bids)
     #[arg(long, env = "MM_FEE_SWEEP_EXCLUDE_TOKENS", default_value = "")]
     fee_sweep_exclude_tokens: String,
+
+    /// Enable automatic 3-way realized MM spread profit distribution (default false; opt-in)
+    #[arg(long, env = "MM_PROFIT_SPLIT_ENABLED", default_value_t = false)]
+    profit_split_enabled: bool,
+
+    /// Share of realized MM spread profit compounded back into each originating token's budget in bps (default 3334 = ~1/3)
+    #[arg(long, env = "MM_PROFIT_COMPOUND_BPS", default_value_t = 3334)]
+    profit_compound_bps: u16,
+
+    /// Hive account receiving the buyback share of realized MM spread profit (e.g. `hive-swap-fees`)
+    #[arg(long, env = "MM_PROFIT_BUYBACK_ACCOUNT", default_value = "")]
+    profit_buyback_account: String,
+
+    /// Share of realized MM spread profit sent to `MM_PROFIT_BUYBACK_ACCOUNT` in bps (default 3333 = ~1/3)
+    #[arg(long, env = "MM_PROFIT_BUYBACK_BPS", default_value_t = 3333)]
+    profit_buyback_bps: u16,
+
+    /// Hive account receiving the operator/dev share of realized MM spread profit (e.g. `crypt0gnome-fees`)
+    #[arg(long, env = "MM_PROFIT_OPERATOR_ACCOUNT", default_value = "")]
+    profit_operator_account: String,
+
+    /// Share of realized MM spread profit sent to `MM_PROFIT_OPERATOR_ACCOUNT` in bps (default 3333 = ~1/3)
+    #[arg(long, env = "MM_PROFIT_OPERATOR_BPS", default_value_t = 3333)]
+    profit_operator_bps: u16,
+
+    /// Minimum total realized MM profit (HIVE) required before executing a 3-way split (default "1.000")
+    #[arg(long, env = "MM_PROFIT_MIN_HIVE", default_value = "1.000")]
+    profit_min_hive: String,
+
+    /// Optional liquid HIVE reserve kept on `MM_ACCOUNT` above all active remaining budgets (default "0.000")
+    #[arg(long, env = "MM_PROFIT_RESERVE_HIVE", default_value = "0.000")]
+    profit_reserve_hive: String,
+
+    /// Minimum interval between 3-way MM profit splits in seconds (default 14400 = 4 hours)
+    #[arg(long, env = "MM_PROFIT_SPLIT_INTERVAL_SECS", default_value_t = 14400)]
+    profit_split_interval_secs: u64,
 }
 
 struct CachedAuthKeys {
@@ -334,6 +370,26 @@ struct FeeSweeperConfig {
     exclude_tokens: BTreeSet<String>,
 }
 
+#[derive(Debug, Clone)]
+struct ProfitSplitConfig {
+    compound_bps: u16,
+    buyback_account: String,
+    buyback_bps: u16,
+    operator_account: String,
+    operator_bps: u16,
+    min_profit_hive_raw: u128,
+    reserve_hive_raw: u128,
+    interval_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProfitSplitPlan {
+    allocations: Vec<TokenProfitAllocation>,
+    compound_total_raw: u128,
+    buyback_total_raw: u128,
+    operator_total_raw: u128,
+}
+
 struct SharedState {
     account: String,
     config_path: Option<PathBuf>,
@@ -349,6 +405,7 @@ struct SharedState {
     limit_bids_enabled: bool,
     buyback: Option<BuybackConfig>,
     fee_sweeper: Option<FeeSweeperConfig>,
+    profit_split: Option<ProfitSplitConfig>,
     dry_run: bool,
     auto_list_new_tokens: bool,
     auto_seed_hive_raw: u128,
@@ -850,7 +907,16 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Response {
     let markets_summary: BTreeMap<String, serde_json::Value> = ladders
         .iter()
         .map(|(sym, plan)| {
-            let (budget_raw, extra_raw, remaining_raw, tok_daily_cap_raw, tok_daily_spent_raw) =
+            let (
+                budget_raw,
+                extra_raw,
+                remaining_raw,
+                tok_daily_cap_raw,
+                tok_daily_spent_raw,
+                pending_profit_raw,
+                compounded_profit_raw,
+                swept_profit_raw,
+            ) =
                 markets_cfg
                     .get(sym)
                     .map(|cfg| {
@@ -864,6 +930,12 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Response {
                             .unwrap_or_else(|| cfg.clone());
                         let extra = ts.as_ref().map(|s| s.extra_hive_budget_raw).unwrap_or(0);
                         let spent = ts.as_ref().map(|s| s.net_hive_spent_raw).unwrap_or(0);
+                        let pending_profit =
+                            ts.as_ref().map(|s| s.pending_profit_hive_raw).unwrap_or(0);
+                        let compounded_profit =
+                            ts.as_ref().map(|s| s.compounded_profit_hive_raw).unwrap_or(0);
+                        let swept_profit =
+                            ts.as_ref().map(|s| s.swept_profit_hive_raw).unwrap_or(0);
                         let total = eff.hive_budget_raw;
                         let tok_daily_spent =
                             st.ledger.token_daily_spent_hive(sym, &today).unwrap_or(0);
@@ -873,9 +945,12 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Response {
                             total.saturating_sub(spent),
                             eff.daily_buy_cap_hive_raw,
                             tok_daily_spent,
+                            pending_profit,
+                            compounded_profit,
+                            swept_profit,
                         )
                     })
-                    .unwrap_or((0, 0, 0, 0, 0));
+                    .unwrap_or((0, 0, 0, 0, 0, 0, 0, 0));
             let tok_daily_remaining = if tok_daily_cap_raw > 0 {
                 format_hive_l1(tok_daily_cap_raw.saturating_sub(tok_daily_spent_raw))
             } else {
@@ -897,6 +972,9 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Response {
                     "hive_budget_hive": format_hive_l1(budget_raw),
                     "extra_funded_hive": format_hive_l1(extra_raw),
                     "remaining_hive_budget_hive": format_hive_l1(remaining_raw),
+                    "pending_profit_hive": format_hive_l1(pending_profit_raw),
+                    "compounded_profit_hive": format_hive_l1(compounded_profit_raw),
+                    "swept_profit_hive": format_hive_l1(swept_profit_raw),
                     "daily_buy_cap_hive": format_hive_l1(tok_daily_cap_raw),
                     "daily_spent_hive": format_hive_l1(tok_daily_spent_raw),
                     "daily_remaining_hive": tok_daily_remaining,
@@ -946,6 +1024,17 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Response {
             "reserve_hive": format_hive_l1(f.reserve_hive_raw),
             "forward_interval_secs": f.forward_interval_secs,
             "exclude_tokens": f.exclude_tokens,
+        })),
+        "profit_split": st.profit_split.as_ref().map(|ps| json!({
+            "compound_bps": ps.compound_bps,
+            "buyback_account": ps.buyback_account,
+            "buyback_bps": ps.buyback_bps,
+            "operator_account": ps.operator_account,
+            "operator_bps": ps.operator_bps,
+            "min_profit_hive": format_hive_l1(ps.min_profit_hive_raw),
+            "reserve_hive": format_hive_l1(ps.reserve_hive_raw),
+            "interval_secs": ps.interval_secs,
+            "pending_sweep_id": st.ledger.pending_profit_split().ok().flatten().map(|p| p.sweep_id),
         })),
         "limit_bids_supported": true,
         "custom_limit_bids": custom_bids,
@@ -2955,6 +3044,403 @@ async fn run_fee_sweeper_tick(
     Ok(())
 }
 
+/// Compute a collateral-safe 3-way realized MM profit split across originating markets,
+/// the protocol buyback account, and the operator fee account.
+///
+/// Guarantees that after compounding `compound_total_raw` into originating market budgets
+/// and transferring `buyback_total_raw + operator_total_raw` out of `MM_ACCOUNT`, the remaining
+/// liquid HIVE still covers `total_remaining_budgets_raw + compound_total_raw + reserve_hive_raw`
+/// (plus any in-flight `pending_intent_hive_raw`).
+fn compute_profit_split_plan(
+    token_pending_profits: &[(String, u128)],
+    liquid_hive_raw: u128,
+    total_remaining_budgets_raw: u128,
+    pending_intent_hive_raw: u128,
+    cfg: &ProfitSplitConfig,
+) -> Option<ProfitSplitPlan> {
+    let active: Vec<(String, u128)> = token_pending_profits
+        .iter()
+        .filter(|(_, amt)| *amt > 0)
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        return None;
+    }
+
+    let total_pending: u128 = active
+        .iter()
+        .fold(0u128, |acc, (_, amt)| acc.saturating_add(*amt));
+    let balance_surplus = liquid_hive_raw
+        .saturating_sub(pending_intent_hive_raw)
+        .saturating_sub(total_remaining_budgets_raw)
+        .saturating_sub(cfg.reserve_hive_raw);
+    let distributable = total_pending.min(balance_surplus);
+    if distributable < cfg.min_profit_hive_raw || distributable == 0 {
+        return None;
+    }
+
+    // Scale per-token settled profit proportionally when surplus < total_pending, preserving exact sum.
+    let mut settled_per_token: Vec<(String, u128)> = Vec::with_capacity(active.len());
+    let mut assigned_total: u128 = 0;
+    for (sym, pending) in &active {
+        let share = if distributable >= total_pending {
+            *pending
+        } else {
+            let num = U256::from(*pending) * U256::from(distributable);
+            let q = num / U256::from(total_pending);
+            u128::try_from(q).unwrap_or(0).min(*pending)
+        };
+        assigned_total = assigned_total.saturating_add(share);
+        settled_per_token.push((sym.clone(), share));
+    }
+    let mut remainder = distributable.saturating_sub(assigned_total);
+    if remainder > 0 {
+        // Assign integer-division dust (at most 1 raw unit per token) to tokens with largest remaining pending profit.
+        let mut order: Vec<usize> = (0..active.len()).collect();
+        order.sort_by(|&a, &b| active[b].1.cmp(&active[a].1).then_with(|| active[a].0.cmp(&active[b].0)));
+        for idx in order {
+            if remainder == 0 {
+                break;
+            }
+            if settled_per_token[idx].1 < active[idx].1 {
+                settled_per_token[idx].1 = settled_per_token[idx].1.saturating_add(1);
+                remainder -= 1;
+            }
+        }
+    }
+
+    let mut allocations = Vec::new();
+    let mut compound_total_raw: u128 = 0;
+    let mut buyback_total_raw: u128 = 0;
+    let mut operator_total_raw: u128 = 0;
+
+    for (sym, settled) in settled_per_token {
+        if settled == 0 {
+            continue;
+        }
+        let buyback_raw = if cfg.buyback_bps == 0 {
+            0
+        } else {
+            settled
+                .saturating_mul(cfg.buyback_bps as u128)
+                .saturating_add(5_000)
+                / 10_000
+        }
+        .min(settled);
+        let rem_after_buyback = settled.saturating_sub(buyback_raw);
+        let (operator_raw, compound_raw) = if cfg.compound_bps == 0 {
+            if cfg.operator_bps == 0 {
+                (0, 0)
+            } else {
+                (rem_after_buyback, 0)
+            }
+        } else {
+            let op = if cfg.operator_bps == 0 {
+                0
+            } else {
+                (settled
+                    .saturating_mul(cfg.operator_bps as u128)
+                    .saturating_add(5_000)
+                    / 10_000)
+                    .min(rem_after_buyback)
+            };
+            (op, rem_after_buyback.saturating_sub(op))
+        };
+        let actual_settled = compound_raw
+            .saturating_add(buyback_raw)
+            .saturating_add(operator_raw);
+        if actual_settled == 0 {
+            continue;
+        }
+        compound_total_raw = compound_total_raw.saturating_add(compound_raw);
+        buyback_total_raw = buyback_total_raw.saturating_add(buyback_raw);
+        operator_total_raw = operator_total_raw.saturating_add(operator_raw);
+        allocations.push(TokenProfitAllocation {
+            token: sym,
+            settled_profit_raw: actual_settled,
+            compound_raw,
+            buyback_raw,
+            operator_raw,
+        });
+    }
+
+    if allocations.is_empty() {
+        return None;
+    }
+
+    Some(ProfitSplitPlan {
+        allocations,
+        compound_total_raw,
+        buyback_total_raw,
+        operator_total_raw,
+    })
+}
+
+fn build_profit_split_transfer_ops(
+    from: &str,
+    sweep_id: u64,
+    cfg: &ProfitSplitConfig,
+    buyback_total_raw: u128,
+    operator_total_raw: u128,
+) -> (Vec<HiveOperation>, String) {
+    let memo = format!("hivedex:mm_profit:{sweep_id}");
+    let mut ops = Vec::new();
+    let mut check_to = String::new();
+    if buyback_total_raw > 0
+        && operator_total_raw > 0
+        && cfg.buyback_account == cfg.operator_account
+    {
+        check_to = cfg.buyback_account.clone();
+        ops.push(HiveOperation::Transfer {
+            from: from.to_string(),
+            to: cfg.buyback_account.clone(),
+            amount_hive_raw: buyback_total_raw.saturating_add(operator_total_raw),
+            memo,
+        });
+        return (ops, check_to);
+    }
+    if buyback_total_raw > 0 {
+        check_to = cfg.buyback_account.clone();
+        ops.push(HiveOperation::Transfer {
+            from: from.to_string(),
+            to: cfg.buyback_account.clone(),
+            amount_hive_raw: buyback_total_raw,
+            memo: memo.clone(),
+        });
+    }
+    if operator_total_raw > 0 {
+        if check_to.is_empty() {
+            check_to = cfg.operator_account.clone();
+        }
+        ops.push(HiveOperation::Transfer {
+            from: from.to_string(),
+            to: cfg.operator_account.clone(),
+            amount_hive_raw: operator_total_raw,
+            memo,
+        });
+    }
+    (ops, check_to)
+}
+
+async fn reconcile_pending_profit_split(st: &Arc<SharedState>) {
+    let pending = match st.ledger.pending_profit_split() {
+        Ok(Some(p)) => p,
+        Ok(None) => return,
+        Err(e) => {
+            warn!(error = %e, "failed to read pending profit split");
+            return;
+        }
+    };
+    let now = now_unix_secs();
+    if !pending.ready(now) {
+        return;
+    }
+    let memo = format!("hivedex:mm_profit:{}", pending.sweep_id);
+    let outcome = match st
+        .hive
+        .sent_transfer_since(&st.account, &pending.check_to, &[&memo], pending.since_unix)
+        .await
+    {
+        SentTransfer::Found(tx_id) => st
+            .ledger
+            .complete_profit_split_pending(pending.sweep_id, &tx_id)
+            .map(|_| "confirmed on L1"),
+        SentTransfer::Absent => st
+            .ledger
+            .rollback_profit_split_pending(pending.sweep_id)
+            .map(|rb| if rb { "not on L1; rolled back" } else { "already settled" }),
+        SentTransfer::Unknown => return,
+    };
+    match outcome {
+        Ok(msg) => info!(
+            sweep_id = pending.sweep_id,
+            buyback = %format_hive_l1(pending.buyback_total_raw),
+            operator = %format_hive_l1(pending.operator_total_raw),
+            outcome = msg,
+            "reconciled pending MM profit split"
+        ),
+        Err(e) => warn!(
+            sweep_id = pending.sweep_id,
+            error = %e,
+            "failed to reconcile pending MM profit split"
+        ),
+    }
+}
+
+/// Periodic 3-way realized MM spread profit splitter:
+/// 1/3 compounded back into each originating token's budget, 1/3 to `buyback_account`,
+/// and 1/3 to `operator_account` (fully configurable bps, collateral-safe, crash-safe).
+async fn run_profit_split_tick(
+    st: &Arc<SharedState>,
+    ps: &ProfitSplitConfig,
+    now: u64,
+) -> Result<()> {
+    if !st.curve_enabled {
+        return Ok(());
+    }
+    if st.ledger.pending_profit_split()?.is_some() {
+        return Ok(());
+    }
+    let last_split = st.ledger.last_profit_split_unix()?;
+    if now < last_split.saturating_add(ps.interval_secs) {
+        return Ok(());
+    }
+
+    let market_list: Vec<ResolvedMarketConfig> =
+        st.markets.read().await.values().cloned().collect();
+    if market_list.is_empty() {
+        return Ok(());
+    }
+
+    let mut token_pending_profits: Vec<(String, u128)> = Vec::new();
+    let mut total_remaining_budgets_raw: u128 = 0;
+    for cfg in &market_list {
+        let tok_st = st
+            .ledger
+            .load_or_init_token_state(&cfg.symbol, cfg.initial_price_hive)?;
+        let eff_cfg = effective_market_config(cfg, &tok_st);
+        let rem = eff_cfg
+            .hive_budget_raw
+            .saturating_sub(tok_st.net_hive_spent_raw);
+        total_remaining_budgets_raw = total_remaining_budgets_raw.saturating_add(rem);
+        if tok_st.pending_profit_hive_raw > 0 {
+            token_pending_profits.push((cfg.symbol.clone(), tok_st.pending_profit_hive_raw));
+        }
+    }
+    if token_pending_profits.is_empty() {
+        return Ok(());
+    }
+
+    let total_pending_check: u128 = token_pending_profits
+        .iter()
+        .fold(0u128, |acc, (_, amt)| acc.saturating_add(*amt));
+    if total_pending_check < ps.min_profit_hive_raw {
+        return Ok(());
+    }
+
+    let (liquid_hive_raw, _) = st.hive.get_account_l1_balances(&st.account).await?;
+    let pending_intent_hive_raw: u128 = st
+        .ledger
+        .pending_intent_fills()?
+        .iter()
+        .fold(0u128, |acc, p| acc.saturating_add(p.hive_spent_raw));
+
+    let Some(plan) = compute_profit_split_plan(
+        &token_pending_profits,
+        liquid_hive_raw,
+        total_remaining_budgets_raw,
+        pending_intent_hive_raw,
+        ps,
+    ) else {
+        return Ok(());
+    };
+
+    if st.dry_run {
+        info!(
+            tokens = plan.allocations.len(),
+            compounded = %format_hive_l1(plan.compound_total_raw),
+            buyback_to = %ps.buyback_account,
+            buyback = %format_hive_l1(plan.buyback_total_raw),
+            operator_to = %ps.operator_account,
+            operator = %format_hive_l1(plan.operator_total_raw),
+            "[DRY-RUN] would execute 3-way MM profit split"
+        );
+        return Ok(());
+    }
+
+    let external_total = plan
+        .buyback_total_raw
+        .saturating_add(plan.operator_total_raw);
+    if external_total > 0 && st.active_key.is_none() {
+        return Ok(());
+    }
+
+    let check_to = if plan.buyback_total_raw > 0 {
+        ps.buyback_account.as_str()
+    } else {
+        ps.operator_account.as_str()
+    };
+    let Some(pending) = st.ledger.begin_profit_split_pending(
+        now,
+        check_to,
+        &plan.allocations,
+        plan.buyback_total_raw,
+        plan.operator_total_raw,
+    )? else {
+        return Ok(());
+    };
+
+    if external_total == 0 {
+        info!(
+            sweep_id = pending.sweep_id,
+            tokens = plan.allocations.len(),
+            compounded = %format_hive_l1(plan.compound_total_raw),
+            "executed compound-only MM profit split"
+        );
+        return Ok(());
+    }
+
+    let Some(key) = st.active_key.as_ref() else {
+        let _ = st.ledger.rollback_profit_split_pending(pending.sweep_id);
+        return Ok(());
+    };
+    let (ops, _) = build_profit_split_transfer_ops(
+        &st.account,
+        pending.sweep_id,
+        ps,
+        plan.buyback_total_raw,
+        plan.operator_total_raw,
+    );
+    match st.hive.broadcast_ops(&ops, key).await {
+        Ok(tx_id) => {
+            if let Err(e) = st
+                .ledger
+                .complete_profit_split_pending(pending.sweep_id, &tx_id)
+            {
+                warn!(
+                    sweep_id = pending.sweep_id,
+                    tx_id = %tx_id,
+                    error = %e,
+                    "profit split broadcast succeeded but finalizing pending marker failed"
+                );
+            }
+            info!(
+                sweep_id = pending.sweep_id,
+                tx_id = %tx_id,
+                tokens = plan.allocations.len(),
+                compounded = %format_hive_l1(plan.compound_total_raw),
+                buyback_to = %ps.buyback_account,
+                buyback = %format_hive_l1(plan.buyback_total_raw),
+                operator_to = %ps.operator_account,
+                operator = %format_hive_l1(plan.operator_total_raw),
+                "executed 3-way MM profit split"
+            );
+        }
+        Err(e) if e.is::<BroadcastOutcomeUnknown>() => {
+            warn!(
+                sweep_id = pending.sweep_id,
+                error = %e,
+                "MM profit split broadcast outcome unknown; keeping pending lock for reconciliation"
+            );
+        }
+        Err(e) => {
+            if let Err(rb_err) = st.ledger.rollback_profit_split_pending(pending.sweep_id) {
+                error!(
+                    sweep_id = pending.sweep_id,
+                    error = %rb_err,
+                    "CRITICAL: failed to roll back rejected MM profit split"
+                );
+            }
+            warn!(
+                sweep_id = pending.sweep_id,
+                error = %e,
+                "MM profit split broadcast failed before landing on-chain; rolled back"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Periodic TWAP Buyback & 75/10/15 Distribution Worker (e.g. `@hive-swap-fees` -> `SWAP`).
 ///
 /// 1. Distributes/burns any already-acquired liquid buyback tokens (`75%` burn, `10%` staker pool, `15%` verified active nodes).
@@ -3886,6 +4372,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
     sync_market_funding_and_fills(st, now).await;
     refund_unmatched_fills(st, &status, now).await;
     reconcile_pending_intent_fills(st).await;
+    reconcile_pending_profit_split(st).await;
 
     // Fetch live Hive L1 `head_block_number` (CRITICAL: LIB trails head by ~15-21 blocks!).
     let head_block = match st.hive.get_dynamic_global_properties().await {
@@ -4123,6 +4610,13 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
     if let Some(ref fs) = st.fee_sweeper {
         if let Err(e) = run_fee_sweeper_tick(st, fs, &status, head_block, &bal_map, now).await {
             warn!(forward_to = %fs.forward_to, error = %e, "fee-sweeper tick error");
+        }
+    }
+
+    // 1d. Optional 3-Way Realized MM Profit Split (originating-market compound / buyback / operator fees)
+    if let Some(ref ps) = st.profit_split {
+        if let Err(e) = run_profit_split_tick(st, ps, now).await {
+            warn!(error = %e, "MM profit split tick error");
         }
     }
 
@@ -4680,6 +5174,62 @@ async fn main() -> Result<()> {
         None
     };
 
+    let profit_split = if args.profit_split_enabled {
+        let total_bps = (args.profit_compound_bps as u32)
+            + (args.profit_buyback_bps as u32)
+            + (args.profit_operator_bps as u32);
+        if total_bps != 10_000 {
+            bail!(
+                "MM_PROFIT_COMPOUND_BPS + MM_PROFIT_BUYBACK_BPS + MM_PROFIT_OPERATOR_BPS must equal 10000 (got {total_bps})"
+            );
+        }
+        let buyback_account = if args.profit_buyback_bps > 0 {
+            let acct = AccountName::parse(
+                args.profit_buyback_account.trim().trim_start_matches('@'),
+            )
+            .map_err(|e| anyhow::anyhow!("invalid MM_PROFIT_BUYBACK_ACCOUNT: {e}"))?
+            .as_str()
+            .to_string();
+            if acct == account {
+                bail!("MM_PROFIT_BUYBACK_ACCOUNT cannot equal MM_ACCOUNT ({account})");
+            }
+            acct
+        } else {
+            String::new()
+        };
+        let operator_account = if args.profit_operator_bps > 0 {
+            let acct = AccountName::parse(
+                args.profit_operator_account.trim().trim_start_matches('@'),
+            )
+            .map_err(|e| anyhow::anyhow!("invalid MM_PROFIT_OPERATOR_ACCOUNT: {e}"))?
+            .as_str()
+            .to_string();
+            if acct == account {
+                bail!("MM_PROFIT_OPERATOR_ACCOUNT cannot equal MM_ACCOUNT ({account})");
+            }
+            acct
+        } else {
+            String::new()
+        };
+        let min_profit_hive_raw = parse_decimal_to_raw(&args.profit_min_hive, 3)
+            .map_err(|e| anyhow::anyhow!("invalid MM_PROFIT_MIN_HIVE: {e}"))?
+            .max(1);
+        let reserve_hive_raw = parse_decimal_to_raw(&args.profit_reserve_hive, 3)
+            .map_err(|e| anyhow::anyhow!("invalid MM_PROFIT_RESERVE_HIVE: {e}"))?;
+        Some(ProfitSplitConfig {
+            compound_bps: args.profit_compound_bps,
+            buyback_account,
+            buyback_bps: args.profit_buyback_bps,
+            operator_account,
+            operator_bps: args.profit_operator_bps,
+            min_profit_hive_raw,
+            reserve_hive_raw,
+            interval_secs: args.profit_split_interval_secs.max(60),
+        })
+    } else {
+        None
+    };
+
     if !allow_all_tokens && allowed_tokens.is_empty() {
         if !args.curve_enabled && args.limit_bids_enabled {
             allow_all_tokens = true;
@@ -4725,6 +5275,7 @@ async fn main() -> Result<()> {
         limit_bids_enabled: args.limit_bids_enabled,
         buyback,
         fee_sweeper,
+        profit_split,
         dry_run: args.dry_run,
         auto_list_new_tokens: args.auto_list_new_tokens,
         auto_seed_hive_raw,
@@ -4972,6 +5523,9 @@ mod tests {
             recent_flows: vec![],
             hp_vests_samples: vec![],
             fair_stepped_block: 0,
+            pending_profit_hive_raw: 0,
+            compounded_profit_hive_raw: 0,
+            swept_profit_hive_raw: 0,
         };
         let eff = effective_market_config(&base, &ts);
         // Budget grows with authorized deposits, but risk caps MUST NOT scale upward!
@@ -5725,5 +6279,64 @@ mod tests {
         assert!(cur_allowed.contains("STATIC"));
         assert!(!cur_allowed.contains("SCAM")); // pruned from allowed_tokens
         assert!(disabled.contains("SCAM"));
+    }
+
+    #[test]
+    fn profit_split_plan_splits_thirds_per_originating_market_and_respects_collateral() {
+        let cfg = ProfitSplitConfig {
+            compound_bps: 3334,
+            buyback_account: "hive-swap-fees".into(),
+            buyback_bps: 3333,
+            operator_account: "crypt0gnome-fees".into(),
+            operator_bps: 3333,
+            min_profit_hive_raw: 1_000,
+            reserve_hive_raw: 10_000,
+            interval_secs: 14_400,
+        };
+        let profits = vec![
+            ("SCRAP".to_string(), 6_000u128),
+            ("SWAP".to_string(), 12_000u128),
+        ];
+
+        // Full collateral + reserve + 18 HIVE surplus: each token gets exact 1/3 compounded to itself.
+        let plan = compute_profit_split_plan(&profits, 128_000, 100_000, 0, &cfg)
+            .expect("full surplus clears minimum");
+        assert_eq!(plan.compound_total_raw, 6_000);
+        assert_eq!(plan.buyback_total_raw, 6_000);
+        assert_eq!(plan.operator_total_raw, 6_000);
+        assert_eq!(plan.allocations.len(), 2);
+        assert_eq!(plan.allocations[0].token, "SCRAP");
+        assert_eq!(plan.allocations[0].compound_raw, 2_000);
+        assert_eq!(plan.allocations[1].token, "SWAP");
+        assert_eq!(plan.allocations[1].compound_raw, 4_000);
+
+        // Partial surplus (only 9 HIVE above budgets + reserve) scales proportionally per token
+        // while keeping total compound + external == 9 HIVE (100% collateralized).
+        let partial = compute_profit_split_plan(&profits, 119_000, 100_000, 0, &cfg)
+            .expect("9 HIVE surplus clears 3 HIVE min");
+        assert_eq!(partial.compound_total_raw, 3_000);
+        assert_eq!(partial.buyback_total_raw, 3_000);
+        assert_eq!(partial.operator_total_raw, 3_000);
+        assert_eq!(partial.allocations[0].settled_profit_raw, 3_000); // SCRAP: 1/3 of 9
+        assert_eq!(partial.allocations[0].compound_raw, 1_000);
+        assert_eq!(partial.allocations[1].settled_profit_raw, 6_000); // SWAP: 2/3 of 9
+        assert_eq!(partial.allocations[1].compound_raw, 2_000);
+
+        // In-flight pending intent fills reduce available surplus so open fills are never swept.
+        assert!(compute_profit_split_plan(&profits, 119_000, 100_000, 8_500, &cfg).is_none());
+
+        // Insufficient collateral (liquid == budgets + reserve) blocks sweeping completely.
+        assert!(compute_profit_split_plan(&profits, 110_000, 100_000, 0, &cfg).is_none());
+
+        // Atomic transfer builder emits two transfers with identical sweep memo.
+        let (ops, check_to) = build_profit_split_transfer_ops(
+            "hive-swap.com",
+            7,
+            &cfg,
+            plan.buyback_total_raw,
+            plan.operator_total_raw,
+        );
+        assert_eq!(check_to, "hive-swap-fees");
+        assert_eq!(ops.len(), 2);
     }
 }
