@@ -38,6 +38,20 @@ pub const BATCH_TOKEN_OPS_ACTIVATION_BLOCK: u64 = 112_606_500;
 /// (`ceil(token_amount * want_hive / sell_total)`, never more than the requested amount).
 pub const SECURITY_V4_ACTIVATION_BLOCK: u64 = 112_649_500;
 
+/// STATE_PRUNE consensus upgrade height. Blocks below this replay byte-for-byte under prior rules;
+/// from this block on, orders, claims, intents and unstakes that can no longer change are removed
+/// from consensus state `TERMINAL_RECORD_RETENTION_BLOCKS` after the block that last wrote them
+/// (records finished before this height: that long after it), at most `MAX_RECORD_PRUNES_PER_BLOCK`
+/// per block.
+pub const STATE_PRUNE_ACTIVATION_BLOCK: u64 = 112_760_000;
+
+/// Blocks a finished order, claim, intent or unstake stays in consensus state: the history
+/// retention window plus one day (~8 days).
+pub const TERMINAL_RECORD_RETENTION_BLOCKS: u64 = HISTORY_RETENTION_BLOCKS + 28_800;
+
+/// Finished records examined for removal per block.
+pub const MAX_RECORD_PRUNES_PER_BLOCK: usize = 1_000;
+
 /// Ordered list of consensus upgrade `(name, activation_block)` pairs compiled into this binary.
 /// Stored in each node's non-consensus `META` table so `hivedexd` detects on startup whenever a
 /// newly deployed binary added, removed, or moved an activation height behind `synced_block` and
@@ -48,6 +62,7 @@ pub const CONSENSUS_ACTIVATIONS: &[(&str, u64)] = &[
     ("SECURITY_V3", SECURITY_V3_ACTIVATION_BLOCK),
     ("BATCH_TOKEN_OPS", BATCH_TOKEN_OPS_ACTIVATION_BLOCK),
     ("SECURITY_V4", SECURITY_V4_ACTIVATION_BLOCK),
+    ("STATE_PRUNE", STATE_PRUNE_ACTIVATION_BLOCK),
 ];
 
 /// Canonical mainnet `(block_num, state_root_hex)` checkpoints verified across independent nodes.

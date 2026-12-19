@@ -179,6 +179,16 @@ struct OpMutations {
     next_claim_id: Option<u64>,
     next_intent_id: Option<u64>,
     next_unstake_id: Option<u64>,
+    /// STATE_PRUNE only (finished records leaving state); omitted from the hashed JSON when
+    /// empty so roots of pre-activation blocks are unchanged.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    orders_del: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    claims_del: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    intents_del: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unstakes_del: BTreeSet<u64>,
     events: Vec<(String, String, serde_json::Value)>,
 }
 
@@ -225,6 +235,10 @@ impl OpMutations {
             && self.next_claim_id.is_none()
             && self.next_intent_id.is_none()
             && self.next_unstake_id.is_none()
+            && self.orders_del.is_empty()
+            && self.claims_del.is_empty()
+            && self.intents_del.is_empty()
+            && self.unstakes_del.is_empty()
             && self.events.is_empty()
     }
 }
@@ -2937,7 +2951,155 @@ fn run_block_hooks(w: &WriteTransaction, block_num: u64) -> Result<OpMutations, 
         sync_staker_index(w, &mut m, &acct, &sym)?;
     }
 
+    // 5. Remove finished records whose retention period is over.
+    if block_num >= STATE_PRUNE_ACTIVATION_BLOCK {
+        prune_finished_records(w, &mut m, block_num)?;
+    }
+
     Ok(m)
+}
+
+/// `PRUNE_QUEUE` tags of the tables finished records are removed from.
+const PRUNE_ORDER: u8 = 0;
+const PRUNE_CLAIM: u8 = 1;
+const PRUNE_INTENT: u8 = 2;
+const PRUNE_UNSTAKE: u8 = 3;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TERMINAL_RETENTION: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests on this thread keep finished records for `blocks` instead of the protocol constant.
+#[cfg(test)]
+pub(crate) fn set_terminal_retention_for_test(blocks: Option<u64>) {
+    TEST_TERMINAL_RETENTION.set(blocks);
+}
+
+fn terminal_retention_blocks() -> u64 {
+    #[cfg(test)]
+    if let Some(blocks) = TEST_TERMINAL_RETENTION.get() {
+        return blocks;
+    }
+    TERMINAL_RECORD_RETENTION_BLOCKS
+}
+
+/// Queue every record of `table` that `finished` accepts for examination at `due`.
+fn queue_finished_records<S: serde::de::DeserializeOwned>(
+    w: &WriteTransaction,
+    queue: &mut redb::Table<(u64, u8, u64), ()>,
+    table: redb::TableDefinition<u64, &[u8]>,
+    tag: u8,
+    due: u64,
+    finished: impl Fn(&S) -> bool,
+) -> Result<(), EngineError> {
+    #[derive(Deserialize)]
+    struct StatusOnly<S> {
+        status: S,
+    }
+    let t = w.open_table(table)?;
+    for entry in t.iter()? {
+        let (k, v) = entry?;
+        let rec: StatusOnly<S> = serde_json::from_slice(v.value())
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
+        if finished(&rec.status) {
+            queue.insert((due, tag, k.value()), ())?;
+        }
+    }
+    Ok(())
+}
+
+/// STATE_PRUNE: examine up to `MAX_RECORD_PRUNES_PER_BLOCK` due queue entries and stage the removal of
+/// the records that can no longer change:
+/// - an order that is not open and has no tokens reserved by claims,
+/// - a filled claim, or an expired claim whose order is not open (while the order is open the
+///   claim can still be paid late, so it is examined again after that order's lifetime),
+/// - an intent that is not open, an unstake that is not pending.
+///
+/// A record written in this block is skipped: writing it queues it again.
+fn prune_finished_records(
+    w: &WriteTransaction,
+    m: &mut OpMutations,
+    block_num: u64,
+) -> Result<(), EngineError> {
+    let retention = terminal_retention_blocks();
+    let mut queue = w.open_table(PRUNE_QUEUE)?;
+    if block_num == STATE_PRUNE_ACTIVATION_BLOCK {
+        // Records that finished before activation were never queued: one retention period from now.
+        let due = block_num.saturating_add(retention);
+        queue_finished_records(w, &mut queue, ORDERS, PRUNE_ORDER, due, |s: &OrderStatus| {
+            *s != OrderStatus::Open
+        })?;
+        queue_finished_records(w, &mut queue, CLAIMS, PRUNE_CLAIM, due, |s: &ClaimStatus| {
+            *s != ClaimStatus::Active
+        })?;
+        queue_finished_records(w, &mut queue, INTENTS, PRUNE_INTENT, due, |s: &IntentStatus| {
+            *s != IntentStatus::Open
+        })?;
+        queue_finished_records(w, &mut queue, UNSTAKES, PRUNE_UNSTAKE, due, |s: &UnstakeStatus| {
+            *s != UnstakeStatus::Pending
+        })?;
+    }
+
+    let due_keys: Vec<(u64, u8, u64)> = queue
+        .range(..=(block_num, u8::MAX, u64::MAX))?
+        .take(MAX_RECORD_PRUNES_PER_BLOCK)
+        .map(|e| e.map(|(k, _)| k.value()))
+        .collect::<Result<_, _>>()?;
+    for key in due_keys {
+        queue.remove(key)?;
+        let (_, tag, id) = key;
+        match tag {
+            PRUNE_ORDER => {
+                if m.orders.contains_key(&id) {
+                    continue;
+                }
+                if read_order_w(w, id)?
+                    .is_some_and(|o| o.status != OrderStatus::Open && o.sell_claimed == 0)
+                {
+                    m.orders_del.insert(id);
+                }
+            }
+            PRUNE_CLAIM => {
+                if m.claims.contains_key(&id) {
+                    continue;
+                }
+                let Some(claim) = read_claim_w(w, id)? else {
+                    continue;
+                };
+                match claim.status {
+                    ClaimStatus::Active => {}
+                    ClaimStatus::Filled => {
+                        m.claims_del.insert(id);
+                    }
+                    ClaimStatus::Expired => match staged_order(w, m, claim.order_id)? {
+                        Some(order) if order.status == OrderStatus::Open => {
+                            let again = order.expiry_block.max(block_num).saturating_add(retention);
+                            queue.insert((again, PRUNE_CLAIM, id), ())?;
+                        }
+                        _ => {
+                            m.claims_del.insert(id);
+                        }
+                    },
+                }
+            }
+            PRUNE_INTENT => {
+                if !m.intents.contains_key(&id)
+                    && read_intent_w(w, id)?.is_some_and(|i| i.status != IntentStatus::Open)
+                {
+                    m.intents_del.insert(id);
+                }
+            }
+            _ => {
+                if !m.unstakes.contains_key(&id)
+                    && read_unstake_w(w, id)?.is_some_and(|u| u.status != UnstakeStatus::Pending)
+                {
+                    m.unstakes_del.insert(id);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn prune_old_history(
@@ -5436,6 +5598,40 @@ fn apply_mutations(
         }
         let mut meta = w.open_table(META)?;
         meta.insert("next_event_id", next_ev.to_be_bytes().as_slice())?;
+    }
+
+    if block_num >= STATE_PRUNE_ACTIVATION_BLOCK {
+        // Every finished record written here is examined one retention period from now.
+        let orders = m.orders.iter().filter(|(_, r)| r.status != OrderStatus::Open);
+        let claims = m.claims.iter().filter(|(_, r)| r.status != ClaimStatus::Active);
+        let intents = m.intents.iter().filter(|(_, r)| r.status != IntentStatus::Open);
+        let unstakes = m.unstakes.iter().filter(|(_, r)| r.status != UnstakeStatus::Pending);
+        let finished: Vec<(u8, u64)> = orders
+            .map(|(id, _)| (PRUNE_ORDER, *id))
+            .chain(claims.map(|(id, _)| (PRUNE_CLAIM, *id)))
+            .chain(intents.map(|(id, _)| (PRUNE_INTENT, *id)))
+            .chain(unstakes.map(|(id, _)| (PRUNE_UNSTAKE, *id)))
+            .collect();
+        if !finished.is_empty() {
+            let due = block_num.saturating_add(terminal_retention_blocks());
+            let mut queue = w.open_table(PRUNE_QUEUE)?;
+            for (tag, id) in finished {
+                queue.insert((due, tag, id), ())?;
+            }
+        }
+    }
+    for (table, ids) in [
+        (ORDERS, &m.orders_del),
+        (CLAIMS, &m.claims_del),
+        (INTENTS, &m.intents_del),
+        (UNSTAKES, &m.unstakes_del),
+    ] {
+        if !ids.is_empty() {
+            let mut t = w.open_table(table)?;
+            for id in ids {
+                t.remove(*id)?;
+            }
+        }
     }
 
     serde_json::to_writer(Blake3Writer(hasher), m)

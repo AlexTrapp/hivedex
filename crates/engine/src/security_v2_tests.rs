@@ -1061,3 +1061,315 @@ fn security_v4_capped_claim_keeps_the_unpaid_remainder() {
         assert_eq!((bob.reward_debt.as_str(), dave.reward_debt.as_str()), ("4", "857"), "b0 {b0}");
     }
 }
+
+// ---- STATE_PRUNE: finished orders, claims, intents and unstakes leave consensus state ----
+
+/// Fixture start below the activation height (the fixture runs under SECURITY_V4 rules).
+const PRUNE_PRE_B0: u64 = 112_700_000;
+/// Last fixture offset of the pre-activation replay: past the unstake that completes at 2 + 1,200.
+const PRUNE_LAST_K: u64 = 1_210;
+/// Recorded by running this fixture on the commit before STATE_PRUNE was added.
+const PRUNE_GOLDEN_PRE_ROOTS_DIGEST: &str = "cc5cc8eb409c0129e3b0ba4eea5f32e2c5d45e03fd1b191df8cf5fb2080905d4";
+const PRUNE_GOLDEN_PRE_CHECKPOINTS_DIGEST: &str = "02e2fcdbea390ab52514b094d1a469e1a2aeb91b37305eef687b2a7a1d77f760";
+const PRUNE_GOLDEN_PRE_FINAL_ROOT: &str = "12198c0753433505ed9dbf9352ac95e8957e1a1cdf0ea2890066cdb1d50fca25";
+
+const GAMMA_SUPPLY: u128 = 1_000_000_000;
+
+/// Fixture ops at offset `k` from the fixture start block `b0`. Token `GAMMA` (precision 3).
+///
+/// - Orders by alice, 100.000 GAMMA for 10.000 HIVE each: 1 stays open (cancelled at 200),
+///   2 is cancelled at 3, 3 is swept and filled, 4 is cancelled at 6 while a claim on it is active.
+/// - Claims by bob: 1 sweeps order 3 and is paid at 2; 2 (order 4), 3 and 4 (order 1) are left
+///   to expire at 65; claim 3 is paid late at 180 while order 1 is still open.
+/// - Intents to solver1 (expiry 10): 1 is filled at 5, 2 and 3 expire.
+/// - Unstakes by bob: 1 (400) completes at 1,202; 2 (100) is cancelled at 3.
+fn prune_fixture_ops(b0: u64, k: u64) -> Vec<HiveTransaction> {
+    let id = |n: &str| format!("prune-{n}-{k}");
+    let order = |expiry: u64| {
+        cj("alice", serde_json::json!({
+            "op": "order.create", "token": "GAMMA", "sell_amount": "100000",
+            "want_hive": "10000", "expiry_block": expiry
+        }))
+    };
+    let intent = || {
+        cj("alice", serde_json::json!({
+            "op": "intent.sell", "token": "GAMMA", "sell_amount": "1000000",
+            "min_hive": "1000", "solver": "solver1", "expiry_block": b0 + 10
+        }))
+    };
+    match k {
+        0 => tx(
+            id("setup"),
+            vec![
+                hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:GAMMA"),
+                cj("alice", serde_json::json!({
+                    "op": "token.create", "symbol": "GAMMA", "precision": 3,
+                    "max_supply": GAMMA_SUPPLY.to_string(), "initial_supply": GAMMA_SUPPLY.to_string(),
+                    "mintable": false, "unstake_cooldown_blocks": 1200
+                })),
+                cj("alice", serde_json::json!({ "op": "token.transfer", "symbol": "GAMMA", "to": "bob", "amount": "10000" })),
+                order(b0 + 5_000),
+                order(b0 + 5_000),
+                order(b0 + 5_000),
+                order(b0 + 5_000),
+                intent(),
+                intent(),
+                intent(),
+            ],
+        ),
+        1 => tx(
+            id("sweep-and-stake"),
+            vec![
+                hive("bob", CLAIM_FEE_ACCOUNT, 10, "hivedex:claim:3:10000"),
+                cj("bob", serde_json::json!({ "op": "token.stake", "symbol": "GAMMA", "amount": "1000" })),
+            ],
+        ),
+        2 => tx(
+            id("fill-and-unstake"),
+            vec![
+                hive("bob", "alice", 10_000, "hivedex:fill:1"),
+                cj("bob", serde_json::json!({ "op": "token.unstake", "symbol": "GAMMA", "amount": "400" })),
+                cj("bob", serde_json::json!({ "op": "token.unstake", "symbol": "GAMMA", "amount": "100" })),
+            ],
+        ),
+        3 => tx(
+            id("cancels"),
+            vec![
+                cj("alice", serde_json::json!({ "op": "order.cancel", "order_id": 2 })),
+                cj("bob", serde_json::json!({ "op": "token.cancel_unstake", "unstake_id": 2 })),
+            ],
+        ),
+        4 => tx(
+            id("claims-left-to-expire"),
+            vec![
+                hive("bob", CLAIM_FEE_ACCOUNT, 5, "hivedex:claim:4:5000"),
+                hive("bob", CLAIM_FEE_ACCOUNT, 1, "hivedex:claim:1:1000"),
+                hive("bob", CLAIM_FEE_ACCOUNT, 1, "hivedex:claim:1:1000"),
+            ],
+        ),
+        5 => tx(id("intent-fill"), vec![hive("solver1", "alice", 1_000, "hivedex:fill_intent:1")]),
+        6 => tx(id("cancel-claimed-order"), vec![cj("alice", serde_json::json!({ "op": "order.cancel", "order_id": 4 }))]),
+        175 => tx(id("pay-finished-claim-again"), vec![hive("bob", "alice", 10_000, "hivedex:fill:1")]),
+        180 => tx(id("late-fill"), vec![hive("bob", "alice", 1_000, "hivedex:fill:3")]),
+        200 => tx(id("cancel-open-order"), vec![cj("alice", serde_json::json!({ "op": "order.cancel", "order_id": 1 }))]),
+        _ => vec![],
+    }
+}
+
+fn run_prune_fixture(b0: u64, until_k: u64) -> FixtureRun {
+    let dir = tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("prune.redb"), b0).unwrap();
+    let mut summaries = Vec::new();
+    for k in 0..=until_k {
+        summaries.push(engine.apply_block(&mk_block(b0 + k, prune_fixture_ops(b0, k))).unwrap());
+    }
+    FixtureRun { _dir: dir, engine, summaries }
+}
+
+/// `(orders, claims, intents, unstakes)` ids present in consensus state.
+fn stored_ids(e: &Engine) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
+    let r = e.begin_read().unwrap();
+    let ids = |t: redb::ReadOnlyTable<u64, &[u8]>| -> Vec<u64> {
+        t.iter().unwrap().map(|kv| kv.unwrap().0.value()).collect()
+    };
+    (
+        ids(r.open_table(ORDERS).unwrap()),
+        ids(r.open_table(CLAIMS).unwrap()),
+        ids(r.open_table(INTENTS).unwrap()),
+        ids(r.open_table(UNSTAKES).unwrap()),
+    )
+}
+
+/// Liquid balances plus staked, unstaking and order-locked GAMMA.
+fn gamma_accounted(e: &Engine) -> u128 {
+    let liquid: u128 = ["alice", "bob", "solver1", CLAIM_FEE_ACCOUNT]
+        .iter()
+        .map(|a| e.get_balance(a, "GAMMA").unwrap())
+        .sum();
+    let (holders, _) = e.list_symbol_holders("GAMMA", 500, 0).unwrap();
+    let locked: u128 = holders.iter().map(|h| h.staked + h.pending_unstake + h.in_orders).sum();
+    liquid + locked
+}
+
+#[test]
+fn state_prune_pre_activation_replay_matches_recorded_roots() {
+    const { assert!(PRUNE_PRE_B0 + PRUNE_LAST_K < STATE_PRUNE_ACTIVATION_BLOCK) };
+    let run = run_prune_fixture(PRUNE_PRE_B0, PRUNE_LAST_K);
+    let roots = digest(run.summaries.iter().map(|s| s.state_root.as_str()));
+    let cps = digest(run.summaries.iter().filter_map(|s| s.checkpoint_root.as_deref()));
+    let final_root = run.engine.status().unwrap().state_root;
+    println!("PRUNE PRE roots digest {roots}\nPRUNE PRE checkpoints digest {cps}\nPRUNE PRE final root {final_root}");
+
+    // Prior rules: every record stays, whatever its status.
+    let e = &run.engine;
+    for k in [0u64, 1, 2, 3, 4, 5, 6, 180, 200] {
+        for t in prune_fixture_ops(PRUNE_PRE_B0, k) {
+            let failed: Vec<_> = e.get_tx_results(&t.tx_id).unwrap().unwrap().into_iter().filter(|r| !r.ok).collect();
+            assert!(failed.is_empty(), "{}: {failed:?}", t.tx_id);
+        }
+    }
+    // Paying an already filled claim again changes nothing.
+    assert_eq!(unmatched(e, PRUNE_PRE_B0 + 175).len(), 1);
+    assert_eq!(stored_ids(e), (vec![1, 2, 3, 4], vec![1, 2, 3, 4], vec![1, 2, 3], vec![1, 2]));
+    assert_eq!(read_order(e, 1).status, OrderStatus::Cancelled);
+    assert_eq!(read_order(e, 2).status, OrderStatus::Cancelled);
+    assert_eq!(read_order(e, 3).status, OrderStatus::Filled);
+    assert_eq!((read_order(e, 4).status, read_order(e, 4).sell_claimed), (OrderStatus::Cancelled, 0));
+    let statuses: Vec<ClaimStatus> = (1..=4).map(|c| read_claim(e, c).unwrap().status).collect();
+    assert_eq!(statuses, [ClaimStatus::Filled, ClaimStatus::Expired, ClaimStatus::Filled, ClaimStatus::Expired]);
+    assert_eq!(gamma_accounted(e), GAMMA_SUPPLY);
+
+    assert_eq!(roots, PRUNE_GOLDEN_PRE_ROOTS_DIGEST);
+    assert_eq!(cps, PRUNE_GOLDEN_PRE_CHECKPOINTS_DIGEST);
+    assert_eq!(final_root, PRUNE_GOLDEN_PRE_FINAL_ROOT);
+}
+
+/// Fixture chain that can be advanced block by block.
+struct PruneChain {
+    run: FixtureRun,
+    b0: u64,
+    next_k: u64,
+}
+
+impl PruneChain {
+    /// Starts so that fixture offset `activation_k` is the activation block, with finished
+    /// records kept for `retention` blocks on this thread instead of the production value.
+    fn new(activation_k: u64, retention: u64) -> Self {
+        set_terminal_retention_for_test(Some(retention));
+        let b0 = STATE_PRUNE_ACTIVATION_BLOCK - activation_k;
+        let dir = tempdir().unwrap();
+        let engine = Engine::open(dir.path().join("prune.redb"), b0).unwrap();
+        Self { run: FixtureRun { _dir: dir, engine, summaries: Vec::new() }, b0, next_k: 0 }
+    }
+
+    /// Applies fixture blocks up to and including offset `k`, then returns the stored ids.
+    fn at(&mut self, k: u64) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
+        while self.next_k <= k {
+            let block = mk_block(self.b0 + self.next_k, prune_fixture_ops(self.b0, self.next_k));
+            self.run.summaries.push(self.run.engine.apply_block(&block).unwrap());
+            self.next_k += 1;
+        }
+        stored_ids(&self.run.engine)
+    }
+}
+
+#[test]
+fn state_prune_removes_finished_records_after_the_retention_period() {
+    // Activation at offset 70, retention 100 blocks: records finished before activation are
+    // due at 170, later ones 100 blocks after the block that last wrote them.
+    let mut chain = PruneChain::new(70, 100);
+    assert_eq!(chain.at(169), (vec![1, 2, 3, 4], vec![1, 2, 3, 4], vec![1, 2, 3], vec![1, 2]));
+
+    // 170: orders 2-4, the filled claim 1, claim 2 (its order is closed), all intents and the
+    // cancelled unstake go. Order 1 is open, so claims 3 and 4 on it can still be paid late;
+    // unstake 1 is pending.
+    assert_eq!(chain.at(170), (vec![1], vec![3, 4], vec![], vec![1]));
+    let e = &chain.run.engine;
+    assert_eq!(read_order(e, 1).status, OrderStatus::Open);
+
+    // 175: paying the removed claim 1 again is refused like any unknown claim.
+    let bob_before = chain.run.engine.get_balance("bob", "GAMMA").unwrap();
+    chain.at(175);
+    let e = &chain.run.engine;
+    assert_eq!(unmatched(e, chain.b0 + 175).len(), 1);
+    assert_eq!(e.get_balance("bob", "GAMMA").unwrap(), bob_before);
+
+    // 180: the late payment of claim 3 still settles; the claim then goes 100 blocks later.
+    assert_eq!(chain.at(180), (vec![1], vec![3, 4], vec![], vec![1]));
+    assert_eq!(read_claim(&chain.run.engine, 3).unwrap().status, ClaimStatus::Filled);
+    assert!(chain.run.engine.get_balance("bob", "GAMMA").unwrap() > bob_before);
+    assert_eq!(chain.at(279).1, vec![3, 4]);
+    assert_eq!(chain.at(280).1, vec![4]);
+
+    // 200: order 1 is cancelled and goes at 300.
+    assert_eq!(chain.at(299).0, vec![1]);
+    assert_eq!(chain.at(300), (vec![], vec![4], vec![], vec![1]));
+
+    // Unstake 1 completes at 1,202 and goes at 1,302.
+    assert_eq!(chain.at(1_301).3, vec![1]);
+    assert_eq!(chain.at(1_302).3, Vec::<u64>::new());
+
+    // Claim 4 was re-examined for the end of order 1's lifetime (5,000) plus the retention.
+    assert_eq!(chain.at(5_099).1, vec![4]);
+    assert_eq!(chain.at(5_100), (vec![], vec![], vec![], vec![]));
+
+    // Nothing but the records themselves changed.
+    let e = &chain.run.engine;
+    assert_eq!(gamma_accounted(e), GAMMA_SUPPLY);
+    assert_eq!(e.list_account_staked("bob").unwrap().get("GAMMA"), Some(&600));
+    // New records keep getting fresh ids.
+    let b = chain.b0 + 5_101;
+    e.apply_block(&mk_block(b, tx("more".into(), vec![cj("alice", serde_json::json!({
+        "op": "order.create", "token": "GAMMA", "sell_amount": "100000",
+        "want_hive": "10000", "expiry_block": b + 5_000
+    }))])))
+    .unwrap();
+    assert_eq!(stored_ids(e).0, vec![5]);
+}
+
+#[test]
+fn state_prune_keeps_a_closed_order_until_its_claims_are_resolved() {
+    // Activation at offset 10, retention 20 blocks. Order 4 was cancelled at 6 while claim 2
+    // (expires at 65) was active on it.
+    let mut chain = PruneChain::new(10, 20);
+    assert_eq!(chain.at(29), (vec![1, 2, 3, 4], vec![1, 2, 3, 4], vec![1, 2, 3], vec![1, 2]));
+    // 30: what finished before activation goes, except order 4.
+    assert_eq!(chain.at(30), (vec![1, 4], vec![2, 3, 4], vec![2, 3], vec![1]));
+    // Intents 2 and 3 expired at 11.
+    assert_eq!(chain.at(31).2, Vec::<u64>::new());
+    assert_eq!(chain.at(64), (vec![1, 4], vec![2, 3, 4], vec![], vec![1]));
+    let e = &chain.run.engine;
+    assert_eq!((read_order(e, 4).status, read_order(e, 4).sell_claimed), (OrderStatus::Cancelled, 50_000));
+
+    // 65: the claims expire, which returns order 4's last tokens; 20 blocks later it goes
+    // together with its claim.
+    assert_eq!(chain.at(84), (vec![1, 4], vec![2, 3, 4], vec![], vec![1]));
+    assert_eq!(read_order(&chain.run.engine, 4).sell_claimed, 0);
+    assert_eq!(chain.at(85), (vec![1], vec![3, 4], vec![], vec![1]));
+    assert_eq!(gamma_accounted(&chain.run.engine), GAMMA_SUPPLY);
+}
+
+#[test]
+fn state_prune_removes_a_bounded_number_of_records_per_block() {
+    set_terminal_retention_for_test(Some(10));
+    let b0 = STATE_PRUNE_ACTIVATION_BLOCK - 100;
+    let dir = tempdir().unwrap();
+    let e = Engine::open(dir.path().join("cap.redb"), b0).unwrap();
+    let total = MAX_RECORD_PRUNES_PER_BLOCK as u64 + 25;
+    let mut next_id = 1u64;
+    for k in 0..=111u64 {
+        let ops = if k == 0 {
+            vec![
+                hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:GAMMA"),
+                cj("alice", serde_json::json!({
+                    "op": "token.create", "symbol": "GAMMA", "precision": 3,
+                    "max_supply": GAMMA_SUPPLY.to_string(), "initial_supply": GAMMA_SUPPLY.to_string(),
+                    "mintable": false
+                })),
+            ]
+        } else if k % 2 == 1 && next_id <= total {
+            // 25 orders (the per-token limit of open orders) ...
+            (0..25).map(|_| cj("alice", serde_json::json!({
+                "op": "order.create", "token": "GAMMA", "sell_amount": "100000",
+                "want_hive": "10000", "expiry_block": b0 + 5_000
+            }))).collect()
+        } else if k % 2 == 0 && next_id <= total {
+            // ... all cancelled in the next block.
+            let ids: Vec<u64> = (next_id..next_id + 25).collect();
+            next_id += 25;
+            ids.into_iter().map(|oid| cj("alice", serde_json::json!({ "op": "order.cancel", "order_id": oid }))).collect()
+        } else {
+            vec![]
+        };
+        e.apply_block(&mk_block(b0 + k, tx(format!("cap-{k}"), ops))).unwrap();
+        let stored = stored_ids(&e).0.len() as u64;
+        match k {
+            // All orders exist and are cancelled before activation (offset 100).
+            90..=109 => assert_eq!(stored, total, "offset {k}"),
+            110 => assert_eq!(stored, 25, "offset {k}"),
+            111 => assert_eq!(stored, 0, "offset {k}"),
+            _ => {}
+        }
+    }
+    assert_eq!(e.get_balance("alice", "GAMMA").unwrap(), GAMMA_SUPPLY);
+}

@@ -92,6 +92,11 @@ pub const CANDLES_BY_BUCKET: TableDefinition<(&str, u64, &str), ()> =
 /// Cumulative per-token HIVE market stats (`symbol -> MarketStatsRecord JSON`).
 pub const MARKET_STATS: TableDefinition<&str, &[u8]> = TableDefinition::new("market_stats");
 
+/// `(due_block, table tag, id) -> ()`: finished orders, claims, intents and unstakes to examine
+/// for removal from `due_block` on (STATE_PRUNE). Every node derives it from the consensus
+/// tables in the same way; it is not hashed itself.
+pub const PRUNE_QUEUE: TableDefinition<(u64, u8, u64), ()> = TableDefinition::new("prune_queue");
+
 /// Public indexer / RPC directory keyed by Hive `account -> NodeRecord JSON`.
 pub const NODES: TableDefinition<&str, &[u8]> = TableDefinition::new("nodes");
 /// Public Market Maker / Solver quote endpoint directory keyed by Hive `account -> SolverRecord JSON`.
