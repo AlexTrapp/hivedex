@@ -77,6 +77,25 @@ pub fn compute_order_token_amount(
     try_to_u128(floor_div(num, to_u256(order_want_hive))?)
 }
 
+/// Least L1 HIVE that pays for `token_amount` of an order at its price:
+/// `ceil(token_amount * order_want_hive / order_sell_total)`.
+pub fn compute_order_claim_price(
+    token_amount: u128,
+    order_sell_total: u128,
+    order_want_hive: u128,
+) -> Result<u128, ProtocolError> {
+    if token_amount == 0 || order_want_hive == 0 {
+        return Err(ProtocolError::ZeroAmount);
+    }
+    if order_sell_total == 0 {
+        return Err(ProtocolError::DivisionByZero);
+    }
+    let num = to_u256(token_amount)
+        .checked_mul(to_u256(order_want_hive))
+        .ok_or(ProtocolError::Overflow)?;
+    try_to_u128(ceil_div(num, to_u256(order_sell_total))?)
+}
+
 /// Anti-griefing L1 claim-lock fee with explicit minimum floor.
 pub fn required_claim_burn_with_min(hive_amount: u128, min_burn_raw: u128) -> Result<u128, ProtocolError> {
     if hive_amount == 0 {

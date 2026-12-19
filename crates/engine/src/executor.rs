@@ -3328,12 +3328,18 @@ fn execute_protocol_op(
                 return Err(EngineError::Rejected("claim exceeds token max_supply".into()));
             }
 
-            del_rec.pending_claimable = 0;
+            if block_num >= SECURITY_V4_ACTIVATION_BLOCK {
+                // What the cap withheld stays claimable, and a claim never lowers the debt.
+                del_rec.pending_claimable = total_payout - payout;
+                del_rec.reward_debt = entitled.max(debt).to_string();
+            } else {
+                del_rec.pending_claimable = 0;
+                del_rec.reward_debt = entitled.to_string();
+            }
             del_rec.total_claimed = del_rec
                 .total_claimed
                 .checked_add(payout)
                 .ok_or(ProtocolError::Overflow)?;
-            del_rec.reward_debt = entitled.to_string();
             hp.claimed_total = hp
                 .claimed_total
                 .checked_add(payout)
@@ -3442,21 +3448,27 @@ fn execute_protocol_op(
                 .stake_rewards
                 .total_distributed
                 .saturating_sub(tok.stake_rewards.total_claimed);
-            let payout = sr_rec
+            let total_payout = sr_rec
                 .pending_claimable
                 .checked_add(newly_earned)
-                .ok_or(ProtocolError::Overflow)?
-                .min(rem_pool);
+                .ok_or(ProtocolError::Overflow)?;
+            let payout = total_payout.min(rem_pool);
             if payout == 0 {
                 return Err(EngineError::Rejected("no claimable staking rewards".into()));
             }
 
-            sr_rec.pending_claimable = 0;
+            if block_num >= SECURITY_V4_ACTIVATION_BLOCK {
+                // What the cap withheld stays claimable, and a claim never lowers the debt.
+                sr_rec.pending_claimable = total_payout - payout;
+                sr_rec.reward_debt = entitled.max(debt).to_string();
+            } else {
+                sr_rec.pending_claimable = 0;
+                sr_rec.reward_debt = entitled.to_string();
+            }
             sr_rec.total_claimed = sr_rec
                 .total_claimed
                 .checked_add(payout)
                 .ok_or(ProtocolError::Overflow)?;
-            sr_rec.reward_debt = entitled.to_string();
             tok.stake_rewards.total_claimed = tok
                 .stake_rewards
                 .total_claimed
@@ -4788,6 +4800,13 @@ fn execute_l1_transfer(
             if tok_amt == 0 || tok_amt > order.sell_available {
                 return Err(EngineError::Rejected("invalid claim token amount".into()));
             }
+            // SECURITY_V4: a partial claim owes the exact price of the tokens it reserves, which the
+            // rounding above can leave below the requested amount. A full sweep owes what it asked for.
+            let expected_hive = if block_num >= SECURITY_V4_ACTIVATION_BLOCK && hive_amount != max_rem_hive {
+                compute_order_claim_price(tok_amt, order.sell_total, order.want_hive)?
+            } else {
+                hive_amount
+            };
 
             let claim_id = read_meta_u64_w(w, "next_claim_id")?;
             let expires_block = block_num + CLAIM_WINDOW_BLOCKS;
@@ -4826,7 +4845,7 @@ fn execute_l1_transfer(
                     seller: seller.clone(),
                     token: token_sym.clone(),
                     token_amount: tok_amt,
-                    expected_hive: hive_amount,
+                    expected_hive,
                     fee_to: valid_fee_to,
                     fee_bps: eff_fee_bps,
                     created_block: block_num,
@@ -4844,7 +4863,7 @@ fn execute_l1_transfer(
                     "order_id": order_id,
                     "token": token_sym,
                     "token_amount": tok_amt.to_string(),
-                    "expected_hive": hive_amount.to_string(),
+                    "expected_hive": expected_hive.to_string(),
                     "expires_block": expires_block,
                 }),
             ));

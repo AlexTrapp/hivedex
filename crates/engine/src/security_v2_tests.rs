@@ -829,3 +829,235 @@ fn security_v3_rejects_stale_active_claim_on_cancelled_order() {
     assert_eq!(r.ops_applied, 0);
     assert_eq!(read_claim(&e, 1).unwrap().status, ClaimStatus::Active);
 }
+
+// ---------------------------------------------------------------------------
+// SECURITY_V4: reward claims and partial order claims.
+// ---------------------------------------------------------------------------
+
+/// Pre-activation fixture start. Offset 5 is a checkpoint block (112,620,000).
+const V4_PRE_B0: u64 = 112_619_995;
+const V4_LAST_K: u64 = 10;
+
+/// Recorded by running this fixture on the code BEFORE any SECURITY_V4 change (commit 7745c63).
+const V4_GOLDEN_PRE_ROOTS_DIGEST: &str = "49b30cd45cce2a1fc357012b08bd7f5bda461c1b76ac938f367c349e696c6a44";
+const V4_GOLDEN_PRE_CHECKPOINTS_DIGEST: &str = "2221928294d82dfd909bfa3231a563a24ace4c5704ef9d2fc08702f4e9c23088";
+const V4_GOLDEN_PRE_FINAL_ROOT: &str = "b090be156747bc024c0680ee0b5f6d933266ba73475396037430fd5fc351b546";
+
+/// Fixture ops at offset `k` from the fixture start block `b0`.
+///
+/// - `STK` (precision 0, staking on): bob stakes 3 and carol 4, 10 STK are distributed, bob adds 1
+///   stake and claims in the same block, 8 more STK are distributed, both claim.
+/// - `LNCH` (HP launch, 1.000 LNCH per block): dave delegates 3 VESTS and frank 4, dave raises to 4
+///   and claims in the same block, both claim two blocks later.
+/// - `COARSE` (precision 0): order 1 sells 10 COARSE for 50.000 HIVE (5.000 HIVE each). Claim 1 asks
+///   for 9.999 HIVE worth (1 COARSE), claim 2 for exactly 2 COARSE, claim 3 sweeps the rest.
+fn v4_fixture_ops(b0: u64, k: u64) -> Vec<HiveTransaction> {
+    let id = |n: &str| format!("v4-{n}-{k}");
+    let reserve = |sym: &str| {
+        hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, &format!("hivedex:reserve:{sym}"))
+    };
+    let claim_rewards = |who: &str| cj_posting(who, serde_json::json!({ "op": "token.claim_stake_rewards", "symbol": "STK" }));
+    let claim_launch = |who: &str| cj_posting(who, serde_json::json!({ "op": "token.claim_launch", "symbol": "LNCH" }));
+    let stake = |who: &str, amount: &str| cj(who, serde_json::json!({ "op": "token.stake", "symbol": "STK", "amount": amount }));
+    let distribute = |amount: &str| cj("alice", serde_json::json!({ "op": "token.distribute_stakers", "symbol": "STK", "amount": amount }));
+    match k {
+        0 => tx(
+            id("setup"),
+            vec![
+                reserve("STK"),
+                cj("alice", serde_json::json!({
+                    "op": "token.create", "symbol": "STK", "precision": 0,
+                    "max_supply": "1000000", "initial_supply": "1000000", "mintable": false,
+                    "unstake_cooldown_blocks": 1200
+                })),
+                cj("alice", serde_json::json!({ "op": "token.transfer", "symbol": "STK", "to": "bob", "amount": "1000" })),
+                cj("alice", serde_json::json!({ "op": "token.transfer", "symbol": "STK", "to": "carol", "amount": "1000" })),
+                reserve("LNCH"),
+                cj("alice", serde_json::json!({
+                    "op": "token.create", "symbol": "LNCH", "precision": 3,
+                    "max_supply": "28800000", "initial_supply": "0", "mintable": false,
+                    "hp_launch": {
+                        "delegatee": "alice", "duration_blocks": 28800,
+                        "emission_curve": "flat", "stake_on_claim": false
+                    }
+                })),
+                reserve("COARSE"),
+                cj("alice", serde_json::json!({
+                    "op": "token.create", "symbol": "COARSE", "precision": 0,
+                    "max_supply": "1000", "initial_supply": "1000", "mintable": false
+                })),
+                cj("alice", serde_json::json!({
+                    "op": "order.create", "token": "COARSE", "sell_amount": "10",
+                    "want_hive": "50000", "expiry_block": b0 + 5_000
+                })),
+            ],
+        ),
+        1 => tx(
+            id("join"),
+            vec![stake("bob", "3"), stake("carol", "4"), delegate("dave", "alice", 3), delegate("frank", "alice", 4)],
+        ),
+        2 => tx(id("distribute-1"), vec![distribute("10")]),
+        3 => tx(
+            id("raise-and-claim"),
+            vec![stake("bob", "1"), claim_rewards("bob"), delegate("dave", "alice", 4), claim_launch("dave")],
+        ),
+        4 => tx(id("distribute-2"), vec![distribute("8")]),
+        5 => tx(
+            id("claims"),
+            vec![claim_rewards("bob"), claim_rewards("carol"), claim_launch("dave"), claim_launch("frank")],
+        ),
+        6 => tx(id("partial-claim"), vec![hive("bob", CLAIM_FEE_ACCOUNT, 10, "hivedex:claim:1:9999")]),
+        7 => tx(id("pay-exact-price"), vec![hive("bob", "alice", 5_000, "hivedex:fill:1")]),
+        8 => tx(
+            id("exact-and-sweep-claims"),
+            vec![
+                hive("bob", CLAIM_FEE_ACCOUNT, 10, "hivedex:claim:1:10000"),
+                hive("carol", CLAIM_FEE_ACCOUNT, 35, "hivedex:claim:1:35000"),
+            ],
+        ),
+        9 => tx(id("pay-requested"), vec![hive("bob", "alice", 9_999, "hivedex:fill:1")]),
+        _ => vec![],
+    }
+}
+
+fn run_v4_fixture(b0: u64, until_k: u64) -> FixtureRun {
+    let dir = tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("sv4.redb"), b0).unwrap();
+    let mut summaries = Vec::new();
+    for k in 0..=until_k {
+        summaries.push(engine.apply_block(&mk_block(b0 + k, v4_fixture_ops(b0, k))).unwrap());
+    }
+    FixtureRun { _dir: dir, engine, summaries }
+}
+
+fn stake_reward_rec(e: &Engine, symbol: &str, account: &str) -> StakeRewardAccountRecord {
+    let r = e.begin_read().unwrap();
+    let t = r.open_table(STAKE_REWARD_ACCOUNTS).unwrap();
+    let key = symbol_account_key(symbol, account);
+    serde_json::from_slice(t.get(key.as_str()).unwrap().unwrap().value()).unwrap()
+}
+
+fn hp_delegator_rec(e: &Engine, symbol: &str, account: &str) -> HpDelegatorRecord {
+    let r = e.begin_read().unwrap();
+    let t = r.open_table(HP_DELEGATORS).unwrap();
+    let key = symbol_account_key(symbol, account);
+    serde_json::from_slice(t.get(key.as_str()).unwrap().unwrap().value()).unwrap()
+}
+
+#[test]
+fn security_v4_pre_activation_replay_matches_recorded_roots() {
+    const { assert!(V4_PRE_B0 + V4_LAST_K < SECURITY_V4_ACTIVATION_BLOCK) };
+    let run = run_v4_fixture(V4_PRE_B0, V4_LAST_K);
+    let roots = digest(run.summaries.iter().map(|s| s.state_root.as_str()));
+    let cps = digest(run.summaries.iter().filter_map(|s| s.checkpoint_root.as_deref()));
+    let final_root = run.engine.status().unwrap().state_root;
+    println!("V4 PRE roots digest {roots}\nV4 PRE checkpoints digest {cps}\nV4 PRE final root {final_root}");
+    assert_eq!(roots, V4_GOLDEN_PRE_ROOTS_DIGEST);
+    assert_eq!(cps, V4_GOLDEN_PRE_CHECKPOINTS_DIGEST);
+    assert_eq!(final_root, V4_GOLDEN_PRE_FINAL_ROOT);
+
+    // Prior rules. A claim stores the account's rounded-down entitlement as its reward debt.
+    let e = &run.engine;
+    assert_eq!(e.get_balance("bob", "STK").unwrap(), 1_000 - 4 + 4 + 4);
+    assert_eq!(e.get_balance("carol", "STK").unwrap(), 1_000 - 4 + 9);
+    assert_eq!(stake_reward_rec(e, "STK", "bob").reward_debt, "9");
+    assert_eq!(e.get_balance("dave", "LNCH").unwrap(), 857 + 1_000);
+    assert_eq!(e.get_balance("frank", "LNCH").unwrap(), 2_142);
+    assert_eq!(hp_delegator_rec(e, "LNCH", "dave").reward_debt, "2142");
+
+    // A partial claim expects the requested HIVE amount, so paying the exact price of the reserved
+    // token does not settle it and paying the requested amount does.
+    let c1 = read_claim(e, 1).unwrap();
+    assert_eq!((c1.token_amount, c1.expected_hive, c1.status), (1, 9_999, ClaimStatus::Filled));
+    assert_eq!(unmatched(e, V4_PRE_B0 + 7).len(), 1);
+    assert_eq!(unmatched(e, V4_PRE_B0 + 9).len(), 0);
+    assert_eq!((read_claim(e, 2).unwrap().token_amount, read_claim(e, 2).unwrap().expected_hive), (2, 10_000));
+    assert_eq!((read_claim(e, 3).unwrap().token_amount, read_claim(e, 3).unwrap().expected_hive), (7, 35_000));
+}
+
+#[test]
+fn security_v4_post_activation_rules() {
+    let b0 = SECURITY_V4_ACTIVATION_BLOCK;
+    let run = run_v4_fixture(b0, V4_LAST_K);
+    let e = &run.engine;
+
+    // A claim never lowers reward debt: bob's and dave's same-block claims keep the rounded-up debt
+    // set when they raised their stake and delegation, so the next claim pays one unit less.
+    assert_eq!(e.get_balance("bob", "STK").unwrap(), 1_000 - 4 + 4 + 3);
+    assert_eq!(e.get_balance("carol", "STK").unwrap(), 1_000 - 4 + 9);
+    assert_eq!(stake_reward_rec(e, "STK", "bob").reward_debt, "9");
+    assert_eq!(stake_reward_rec(e, "STK", "bob").pending_claimable, 0);
+    assert_eq!(e.get_balance("dave", "LNCH").unwrap(), 857 + 999);
+    assert_eq!(e.get_balance("frank", "LNCH").unwrap(), 2_142);
+    assert_eq!(hp_delegator_rec(e, "LNCH", "dave").reward_debt, "2142");
+    let stk = e.get_token("STK").unwrap().unwrap().stake_rewards;
+    assert_eq!((stk.total_distributed, stk.total_claimed), (18, 4 + 3 + 9));
+
+    // A partial claim expects the exact price of the tokens it reserves: 1 COARSE = 5.000 HIVE.
+    let c1 = read_claim(e, 1).unwrap();
+    assert_eq!((c1.token_amount, c1.expected_hive, c1.status), (1, 5_000, ClaimStatus::Filled));
+    assert_eq!(unmatched(e, b0 + 7).len(), 0);
+    let claimed = e
+        .list_events_filtered(None, Some(b0 + 6), Some("order.claimed"), None, 10)
+        .unwrap();
+    assert_eq!(claimed[0].details["expected_hive"], "5000");
+    assert_eq!(claimed[0].details["token_amount"], "1");
+    // The later payment of the requested amount finds the claim already settled.
+    assert_eq!(unmatched(e, b0 + 9).len(), 1);
+    // A claim for an exact number of tokens and a full sweep are priced as before.
+    let (c2, c3) = (read_claim(e, 2).unwrap(), read_claim(e, 3).unwrap());
+    assert_eq!((c2.token_amount, c2.expected_hive), (2, 10_000));
+    assert_eq!((c3.token_amount, c3.expected_hive), (7, 35_000));
+    assert_eq!(read_order(e, 1).sell_available, 0);
+}
+
+/// Replays the fixture to offset 2, credits `pending` to the account's reward record, then applies
+/// one more block with that account's claim.
+fn v4_claim_with_pending(b0: u64, stake_pending: u128, launch_pending: u128) -> FixtureRun {
+    let run = run_v4_fixture(b0, 2);
+    {
+        let w = run.engine.begin_write().unwrap();
+        {
+            let mut t = w.open_table(STAKE_REWARD_ACCOUNTS).unwrap();
+            let mut rec = stake_reward_rec(&run.engine, "STK", "bob");
+            rec.pending_claimable = stake_pending;
+            let key = symbol_account_key("STK", "bob");
+            t.insert(key.as_str(), serde_json::to_vec(&rec).unwrap().as_slice()).unwrap();
+            let mut t = w.open_table(HP_DELEGATORS).unwrap();
+            let mut rec = hp_delegator_rec(&run.engine, "LNCH", "dave");
+            rec.pending_claimable = launch_pending;
+            let key = symbol_account_key("LNCH", "dave");
+            t.insert(key.as_str(), serde_json::to_vec(&rec).unwrap().as_slice()).unwrap();
+        }
+        w.commit().unwrap();
+    }
+    let claims = tx(
+        "v4-capped-claims".into(),
+        vec![
+            cj_posting("bob", serde_json::json!({ "op": "token.claim_stake_rewards", "symbol": "STK" })),
+            cj_posting("dave", serde_json::json!({ "op": "token.claim_launch", "symbol": "LNCH" })),
+        ],
+    );
+    run.engine.apply_block(&mk_block(b0 + 3, claims)).unwrap();
+    run
+}
+
+#[test]
+fn security_v4_capped_claim_keeps_the_unpaid_remainder() {
+    // At offset 3 the STK pool holds 10 (bob newly earns 4) and LNCH has emitted 2,000 (dave newly
+    // earns 857). With 25 and 5,000 already pending, both claims are capped by what is left.
+    for (b0, bob_left, dave_left) in [
+        (V4_PRE_B0, 0, 0),
+        (SECURITY_V4_ACTIVATION_BLOCK, 25 + 4 - 10, 5_000 + 857 - 2_000),
+    ] {
+        let run = v4_claim_with_pending(b0, 25, 5_000);
+        let e = &run.engine;
+        assert_eq!(e.get_balance("bob", "STK").unwrap(), 1_000 - 3 + 10, "b0 {b0}");
+        assert_eq!(e.get_balance("dave", "LNCH").unwrap(), 2_000, "b0 {b0}");
+        let (bob, dave) = (stake_reward_rec(e, "STK", "bob"), hp_delegator_rec(e, "LNCH", "dave"));
+        assert_eq!((bob.pending_claimable, bob.total_claimed), (bob_left, 10), "b0 {b0}");
+        assert_eq!((dave.pending_claimable, dave.total_claimed), (dave_left, 2_000), "b0 {b0}");
+        // Newly earned rewards are accounted once: paid or pending, with the debt moved up to match.
+        assert_eq!((bob.reward_debt.as_str(), dave.reward_debt.as_str()), ("4", "857"), "b0 {b0}");
+    }
+}

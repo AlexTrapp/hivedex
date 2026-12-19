@@ -31,6 +31,13 @@ pub const SECURITY_V3_ACTIVATION_BLOCK: u64 = 112_604_500;
 /// all three batch ops execute atomically for up to `MAX_BATCH_RECIPIENTS` recipients per `custom_json`.
 pub const BATCH_TOKEN_OPS_ACTIVATION_BLOCK: u64 = 112_606_500;
 
+/// SECURITY_V4 consensus upgrade height. Blocks below this replay byte-for-byte under prior rules;
+/// from this block on: `token.claim_stake_rewards` and `token.claim_launch` never lower an account's
+/// `reward_debt` and keep any amount above what the pool has left in `pending_claimable`, and a
+/// partial `hivedex:claim` sets `expected_hive` to the exact price of the tokens it reserves
+/// (`ceil(token_amount * want_hive / sell_total)`, never more than the requested amount).
+pub const SECURITY_V4_ACTIVATION_BLOCK: u64 = 112_649_500;
+
 /// Ordered list of consensus upgrade `(name, activation_block)` pairs compiled into this binary.
 /// Stored in each node's non-consensus `META` table so `hivedexd` detects on startup whenever a
 /// newly deployed binary added, removed, or moved an activation height behind `synced_block` and
@@ -40,6 +47,7 @@ pub const CONSENSUS_ACTIVATIONS: &[(&str, u64)] = &[
     ("UNIFIED_MIN_TRADE", UNIFIED_MIN_TRADE_ACTIVATION_BLOCK),
     ("SECURITY_V3", SECURITY_V3_ACTIVATION_BLOCK),
     ("BATCH_TOKEN_OPS", BATCH_TOKEN_OPS_ACTIVATION_BLOCK),
+    ("SECURITY_V4", SECURITY_V4_ACTIVATION_BLOCK),
 ];
 
 /// Canonical mainnet `(block_num, state_root_hex)` checkpoints verified across independent nodes.

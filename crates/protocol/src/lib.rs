@@ -215,6 +215,39 @@ mod tests {
     }
 
     #[test]
+    fn order_claim_price_is_the_least_hive_that_buys_the_reserved_tokens() {
+        // 10 tokens for 50.000 HIVE: one token costs exactly 5.000 HIVE.
+        assert_eq!(compute_order_claim_price(1, 10, 50_000).unwrap(), 5_000);
+        assert_eq!(compute_order_claim_price(50_000, 100_000, 10_000).unwrap(), 5_000);
+        // A fractional price rounds up to the next raw HIVE unit.
+        assert_eq!(compute_order_claim_price(1, 3, 10).unwrap(), 4);
+        assert_eq!(compute_order_claim_price(2, 3, 10).unwrap(), 7);
+        assert_eq!(compute_order_claim_price(3, 3, 10).unwrap(), 10);
+        assert!(compute_order_claim_price(0, 10, 50_000).is_err());
+        assert!(compute_order_claim_price(1, 0, 50_000).is_err());
+        assert!(compute_order_claim_price(1, 10, 0).is_err());
+        assert_eq!(compute_order_claim_price(u128::MAX, 1, 1).unwrap(), u128::MAX);
+        assert!(compute_order_claim_price(u128::MAX, 1, 2).is_err());
+
+        // For every HIVE amount a buyer can ask for: the price of the tokens it reserves is at most
+        // that amount, at least one raw unit, and itself reserves no fewer tokens.
+        for (sell_total, want_hive) in [(10u128, 50_000u128), (100_000, 10_000), (7, 1_000), (1_000_003, 997), (3, 10)] {
+            for hive in 1..=want_hive.min(3_000) {
+                let tokens = compute_order_token_amount(hive, sell_total, want_hive).unwrap();
+                if tokens == 0 {
+                    continue;
+                }
+                let price = compute_order_claim_price(tokens, sell_total, want_hive).unwrap();
+                assert!((1..=hive).contains(&price), "{hive} {sell_total} {want_hive}");
+                assert!(compute_order_token_amount(price, sell_total, want_hive).unwrap() >= tokens);
+                if price > 1 {
+                    assert!(compute_order_token_amount(price - 1, sell_total, want_hive).unwrap() < tokens);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn hp_launch_emission_curves_and_vests_parsing() {
         assert_eq!(parse_hive_vests_amount("12345.678901 VESTS").unwrap(), 12_345_678_901);
         assert_eq!(parse_hive_vests_amount("0.000000 VESTS").unwrap(), 0);
