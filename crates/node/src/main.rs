@@ -345,10 +345,11 @@ async fn main() -> Result<()> {
                 };
                 match dgp_res {
                     Ok(dgp) => {
-                        // Quorum LIB: minimum over distinct endpoints; never move backwards.
+                        // Quorum LIB: the highest value a quorum of endpoints has reached; never move backwards.
                         cached_lib = cached_lib.max(dgp.last_irreversible_block_num);
                         last_dgp_at = Some(Instant::now());
                         sync_lib.store(cached_lib, Ordering::Relaxed);
+                        sync_state.record_lib(cached_lib);
                         Ok(cached_lib)
                     }
                     Err(e) => Err(e),

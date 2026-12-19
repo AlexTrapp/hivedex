@@ -22,6 +22,9 @@ const HP_DELEGATEE_SELF_ENFORCE_BLOCK: u64 = 112_550_500;
 const MAX_ERROR_LEN: usize = 128;
 const DIR_UPDATE_COOLDOWN_BLOCKS: u64 = 20;
 const MAX_DIRECTORY_ENTRIES: usize = 500;
+/// Blocks (~24h) without an announce or heartbeat after which a node entry may be replaced by
+/// a new one once the directory is full. `hivedexd` heartbeats every ~6h.
+const NODE_STALE_BLOCKS: u64 = 28_800;
 /// Domain of the private node-challenge digest: same traversal as `checkpoint_root`, different
 /// prefix, so it cannot be derived from any public root.
 const CHALLENGE_DIGEST_DOMAIN: &[u8] = b"hivedex:challenge-digest:v1";
@@ -1714,12 +1717,24 @@ impl Engine {
     /// Compute a deterministic, non-consensus usage leaderboard over recent fee-backed swap events
     /// (`order.filled`, `intent.filled` on `SWAP`, and `l1.swap`). Every `hivedexd` node retaining
     /// the window computes identical rankings without any external database or price oracle.
+    ///
+    /// The last value is `true` when the window holds more scored events than are read; the
+    /// rows then cover only the newest ones.
     pub fn usage_leaderboard(
         &self,
         window_blocks: u64,
         limit: usize,
-    ) -> Result<(u64, u64, Vec<UsageLeaderboardRow>), EngineError> {
+    ) -> Result<(u64, u64, Vec<UsageLeaderboardRow>, bool), EngineError> {
         const MAX_LEADERBOARD_EVENTS_SCAN: usize = 20_000;
+        self.usage_leaderboard_scan(window_blocks, limit, MAX_LEADERBOARD_EVENTS_SCAN)
+    }
+
+    pub(crate) fn usage_leaderboard_scan(
+        &self,
+        window_blocks: u64,
+        limit: usize,
+        max_scan: usize,
+    ) -> Result<(u64, u64, Vec<UsageLeaderboardRow>, bool), EngineError> {
         const MAX_SINGLE_EVENT_HIVE_RAW: u128 = 250_000_000; // 250,000.000 HIVE cap per trade
 
         let r = self.begin_read()?;
@@ -1778,14 +1793,21 @@ impl Engine {
 
         let mut totals: BTreeMap<String, (u128, u64)> = BTreeMap::new();
         let mut scanned = 0usize;
+        let mut truncated = false;
 
-        'kinds: for scored_kind in ["order.filled", "intent.filled", "l1.swap"] {
+        // Newest scored events first, whatever their kind: event ids grow with block order.
+        let mut ids: Vec<u64> = Vec::new();
+        for scored_kind in ["order.filled", "intent.filled", "l1.swap"] {
             for entry in kind_idx
                 .range((scored_kind, 0u64)..=(scored_kind, u64::MAX))?
                 .rev()
+                .take(max_scan.saturating_add(1))
             {
-                let (k, _) = entry?;
-                let (_, ev_id) = k.value();
+                ids.push(entry?.0.value().1);
+            }
+        }
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+            for ev_id in ids {
                 let Some(v) = events_tbl.get(ev_id)? else {
                     continue;
                 };
@@ -1798,8 +1820,9 @@ impl Engine {
                     break;
                 }
                 scanned += 1;
-                if scanned > MAX_LEADERBOARD_EVENTS_SCAN {
-                    break 'kinds;
+                if scanned > max_scan {
+                    truncated = true;
+                    break;
                 }
 
                 let scored: Option<(&str, u128)> = match rec.kind.as_str() {
@@ -1952,7 +1975,6 @@ impl Engine {
                 entry.1 = entry.1.saturating_add(1);
             }
             }
-        }
 
         let mut rows: Vec<UsageLeaderboardRow> = totals
             .into_iter()
@@ -1969,7 +1991,7 @@ impl Engine {
                 .then_with(|| a.account.cmp(&b.account))
         });
         rows.truncate(cap);
-        Ok((from_block, synced_block, rows))
+        Ok((from_block, synced_block, rows, truncated))
     }
 
     pub fn list_recent_txs(
@@ -4442,6 +4464,7 @@ fn execute_directory_op(
                 ),
                 None => None,
             };
+            let mut replaced: Option<String> = None;
             if let Some(prev) = &existing {
                 if block_num < prev.updated_block.saturating_add(DIR_UPDATE_COOLDOWN_BLOCKS) {
                     return Err(EngineError::Rejected(
@@ -4449,7 +4472,27 @@ fn execute_directory_op(
                     ));
                 }
             } else if tbl.len()? as usize >= MAX_DIRECTORY_ENTRIES {
-                return Err(EngineError::Rejected("public node directory full".into()));
+                // Full: the entry updated longest ago (first by account on ties) gives up its
+                // place, but only if it has gone NODE_STALE_BLOCKS without an update.
+                let mut stalest: Option<(u64, String)> = None;
+                for entry in tbl.iter()? {
+                    let (k, v) = entry?;
+                    let updated = serde_json::from_slice::<NodeRecord>(v.value())
+                        .map_err(|e| EngineError::Storage(e.to_string()))?
+                        .updated_block;
+                    if stalest.as_ref().is_none_or(|(best, _)| updated < *best) {
+                        stalest = Some((updated, k.value().to_string()));
+                    }
+                }
+                match stalest {
+                    Some((updated, account))
+                        if block_num >= updated.saturating_add(NODE_STALE_BLOCKS) =>
+                    {
+                        tbl.remove(account.as_str())?;
+                        replaced = Some(account);
+                    }
+                    _ => return Err(EngineError::Rejected("public node directory full".into())),
+                }
             }
             let rec = NodeRecord {
                 account: sender.to_string(),
@@ -4466,10 +4509,12 @@ fn execute_directory_op(
             let bytes =
                 serde_json::to_vec(&rec).map_err(|e| EngineError::Storage(e.to_string()))?;
             tbl.insert(sender, bytes.as_slice())?;
-            (
-                "node.announced".to_string(),
-                serde_json::json!({ "url": rec.url, "label": rec.label, "archive": rec.archive }),
-            )
+            let mut details =
+                serde_json::json!({ "url": rec.url, "label": rec.label, "archive": rec.archive });
+            if let Some(account) = replaced {
+                details["replaced"] = account.into();
+            }
+            ("node.announced".to_string(), details)
         }
         ProtocolOp::NodeRemove => {
             let mut tbl = w.open_table(NODES)?;

@@ -4,11 +4,14 @@
 //! Every block batch must be returned *identically* (after decoding) by at least `quorum`
 //! distinct endpoints before it is handed to the engine, and `get_dynamic_global_properties`
 //! requires an agreeing cluster of `quorum` endpoints within `MAX_DGP_SPREAD_BLOCKS` before
-//! returning the cluster's minimum LIB. Fewer than `quorum` lying or lagging endpoints cannot
-//! inject, alter, or stall sync. Note that `hivedexd` does not verify Hive witness block
+//! returning the highest LIB that `quorum` of them have reached. Fewer than `quorum` lying
+//! endpoints cannot inject or alter blocks, and sync advances while `quorum` endpoints do.
+//! Note that `hivedexd` does not verify Hive witness block
 //! signatures or transaction merkle proofs — a coalition of `quorum` colluding RPC endpoints
 //! (or a single endpoint when `quorum == 1`) is within the operator's trust boundary.
 
+use std::cell::Cell;
+use std::marker::PhantomData;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -18,9 +21,11 @@ use hivedex_protocol::{
     HiveTransaction, L1Asset, L1DelegateVestsOp, L1LimitOrderCancelOp, L1LimitOrderCreateOp,
     L1TransferOp,
 };
+use futures_util::future::join_all;
 use reqwest::Client;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeOwned, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use thiserror::Error;
 use tracing::{debug, error, warn};
@@ -30,6 +35,15 @@ pub const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum blocks requested per `block_api.get_block_range` call.
 pub const MAX_BLOCK_BATCH: u32 = 200;
+
+/// Transactions, transaction ids and operations one response may hold in total. Each needs at
+/// least 40 bytes of JSON on a real node, so a 32 MiB body cannot reach half of this; the limit
+/// keeps what a body of tiny elements can make the decoder allocate proportional to the byte cap.
+const MAX_RESPONSE_SEQ_ELEMENTS: usize = 2_000_000;
+
+/// Largest JSON text of a single operation. A Hive transaction is at most 64 KiB in binary form,
+/// and no encoding of it grows more than sixfold.
+const MAX_OP_JSON_BYTES: usize = 1024 * 1024;
 
 /// Maximum LIB spread (blocks, ~10 min) allowed between endpoints in an agreeing DGP quorum cluster.
 pub const MAX_DGP_SPREAD_BLOCKS: u64 = 200;
@@ -44,6 +58,14 @@ const RATE_LIMIT_COOLDOWN_MS: u64 = 45_000;
 /// Cooldown applied to an endpoint after a transport/timeout/5xx error before retrying it
 /// ahead of healthy peers.
 const ENDPOINT_ERROR_COOLDOWN_MS: u64 = 20_000;
+
+/// How long one endpoint may take to answer when every ready endpoint is asked at once
+/// (`get_dynamic_global_properties`); a slower one counts as failed for this round.
+const ALL_READY_ANSWER_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// `get_dynamic_global_properties` asks every ready endpoint at most this often and the usual
+/// two in between, so the live tail does not multiply the load on public endpoints.
+const FULL_LIB_READ_INTERVAL_MS: u64 = 10_000;
 
 /// Default public Hive L1 RPC fallback endpoints (used when `HIVEDEX_HIVE_RPC` is unset and
 /// PeakD Beacon discovery is disabled or unreachable, and appended as guaranteed backups after
@@ -291,9 +313,61 @@ struct RpcEnvelope<T> {
     error: Option<Value>,
 }
 
+thread_local! {
+    /// Elements the response being decoded on this thread may still add to a [`Capped`] list.
+    static SEQ_BUDGET: Cell<usize> = const { Cell::new(MAX_RESPONSE_SEQ_ELEMENTS) };
+}
+
+fn reset_seq_budget() {
+    SEQ_BUDGET.set(MAX_RESPONSE_SEQ_ELEMENTS);
+}
+
+/// A JSON array that fails to decode, instead of growing, past `MAX` elements or past the
+/// response-wide element allowance.
+#[derive(Debug)]
+struct Capped<T, const MAX: usize = { usize::MAX }>(Vec<T>);
+
+impl<T, const MAX: usize> Default for Capped<T, MAX> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<'de, T: Deserialize<'de>, const MAX: usize> Deserialize<'de> for Capped<T, MAX> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T, const MAX: usize>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>, const MAX: usize> Visitor<'de> for V<T, MAX> {
+            type Value = Capped<T, MAX>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(v) = seq.next_element()? {
+                    if out.len() >= MAX {
+                        return Err(serde::de::Error::custom(format_args!(
+                            "array has more than {MAX} elements"
+                        )));
+                    }
+                    let left = SEQ_BUDGET.get();
+                    if left == 0 {
+                        return Err(serde::de::Error::custom(
+                            "response exceeds the decoded element limit",
+                        ));
+                    }
+                    SEQ_BUDGET.set(left - 1);
+                    out.push(v);
+                }
+                Ok(Capped(out))
+            }
+        }
+        d.deserialize_seq(V(PhantomData))
+    }
+}
+
 #[derive(Deserialize)]
 struct BlockRangeResult {
-    blocks: Vec<RawBlock>,
+    blocks: Capped<RawBlock, { MAX_BLOCK_BATCH as usize }>,
 }
 
 /// Minimal typed view of a `block_api` block. Unused fields (signatures, extensions,
@@ -304,14 +378,15 @@ pub struct RawBlock {
     previous: Option<String>,
     timestamp: Option<String>,
     witness: Option<String>,
-    transactions: Option<Vec<RawTransaction>>,
-    transaction_ids: Option<Vec<String>>,
+    transactions: Option<Capped<RawTransaction>>,
+    transaction_ids: Option<Capped<String>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawTransaction {
+    /// Kept as text and parsed one at a time in [`decode_block`].
     #[serde(default)]
-    operations: Vec<Value>,
+    operations: Capped<Box<RawValue>>,
     transaction_id: Option<String>,
 }
 
@@ -322,11 +397,38 @@ struct EndpointFailure {
     rate_limited: bool,
 }
 
+/// Why [`read_body_capped`] returned no body.
+#[derive(Debug)]
+pub enum BodyError {
+    TooLarge,
+    Read(reqwest::Error),
+}
+
+/// Read a response body, giving up as soon as it is known to be larger than `max_bytes`.
+pub async fn read_body_capped(
+    resp: &mut reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BodyError> {
+    if resp.content_length().is_some_and(|len| len > max_bytes as u64) {
+        return Err(BodyError::TooLarge);
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(BodyError::Read)? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BodyError::TooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 pub struct HiveRpcClient {
     http: Client,
     nodes: Vec<String>,
     quorum: usize,
     cursor: AtomicUsize,
+    /// `now_ms()` of the last LIB read that asked every ready endpoint (`u64::MAX`: none yet).
+    last_full_lib_read_ms: AtomicU64,
     started_at: Instant,
     cooldown_until_ms: Vec<AtomicU64>,
 }
@@ -392,6 +494,7 @@ impl HiveRpcClient {
             nodes,
             quorum,
             cursor: AtomicUsize::new(0),
+            last_full_lib_read_ms: AtomicU64::new(u64::MAX),
             started_at: Instant::now(),
             cooldown_until_ms,
         }
@@ -421,32 +524,16 @@ impl HiveRpcClient {
             }
             Err(e) => return Err(fail(format!("transport error {e}"), false, false)),
         };
-        if let Some(len) = resp.content_length() {
-            if len as usize > MAX_RPC_RESPONSE_BYTES {
-                return Err(fail(
-                    format!("response content-length {len} exceeds 32 MiB cap"),
-                    true,
-                    false,
-                ));
+        let buf = match read_body_capped(&mut resp, MAX_RPC_RESPONSE_BYTES).await {
+            Ok(buf) => buf,
+            Err(BodyError::TooLarge) => {
+                return Err(fail("response body exceeded 32 MiB cap".into(), true, false))
             }
-        }
-        let mut buf = Vec::new();
-        loop {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
-                    if buf.len().saturating_add(chunk.len()) > MAX_RPC_RESPONSE_BYTES {
-                        return Err(fail(
-                            "response body exceeded 32 MiB cap".into(),
-                            true,
-                            false,
-                        ));
-                    }
-                    buf.extend_from_slice(&chunk);
-                }
-                Ok(None) => break,
-                Err(e) => return Err(fail(format!("body read error: {e}"), false, false)),
+            Err(BodyError::Read(e)) => {
+                return Err(fail(format!("body read error: {e}"), false, false))
             }
-        }
+        };
+        reset_seq_budget();
         let env: RpcEnvelope<R> = serde_json::from_slice(&buf)
             .map_err(|e| fail(format!("json decode error: {e}"), true, false))?;
         drop(buf);
@@ -468,11 +555,13 @@ impl HiveRpcClient {
 
     /// Query distinct endpoints (starting at the sticky cursor, deprioritizing endpoints currently
     /// in rate-limit/error cooldown) and collect successfully decoded results until `done` is
-    /// satisfied or every endpoint has been tried.
+    /// satisfied or every endpoint has been tried. With `all_ready`, every endpoint that is not
+    /// in cooldown is asked at once and all of their answers are collected first.
     async fn collect<R, T, D, S>(
         &self,
         method: &str,
         params: Value,
+        all_ready: bool,
         decode: D,
         mut done: S,
     ) -> (Vec<(usize, T)>, Option<EndpointFailure>)
@@ -500,6 +589,7 @@ impl HiveRpcClient {
                 cooled.push(idx);
             }
         }
+        let ready_now = ready.len();
         ready.extend(cooled);
 
         let mut results: Vec<(usize, T)> = Vec::new();
@@ -545,21 +635,37 @@ impl HiveRpcClient {
             false
         };
 
-        // Fast path for quorum == 2: query the top 2 ready endpoints concurrently so healthy
-        // batches finish in 1 RTT instead of 2 sequential RTTs.
-        let mut start_pos = 0usize;
-        if self.quorum == 2 && ready.len() >= 2 {
-            let (idx0, idx1) = (ready[0], ready[1]);
-            let (r0, r1) = tokio::join!(
-                self.call_endpoint::<R>(&self.nodes[idx0], &payload),
-                self.call_endpoint::<R>(&self.nodes[idx1], &payload),
-            );
-            start_pos = 2;
-            let done0 = handle_outcome(idx0, r0);
-            let done1 = handle_outcome(idx1, r1);
-            if done0 || done1 {
-                start_pos = ready.len();
+        // First wave, concurrently: every ready endpoint when all answers are wanted; otherwise
+        // the top 2 for quorum == 2, so healthy batches finish in 1 RTT instead of 2.
+        let mut start_pos = if all_ready {
+            ready_now
+        } else if self.quorum == 2 && ready.len() >= 2 {
+            2
+        } else {
+            0
+        };
+        let payload_ref = &payload;
+        let wave = join_all(ready[..start_pos].iter().map(|&idx| async move {
+            let call = self.call_endpoint::<R>(&self.nodes[idx], payload_ref);
+            if !all_ready {
+                return call.await;
             }
+            // Asking everyone must not make the caller wait out one slow endpoint.
+            tokio::time::timeout(ALL_READY_ANSWER_TIMEOUT, call).await.unwrap_or_else(|_| {
+                Err(EndpointFailure {
+                    msg: "no answer in time".into(),
+                    payload: false,
+                    rate_limited: false,
+                })
+            })
+        }))
+        .await;
+        let mut wave_done = false;
+        for (&idx, r) in ready[..start_pos].iter().zip(wave) {
+            wave_done |= handle_outcome(idx, r);
+        }
+        if wave_done {
+            start_pos = ready.len();
         }
 
         for &idx in &ready[start_pos..] {
@@ -584,16 +690,26 @@ impl HiveRpcClient {
 
     /// Dynamic global properties confirmed by an agreeing cluster of `quorum` distinct endpoints
     /// whose reported `last_irreversible_block_num` values are within `MAX_DGP_SPREAD_BLOCKS`.
-    /// Returns the minimum LIB/head within that agreeing cluster so a single lagging or lying
-    /// endpoint can neither push sync past real LIB nor stall sync by reporting an ancient LIB.
+    /// The result is the highest LIB (and head) that `quorum` endpoints of the cluster have
+    /// reached. Every `FULL_LIB_READ_INTERVAL_MS` all endpoints that are not in cooldown are
+    /// asked, so fewer than `quorum` endpoints can neither push sync past real LIB nor hold it
+    /// back for longer than that while `quorum` others advance.
     pub async fn get_dynamic_global_properties(
         &self,
     ) -> Result<DynamicGlobalProperties, HiveRpcError> {
         let quorum = self.quorum;
+        let now_ms = self.now_ms();
+        let last_full = self.last_full_lib_read_ms.load(Ordering::Relaxed);
+        let ask_all =
+            last_full == u64::MAX || now_ms.saturating_sub(last_full) >= FULL_LIB_READ_INTERVAL_MS;
+        if ask_all {
+            self.last_full_lib_read_ms.store(now_ms, Ordering::Relaxed);
+        }
         let (results, fail) = self
             .collect(
                 "condenser_api.get_dynamic_global_properties",
                 json!([]),
+                ask_all,
                 |dgp: DynamicGlobalProperties| {
                     if dgp.last_irreversible_block_num == 0
                         || dgp.last_irreversible_block_num > dgp.head_block_number
@@ -626,15 +742,14 @@ impl HiveRpcClient {
                 results.len()
             )));
         };
-        let first = cluster[0];
-        self.cursor.store(results[first].0, Ordering::Relaxed);
-        let mut out = results[first].1.clone();
-        for &pos in &cluster[1..] {
-            let d = &results[pos].1;
-            out.last_irreversible_block_num =
-                out.last_irreversible_block_num.min(d.last_irreversible_block_num);
-            out.head_block_number = out.head_block_number.min(d.head_block_number);
-        }
+        // `cluster` is ordered by LIB, lowest first: `quorum` members are at or above this one.
+        let base = cluster[cluster.len() - quorum];
+        self.cursor.store(results[base].0, Ordering::Relaxed);
+        let mut heads: Vec<u64> =
+            cluster.iter().map(|&pos| results[pos].1.head_block_number).collect();
+        heads.sort_unstable();
+        let mut out = results[base].1.clone();
+        out.head_block_number = heads[heads.len() - quorum];
         Ok(out)
     }
 
@@ -656,7 +771,8 @@ impl HiveRpcClient {
                     "starting_block_num": starting_block_num,
                     "count": count,
                 }),
-                |res: BlockRangeResult| decode_block_range(starting_block_num, count, res.blocks),
+                false,
+                |res: BlockRangeResult| decode_block_range(starting_block_num, count, res.blocks.0),
                 |r| quorum_group(r, quorum).is_some(),
             )
             .await;
@@ -826,8 +942,9 @@ pub fn decode_block(block_num: u64, v: RawBlock) -> Result<HiveBlock, HiveRpcErr
 
     let raw_txs = v
         .transactions
-        .ok_or_else(|| HiveRpcError::Decode(format!("missing transactions array at {block_num}")))?;
-    let tx_ids = v.transaction_ids;
+        .ok_or_else(|| HiveRpcError::Decode(format!("missing transactions array at {block_num}")))?
+        .0;
+    let tx_ids = v.transaction_ids.map(|ids| ids.0);
     if let Some(ids) = &tx_ids {
         // Cheap structural cross-check: one well-formed 20-byte id per transaction.
         // (Recomputing ids/merkle root needs full Hive binary tx serialization; cross-endpoint
@@ -854,7 +971,22 @@ pub fn decode_block(block_num: u64, v: RawBlock) -> Result<HiveBlock, HiveRpcErr
             .or(tx.transaction_id)
             .unwrap_or_else(|| format!("{block_num}:{idx}"));
 
-        let operations = tx.operations.iter().map(decode_operation).collect();
+        let operations = tx
+            .operations
+            .0
+            .iter()
+            .map(|raw| {
+                if raw.get().len() > MAX_OP_JSON_BYTES {
+                    return Err(HiveRpcError::Decode(format!(
+                        "operation larger than {MAX_OP_JSON_BYTES} bytes at {block_num}"
+                    )));
+                }
+                let op: Value = serde_json::from_str(raw.get()).map_err(|e| {
+                    HiveRpcError::Decode(format!("undecodable operation at {block_num}: {e}"))
+                })?;
+                Ok(decode_operation(&op))
+            })
+            .collect::<Result<_, _>>()?;
         transactions.push(HiveTransaction { tx_id, operations });
     }
 
@@ -1277,6 +1409,171 @@ mod tests {
         // Quorum 1 is single-endpoint trust (explicit opt-out).
         let c = HiveRpcClient::with_quorum(vec![b], 1).unwrap();
         assert_eq!(c.get_dynamic_global_properties().await.unwrap().last_irreversible_block_num, 90_000_003);
+    }
+
+    async fn mock_dgp_node(lib: u64, head: u64) -> String {
+        mock_dgp_node_counted(lib, head, Default::default()).await
+    }
+
+    /// Local JSON-RPC endpoint that only answers `get_dynamic_global_properties`, counting calls.
+    async fn mock_dgp_node_counted(lib: u64, head: u64, calls: std::sync::Arc<AtomicUsize>) -> String {
+        use axum::{routing::post, Json, Router};
+        let app = Router::new().route(
+            "/",
+            post(move || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                async move { Json(json!({ "jsonrpc": "2.0", "id": 1, "result": {
+                    "head_block_number": head,
+                    "last_irreversible_block_num": lib,
+                    "time": "2026-12-14T18:00:00"
+                }})) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn every_endpoint_is_asked_for_lib_only_once_per_interval() {
+        let calls: Vec<std::sync::Arc<AtomicUsize>> = (0..4).map(|_| Default::default()).collect();
+        let mut nodes = Vec::new();
+        for (i, c) in calls.iter().enumerate() {
+            nodes.push(mock_dgp_node_counted(90_000_000 + i as u64, 90_000_020, c.clone()).await);
+        }
+        let c = HiveRpcClient::with_quorum(nodes, 2).unwrap();
+        for _ in 0..5 {
+            c.get_dynamic_global_properties().await.unwrap();
+        }
+        // One round to everyone, then two endpoints per read.
+        let counts: Vec<usize> = calls.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        assert_eq!(counts.iter().sum::<usize>(), 4 + 4 * 2, "{counts:?}");
+        assert!(counts.iter().all(|&n| n >= 1), "{counts:?}");
+    }
+
+    #[tokio::test]
+    async fn lib_is_the_highest_value_that_a_quorum_of_endpoints_has_reached() {
+        let stuck_a = mock_dgp_node(90_000_000, 90_000_020).await;
+        let stuck_b = mock_dgp_node(90_000_000, 90_000_020).await;
+        let live_a = mock_dgp_node(90_000_150, 90_000_170).await;
+        let live_b = mock_dgp_node(90_000_160, 90_000_181).await;
+
+        // Two endpoints that stopped advancing come first; two current ones follow.
+        let c = HiveRpcClient::with_quorum(
+            vec![stuck_a.clone(), stuck_b.clone(), live_a.clone(), live_b.clone()],
+            2,
+        )
+        .unwrap();
+        let dgp = c.get_dynamic_global_properties().await.unwrap();
+        assert_eq!(dgp.last_irreversible_block_num, 90_000_150);
+        assert_eq!(dgp.head_block_number, 90_000_170);
+        // And again: the answer does not depend on which endpoint was used last.
+        let dgp = c.get_dynamic_global_properties().await.unwrap();
+        assert_eq!(dgp.last_irreversible_block_num, 90_000_150);
+
+        // One endpoint ahead of the others cannot raise LIB on its own.
+        let ahead = mock_dgp_node(90_000_190, 90_000_195).await;
+        let c = HiveRpcClient::with_quorum(vec![ahead.clone(), stuck_a.clone(), stuck_b.clone()], 2)
+            .unwrap();
+        let dgp = c.get_dynamic_global_properties().await.unwrap();
+        assert_eq!(dgp.last_irreversible_block_num, 90_000_000);
+        assert_eq!(dgp.head_block_number, 90_000_020);
+
+        // Quorum 3 of four: the third-highest value.
+        let c = HiveRpcClient::with_quorum(vec![stuck_a, live_a, live_b, ahead], 3).unwrap();
+        let dgp = c.get_dynamic_global_properties().await.unwrap();
+        assert_eq!(dgp.last_irreversible_block_num, 90_000_150);
+        assert_eq!(dgp.head_block_number, 90_000_170);
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_that_does_not_answer_cannot_hold_up_the_lib_read() {
+        use axum::{routing::post, Router};
+        let app = Router::new().route(
+            "/",
+            post(|| async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                "{}"
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let a = mock_dgp_node(90_000_150, 90_000_170).await;
+        let b = mock_dgp_node(90_000_160, 90_000_181).await;
+
+        let c = HiveRpcClient::with_quorum(vec![silent, a, b], 2).unwrap();
+        let started = Instant::now();
+        let dgp = c.get_dynamic_global_properties().await.unwrap();
+        assert_eq!(dgp.last_irreversible_block_num, 90_000_150);
+        assert!(started.elapsed() < ALL_READY_ANSWER_TIMEOUT + Duration::from_secs(2));
+        // It is now in cooldown: the next read does not wait for it at all.
+        let started = Instant::now();
+        c.get_dynamic_global_properties().await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn block_range_decoding_stops_at_the_batch_limit() {
+        let body = format!(
+            r#"{{"blocks":[{}]}}"#,
+            vec!["{}"; MAX_BLOCK_BATCH as usize + 1].join(",")
+        );
+        let err = serde_json::from_str::<BlockRangeResult>(&body).err().expect("must fail");
+        assert!(err.to_string().contains("more than"), "{err}");
+        let body = format!(
+            r#"{{"blocks":[{}]}}"#,
+            vec!["{}"; MAX_BLOCK_BATCH as usize].join(",")
+        );
+        assert!(serde_json::from_str::<BlockRangeResult>(&body).is_ok());
+    }
+
+    #[test]
+    fn one_response_cannot_decode_more_than_the_element_limit() {
+        // Transactions, transaction ids and operations all draw on one allowance per response.
+        let third = MAX_RESPONSE_SEQ_ELEMENTS / 3 + 1;
+        let body = format!(
+            r#"{{"blocks":[{{"transactions":[{}],"transaction_ids":[{}]}},{{"transactions":[{{"operations":[{}]}}]}}]}}"#,
+            vec!["{}"; third].join(","),
+            vec![r#""""#; third].join(","),
+            vec!["0"; third].join(","),
+        );
+        reset_seq_budget();
+        let err = serde_json::from_str::<BlockRangeResult>(&body).err().expect("must fail");
+        assert!(err.to_string().contains("element limit"), "{err}");
+
+        // The allowance is per response: a normal body decodes right after an oversized one.
+        reset_seq_budget();
+        let ok = r#"{"blocks":[{"transactions":[{"operations":[0,1]}],"transaction_ids":["a"]}]}"#;
+        assert!(serde_json::from_str::<BlockRangeResult>(ok).is_ok());
+    }
+
+    #[test]
+    fn oversized_or_too_deep_operation_is_a_decode_error() {
+        let block = |op: String| {
+            format!(
+                r#"{{"block_id":"{}","previous":"{}","timestamp":"2026-12-14T18:00:00","witness":"w","transactions":[{{"operations":[{op}]}}]}}"#,
+                mk_id(90_000_000),
+                mk_id(89_999_999)
+            )
+        };
+        let dec_str = |s: &str| {
+            reset_seq_budget();
+            let raw: RawBlock = serde_json::from_str(s).map_err(|e| HiveRpcError::Decode(e.to_string()))?;
+            decode_block(90_000_000, raw)
+        };
+        // An ordinary operation still decodes.
+        let ok = dec_str(&block(r#"{"type":"vote_operation","value":{}}"#.into())).unwrap();
+        assert!(matches!(ok.transactions[0].operations[0], HiveOperation::Other));
+
+        let big = format!(r#"{{"type":"x","value":"{}"}}"#, "a".repeat(MAX_OP_JSON_BYTES));
+        let err = dec_str(&block(big)).unwrap_err();
+        assert!(matches!(err, HiveRpcError::Decode(_)), "{err}");
+
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let err = dec_str(&block(deep)).unwrap_err();
+        assert!(matches!(err, HiveRpcError::Decode(_)), "{err}");
     }
 
     #[tokio::test]

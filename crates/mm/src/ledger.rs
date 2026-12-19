@@ -144,6 +144,9 @@ pub struct TokenMarketState {
     /// Rolling 7-day `(ts_unix, total_delegated_vests)` snapshots to block 1-block flash HP delegation spikes.
     #[serde(default)]
     pub hp_vests_samples: Vec<(u64, u128)>,
+    /// Synced block at which market candles last moved `fair_price_hive`.
+    #[serde(default)]
+    pub fair_stepped_block: u64,
 }
 
 /// Crash-safe embedded `redb` anti-double-pay ledger, Limit Buy book & isolated per-token MM state.
@@ -398,6 +401,7 @@ impl MmLedger {
             circuit_breaker_until_unix: 0,
             recent_flows: Vec::new(),
             hp_vests_samples: Vec::new(),
+            fair_stepped_block: 0,
         };
         self.save_token_state(token, &fresh)?;
         Ok(fresh)
@@ -446,6 +450,7 @@ impl MmLedger {
                 circuit_breaker_until_unix: 0,
                 recent_flows: Vec::new(),
                 hp_vests_samples: Vec::new(),
+                fair_stepped_block: 0,
             });
             st.extra_hive_budget_raw = st.extra_hive_budget_raw.saturating_add(hive_raw);
             let encoded = serde_json::to_string(&st)?;
@@ -492,6 +497,7 @@ impl MmLedger {
                 circuit_breaker_until_unix: 0,
                 recent_flows: Vec::new(),
                 hp_vests_samples: Vec::new(),
+                fair_stepped_block: 0,
             });
             st.net_hive_spent_raw = st.net_hive_spent_raw.saturating_sub(hive_raw);
             let encoded = serde_json::to_string(&st)?;

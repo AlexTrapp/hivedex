@@ -34,6 +34,9 @@ const DEFAULT_BROADCAST_NODES: &[&str] = &[
     "https://api.openhive.network",
 ];
 
+/// Largest JSON-RPC response the heartbeat reads (account records, chain properties, broadcast results).
+const MAX_HEARTBEAT_RPC_BYTES: usize = 1024 * 1024;
+
 pub const DEFAULT_HEARTBEAT_INTERVAL_BLOCKS: u64 = 7_200; // ~6 hours (well inside 28,800-block 24h window)
 
 #[derive(Clone)]
@@ -504,7 +507,7 @@ impl HeartbeatBroadcaster {
             "method": method,
             "params": params,
         });
-        let resp = self
+        let mut resp = self
             .client
             .post(node)
             .json(&body)
@@ -514,9 +517,10 @@ impl HeartbeatBroadcaster {
         if !resp.status().is_success() {
             bail!("{node} HTTP {}", resp.status());
         }
-        let env: RpcEnvelope<T> = resp
-            .json()
+        let bytes = hivedex_hive_rpc::read_body_capped(&mut resp, MAX_HEARTBEAT_RPC_BYTES)
             .await
+            .map_err(|e| anyhow!("{node} body error: {e:?}"))?;
+        let env: RpcEnvelope<T> = serde_json::from_slice(&bytes)
             .map_err(|e| anyhow!("{node} decode error: {e}"))?;
         if let Some(res) = env.result {
             Ok(res)

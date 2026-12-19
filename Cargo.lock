@@ -1072,6 +1072,7 @@ name = "hivedex-hive-rpc"
 version = "0.6.0"
 dependencies = [
  "axum",
+ "futures-util",
  "hivedex-protocol",
  "reqwest",
  "serde",

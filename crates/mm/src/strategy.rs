@@ -89,6 +89,21 @@ pub fn compute_realized_vol_bps(candle_closes: &[f64]) -> f64 {
     (med * 10_000.0).min(5_000.0)
 }
 
+/// Largest relative move of the fair price that market candles may cause in one step.
+pub const MAX_FAIR_STEP: f64 = 0.05;
+/// Blocks (~5 minutes) that must pass after one such step before the next.
+pub const FAIR_STEP_MIN_BLOCKS: u64 = 100;
+
+/// `max_step` for [`blend_fair_with_market_candles`]: the full step once
+/// `FAIR_STEP_MIN_BLOCKS` have passed since the last one, otherwise none.
+pub fn fair_step_limit(last_step_block: u64, synced_block: u64) -> f64 {
+    if synced_block >= last_step_block.saturating_add(FAIR_STEP_MIN_BLOCKS) {
+        MAX_FAIR_STEP
+    } else {
+        0.0
+    }
+}
+
 /// Manipulation-resistant, recency-weighted market price anchor for thin/nascent tokens.
 ///
 /// - Requires at least `0.500 HIVE` cumulative volume and `>= 2` trades across recent candles
@@ -97,8 +112,9 @@ pub fn compute_realized_vol_bps(candle_closes: &[f64]) -> f64 {
 ///   price discovery outweighs 20-hour-old prints while quiet markets keep their relative weights.
 /// - Clamps the time-decayed VWAP to `[0.5x, 1.5x]` of the time-decayed candle median (each hour
 ///   gets at most 1 time-weight regardless of wash volume), blocking single-candle spoof prints.
-/// - Rate-limits each adjustment to `±5%` and enforces both `floor_price` and a hard solvency
-///   ceiling (`remaining_hive_budget / circulating_supply`) so wash-trading cannot drain the bot.
+/// - Rate-limits each adjustment to `±max_step` (see [`fair_step_limit`]) and enforces both
+///   `floor_price` and a hard solvency ceiling (`remaining_hive_budget / circulating_supply`),
+///   whatever `max_step` is, so wash-trading cannot drain the bot.
 #[allow(clippy::too_many_arguments)]
 pub fn blend_fair_with_market_candles(
     current_fair: f64,
@@ -109,6 +125,7 @@ pub fn blend_fair_with_market_candles(
     circulating_supply_raw: u128,
     token_precision: u8,
     max_price_hive: f64,
+    max_step: f64,
 ) -> f64 {
     const MIN_ANCHOR_VOLUME_HIVE_RAW: u128 = 500; // 0.500 HIVE
     const MIN_ANCHOR_TRADES: u64 = 2;
@@ -176,7 +193,7 @@ pub fn blend_fair_with_market_candles(
 
     let alpha = if anchor > base { 0.15 } else { 0.08 };
     let blended = base * (1.0 - alpha) + anchor * alpha;
-    let mut next = blended.clamp(base * 0.95, base * 1.05).max(floor);
+    let mut next = blended.clamp(base * (1.0 - max_step), base * (1.0 + max_step)).max(floor);
 
     // Hard solvency ceiling: never bid higher than remaining HIVE budget divided by circulating supply.
     if circulating_supply_raw > 0 && remaining_hive_budget_raw > 0 {
@@ -955,6 +972,7 @@ mod tests {
             circuit_breaker_until_unix: 0,
             recent_flows: vec![],
             hp_vests_samples: vec![],
+            fair_stepped_block: 0,
         };
         // Balanced: 10,000 TOK (= 100 HIVE) + 100 HIVE budget => inventory_ratio = 0.50, 0 skew
         let plan_calm = build_market_ladder(&cfg, &balanced, 3, 10_000_000, &[0.01, 0.01], 1000);
@@ -976,6 +994,7 @@ mod tests {
                 hive_raw: 25_000,
             }],
             hp_vests_samples: vec![],
+            fair_stepped_block: 0,
         };
         let plan_stressed =
             build_market_ladder(&cfg, &stressed, 3, 10_000_000, &[0.01, 0.009, 0.0085, 0.0095], 1000);
@@ -1011,6 +1030,7 @@ mod tests {
             circuit_breaker_until_unix: 0,
             recent_flows: vec![],
             hp_vests_samples: vec![],
+            fair_stepped_block: 0,
         };
         let plan = build_market_ladder(&cfg, &st, 3, 10_000_000, &[0.01], 1000);
         // Sweep 1,500 TOK across the top rungs
@@ -1259,6 +1279,7 @@ mod tests {
             2_700_000_000_000,
             8,
             0.0,
+            MAX_FAIR_STEP,
         );
         assert!((p_cold - 0.0002).abs() < 1e-9);
 
@@ -1272,6 +1293,7 @@ mod tests {
             2_700_000_000_000,
             8,
             0.0,
+            MAX_FAIR_STEP,
         );
         assert!(p_rally > 0.0002 && p_rally <= 0.0002 * 1.05 + 1e-12);
 
@@ -1295,6 +1317,7 @@ mod tests {
                 2_700_000_000_000,
                 8,
                 0.0,
+                MAX_FAIR_STEP,
             );
         }
         assert!(fair_decayed > 0.00033 && fair_decayed < 0.00043);
@@ -1313,6 +1336,7 @@ mod tests {
                 2_700_000_000_000,
                 8,
                 0.0,
+                MAX_FAIR_STEP,
             );
         }
         // Must stay clamped to <= 1.5x the multi-hour median (~0.00042 * 1.5 = 0.00063), nowhere near 0.025.
@@ -1328,8 +1352,32 @@ mod tests {
             1_000_000_000_000_000, // 10,000,000 tokens
             8,
             0.0,
+            MAX_FAIR_STEP,
         );
         assert!(p_capped <= 0.0001 + 1e-12);
+
+        // Candles may move the fair price once per FAIR_STEP_MIN_BLOCKS, in either direction.
+        assert_eq!(fair_step_limit(0, 100_000), MAX_FAIR_STEP);
+        assert_eq!(fair_step_limit(100_000, 100_000 + FAIR_STEP_MIN_BLOCKS - 1), 0.0);
+        assert_eq!(fair_step_limit(100_000, 100_000 + FAIR_STEP_MIN_BLOCKS), MAX_FAIR_STEP);
+        let rally = [mk(0.00026, 800, 5), mk(0.00028, 800, 6)];
+        let slump = [mk(0.00012, 800, 5), mk(0.00010, 800, 6)];
+        for candles in [&rally, &slump] {
+            let held = blend_fair_with_market_candles(
+                0.0002, 0.00005, candles, 100_000, 1_000_000, 2_700_000_000_000, 8, 0.0, 0.0,
+            );
+            assert_eq!(held, 0.0002);
+            let stepped = blend_fair_with_market_candles(
+                0.0002, 0.00005, candles, 100_000, 1_000_000, 2_700_000_000_000, 8, 0.0, MAX_FAIR_STEP,
+            );
+            assert_ne!(stepped, 0.0002);
+            assert!((stepped / 0.0002 - 1.0).abs() <= MAX_FAIR_STEP + 1e-12);
+        }
+        // Between steps the hard caps still apply: the solvency ceiling lowers a held price.
+        let held_capped = blend_fair_with_market_candles(
+            0.0002, 0.00005, &rally, 100_000, 1_000_000, 1_000_000_000_000_000, 8, 0.0, 0.0,
+        );
+        assert!(held_capped <= 0.0001 + 1e-12);
 
         // Zero-inventory bids stay strictly below external ask and do not collapse onto a single rung.
         let cfg = test_cfg();
@@ -1340,6 +1388,7 @@ mod tests {
             circuit_breaker_until_unix: 0,
             recent_flows: vec![],
             hp_vests_samples: vec![],
+            fair_stepped_block: 0,
         };
         let plan = build_market_ladder_with_context(
             &cfg,
@@ -1367,6 +1416,7 @@ mod tests {
             circuit_breaker_until_unix: 0,
             recent_flows: vec![],
             hp_vests_samples: vec![],
+            fair_stepped_block: 0,
         };
         let entry = |token_budget: &str| MarketFileConfig {
             symbol: "JIMMY".into(),

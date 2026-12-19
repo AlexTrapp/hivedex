@@ -593,7 +593,7 @@ fn overpayment_tips_do_not_inflate_leaderboard_or_candles() {
     .unwrap();
 
     // Leaderboard must score contractual 100 raw (0.100 HIVE), never the 250,000 HIVE tip.
-    let (_, _, rows) = e.usage_leaderboard(10_000, 25).unwrap();
+    let (_, _, rows, _) = e.usage_leaderboard(10_000, 25).unwrap();
     let bob = rows.iter().find(|r| r.account == "bob").expect("bob scored");
     let carol = rows.iter().find(|r| r.account == "carol").expect("carol scored");
     assert_eq!(bob.hive_volume_raw, 100);

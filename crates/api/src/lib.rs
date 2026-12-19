@@ -37,6 +37,15 @@ const MAX_BLOCKING_QUERIES: usize = 32;
 /// for at most this long.
 const MARKETS_CACHE_TTL: Duration = Duration::from_secs(3);
 
+/// Holder lists, staker lists and the usage leaderboard read whole tables. Each listener runs
+/// one such query at a time and reuses an answer for the same request while the synced block is
+/// unchanged, for at most this long.
+const SCAN_CACHE_TTL: Duration = Duration::from_secs(3);
+const SCAN_CACHE_MAX_ENTRIES: usize = 64;
+
+/// `/health` returns 503 when the chain's last irreversible block has not advanced for this long.
+pub const DEFAULT_HEALTH_MAX_LIB_STALL: Duration = Duration::from_secs(300);
+
 /// Default `/health` thresholds (overridable via [`SyncHealth::new`]).
 pub const DEFAULT_HEALTH_MAX_BEHIND: u64 = 100;
 pub const DEFAULT_HEALTH_MAX_FAILURES: u64 = 10;
@@ -88,6 +97,19 @@ pub struct AppState {
     internal: bool,
     engine_permits: Arc<Semaphore>,
     markets_cache: Arc<tokio::sync::Mutex<Option<MarketsCache>>>,
+    scan_cache: Arc<tokio::sync::Mutex<ScanCache>>,
+}
+
+struct ScanCache {
+    synced_block: u64,
+    at: Instant,
+    bodies: HashMap<String, axum::body::Bytes>,
+}
+
+impl ScanCache {
+    fn new(synced_block: u64) -> Self {
+        Self { synced_block, at: Instant::now(), bodies: HashMap::new() }
+    }
 }
 
 struct MarketsCache {
@@ -116,6 +138,7 @@ impl AppState {
             internal: false,
             engine_permits: Arc::new(Semaphore::new(MAX_BLOCKING_QUERIES)),
             markets_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            scan_cache: Arc::new(tokio::sync::Mutex::new(ScanCache::new(0))),
         }
     }
 
@@ -135,8 +158,7 @@ impl AppState {
         self
     }
 
-    /// Same shared state (engine, WS hub, global caps, query permits) without per-IP limits,
-    /// for the trusted internal listener.
+    /// Same shared state (engine, WS hub, global caps, query permits) without per-IP limits.
     pub fn without_public_limits(&self) -> Self {
         Self {
             limits: None,
@@ -163,6 +185,9 @@ pub struct SyncHealth {
     max_failures: u64,
     consecutive_failures: AtomicU64,
     last_error: Mutex<Option<SyncErrorInfo>>,
+    max_lib_stall: Duration,
+    /// Highest LIB reported by the sync loop and when it was first seen.
+    lib_seen: Mutex<Option<(u64, Instant)>>,
 }
 
 impl SyncHealth {
@@ -174,6 +199,22 @@ impl SyncHealth {
             max_failures,
             consecutive_failures: AtomicU64::new(0),
             last_error: Mutex::new(None),
+            max_lib_stall: DEFAULT_HEALTH_MAX_LIB_STALL,
+            lib_seen: Mutex::new(None),
+        }
+    }
+
+    /// How long LIB may stay unchanged before `/health` returns 503 (zero disables the check).
+    pub fn with_max_lib_stall(mut self, max_lib_stall: Duration) -> Self {
+        self.max_lib_stall = max_lib_stall;
+        self
+    }
+
+    /// Called by the sync loop with every quorum-confirmed LIB.
+    pub fn record_lib(&self, lib: u64) {
+        let mut seen = self.lib_seen.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.is_none_or(|(prev, _)| lib > prev) {
+            *seen = Some((lib, Instant::now()));
         }
     }
 
@@ -219,6 +260,16 @@ impl SyncHealth {
                 .map(|e| format!(": {} {}", e.kind, e.message))
                 .unwrap_or_default();
             return Some(format!("{fails} consecutive sync failures{what}"));
+        }
+        let seen = *self.lib_seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((lib, at)) = seen {
+            let stalled = at.elapsed();
+            if !self.max_lib_stall.is_zero() && stalled > self.max_lib_stall {
+                return Some(format!(
+                    "chain_lib {lib} has not advanced for {}s",
+                    stalled.as_secs()
+                ));
+            }
         }
         None
     }
@@ -450,8 +501,11 @@ pub fn build_router(state: AppState) -> Router {
 /// Router for a trusted internal listener (local bots): same routes and shared state,
 /// no per-IP rate limit or per-IP WebSocket cap.
 pub fn build_internal_router(state: AppState) -> Router {
+    // Its own query permits and scan cache: load on the public listener cannot delay the bots.
     build_router(AppState {
         internal: true,
+        engine_permits: Arc::new(Semaphore::new(MAX_BLOCKING_QUERIES)),
+        scan_cache: Arc::new(tokio::sync::Mutex::new(ScanCache::new(0))),
         ..state.without_public_limits()
     })
 }
@@ -649,11 +703,62 @@ where
     }
 }
 
+/// Run one whole-table list query through this listener's scan cache (see [`SCAN_CACHE_TTL`]).
+/// `f` returns `None` for "not found"; only found results are stored.
+async fn cached_scan<F>(
+    ctx: &'static str,
+    st: &AppState,
+    key: String,
+    not_found: &'static str,
+    f: F,
+) -> Response
+where
+    F: FnOnce(&Engine) -> Result<Option<serde_json::Value>, EngineError> + Send + 'static,
+{
+    let json_body = |b: axum::body::Bytes| {
+        ([(header::CONTENT_TYPE, "application/json")], b).into_response()
+    };
+    // Held across the computation: one scan at a time, and concurrent misses wait for it.
+    let mut cache = st.scan_cache.lock().await;
+    let synced = match run_engine(ctx, st, |e| e.synced_block()).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if cache.synced_block != synced
+        || cache.at.elapsed() >= SCAN_CACHE_TTL
+        || cache.bodies.len() >= SCAN_CACHE_MAX_ENTRIES
+    {
+        *cache = ScanCache::new(synced);
+    }
+    if let Some(body) = cache.bodies.get(&key) {
+        return json_body(body.clone());
+    }
+    match run_engine(ctx, st, f).await {
+        Ok(Some(value)) => {
+            let body = match serde_json::to_vec(&value) {
+                Ok(v) => axum::body::Bytes::from(v),
+                Err(e) => return internal_err(ctx, e),
+            };
+            cache.bodies.insert(key, body.clone());
+            json_body(body)
+        }
+        Ok(None) => api_err(StatusCode::NOT_FOUND, "NOT_FOUND", not_found),
+        Err(resp) => resp,
+    }
+}
+
 /// 200 when synced and the sync loop is healthy; 503 (same body, `ok: false`, `reason`)
 /// when too far behind LIB or after repeated sync failures, so container/LB health checks
 /// stop routing to a halted node.
 async fn health(State(st): State<AppState>) -> Response {
-    match run_engine("health", &st, |e| e.status()).await {
+    // Not through `run_engine`: the health check must answer while every query permit is taken.
+    let engine = Arc::clone(&st.engine);
+    let status = match tokio::task::spawn_blocking(move || engine.status()).await {
+        Ok(Ok(s)) => Ok(s),
+        Ok(Err(e)) => Err(internal_err("health", e)),
+        Err(e) => Err(internal_err("health", e)),
+    };
+    match status {
         Ok(s) => {
             let lib = st.chain_lib.load(Ordering::Relaxed);
             let blocks_behind = lib.saturating_sub(s.synced_block);
@@ -871,25 +976,20 @@ async fn list_token_holders(
     let sym_resp = sym.clone();
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
     let offset = q.offset.unwrap_or(0);
-    match run_engine("list_token_holders", &st, move |e| {
+    let key = format!("holders:{sym}:{limit}:{offset}");
+    cached_scan("list_token_holders", &st, key, "token not found", move |e| {
         if e.get_token(&sym)?.is_none() {
             return Ok(None);
         }
         let (holders, total_holders) = e.list_symbol_holders(&sym, limit, offset)?;
-        Ok(Some((holders, total_holders)))
-    })
-    .await
-    {
-        Ok(Some((holders, total_holders))) => Json(json!({
+        Ok(Some(json!({
             "ok": true,
             "symbol": sym_resp,
             "total_holders": total_holders,
             "holders": holders,
-        }))
-        .into_response(),
-        Ok(None) => api_err(StatusCode::NOT_FOUND, "NOT_FOUND", "token not found"),
-        Err(resp) => resp,
-    }
+        })))
+    })
+    .await
 }
 
 async fn list_hp_launch_delegators(
@@ -936,14 +1036,12 @@ async fn list_stakers(
     let sym_resp = sym.clone();
     let limit = q.limit.unwrap_or(200).clamp(1, 500);
     let offset = q.offset.unwrap_or(0);
-    match run_engine("list_stakers", &st, move |e| {
-        e.list_symbol_stakers(&sym, limit, offset)
+    let key = format!("stakers:{sym}:{limit}:{offset}");
+    cached_scan("list_stakers", &st, key, "token not found", move |e| {
+        let stakers = e.list_symbol_stakers(&sym, limit, offset)?;
+        Ok(Some(json!({ "ok": true, "symbol": sym_resp, "stakers": stakers })))
     })
     .await
-    {
-        Ok(stakers) => Json(json!({ "ok": true, "symbol": sym_resp, "stakers": stakers })).into_response(),
-        Err(resp) => resp,
-    }
 }
 
 async fn get_balances(State(st): State<AppState>, Path(account): Path<String>) -> Response {
@@ -1262,36 +1360,32 @@ async fn usage_leaderboard(
         .unwrap_or(hivedex_protocol::HISTORY_RETENTION_BLOCKS)
         .clamp(1, hivedex_protocol::HISTORY_RETENTION_BLOCKS);
     let limit = q.limit.unwrap_or(25).clamp(1, 100);
-    match run_engine("usage_leaderboard", &st, move |e| {
-        e.usage_leaderboard(window, limit)
+    let key = format!("leaderboard:{window}:{limit}");
+    cached_scan("usage_leaderboard", &st, key, "not found", move |e| {
+        let (from_block, to_block, rows, truncated) = e.usage_leaderboard(window, limit)?;
+        let formatted: Vec<serde_json::Value> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                json!({
+                    "rank": idx + 1,
+                    "username": r.account,
+                    "totalPoints": (r.hive_volume_raw as f64) / 1000.0,
+                    "hive_volume_raw": r.hive_volume_raw.to_string(),
+                    "swaps": r.swaps,
+                })
+            })
+            .collect();
+        Ok(Some(json!({
+            "ok": true,
+            "from_block": from_block,
+            "to_block": to_block,
+            "window_blocks": window,
+            "truncated": truncated,
+            "rows": formatted,
+        })))
     })
     .await
-    {
-        Ok((from_block, to_block, rows)) => {
-            let formatted: Vec<serde_json::Value> = rows
-                .into_iter()
-                .enumerate()
-                .map(|(idx, r)| {
-                    json!({
-                        "rank": idx + 1,
-                        "username": r.account,
-                        "totalPoints": (r.hive_volume_raw as f64) / 1000.0,
-                        "hive_volume_raw": r.hive_volume_raw.to_string(),
-                        "swaps": r.swaps,
-                    })
-                })
-                .collect();
-            Json(json!({
-                "ok": true,
-                "from_block": from_block,
-                "to_block": to_block,
-                "window_blocks": window,
-                "rows": formatted,
-            }))
-            .into_response()
-        }
-        Err(resp) => resp,
-    }
 }
 
 #[derive(Deserialize)]
@@ -1649,6 +1743,120 @@ mod tests {
         assert_eq!(code, StatusCode::OK);
         assert_eq!(v["markets"][0]["symbol"], "CACHED");
         assert_eq!(st.markets_cache.lock().await.as_ref().unwrap().synced_block, 100);
+    }
+
+    fn token_block(block_num: u64, ops: Vec<HiveOperation>) -> HiveBlock {
+        HiveBlock {
+            block_num,
+            block_id: format!("{block_num:040x}"),
+            previous: format!("{:040x}", block_num - 1),
+            timestamp: "2026-12-15T06:00:00".into(),
+            witness: "w1".into(),
+            transactions: vec![HiveTransaction { tx_id: format!("tx{block_num}"), operations: ops }],
+        }
+    }
+
+    fn custom_json(account: &str, json: &str) -> HiveOperation {
+        HiveOperation::CustomJson(CustomJsonOp {
+            id: PROTOCOL_ID.into(),
+            required_auths: vec![account.into()],
+            required_posting_auths: vec![],
+            json: json.into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn holder_list_is_computed_once_per_request_and_block() {
+        let (_d, st) = empty_state(100);
+        let app = build_router(st.clone());
+        st.engine
+            .apply_block(&token_block(100, vec![
+                HiveOperation::Transfer(L1TransferOp {
+                    from: "alice".into(),
+                    to: TOKEN_CREATE_FEE_ACCOUNT.into(),
+                    amount_raw: SYMBOL_RESERVE_HIVE_RAW,
+                    asset: L1Asset::Hive,
+                    memo: "hivedex:reserve:CACHED".into(),
+                }),
+                custom_json("alice", r#"{"op":"token.create","symbol":"CACHED","precision":3,"max_supply":"1000","initial_supply":"1000","mintable":false}"#),
+            ]))
+            .unwrap();
+
+        let (code, first) = get_json(&app, "/v1/tokens/CACHED/holders").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(first["total_holders"], 1);
+        {
+            let cache = st.scan_cache.lock().await;
+            assert_eq!((cache.synced_block, cache.bodies.len()), (100, 1));
+        }
+        // The same request is answered from the stored body; another page is its own entry.
+        let (_, again) = get_json(&app, "/v1/tokens/cached/holders").await;
+        assert_eq!(again, first);
+        assert_eq!(st.scan_cache.lock().await.bodies.len(), 1);
+        get_json(&app, "/v1/tokens/CACHED/holders?limit=5").await;
+        assert_eq!(st.scan_cache.lock().await.bodies.len(), 2);
+        // Errors are not stored.
+        let (code, _) = get_json(&app, "/v1/tokens/NOSUCH/holders").await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        assert_eq!(st.scan_cache.lock().await.bodies.len(), 2);
+
+        // A new block is never answered from the previous block's entries.
+        st.engine
+            .apply_block(&token_block(101, vec![custom_json(
+                "alice",
+                r#"{"op":"token.transfer","symbol":"CACHED","to":"bob","amount":"400"}"#,
+            )]))
+            .unwrap();
+        let (_, v) = get_json(&app, "/v1/tokens/CACHED/holders").await;
+        assert_eq!(v["total_holders"], 2);
+        let cache = st.scan_cache.lock().await;
+        assert_eq!((cache.synced_block, cache.bodies.len()), (101, 1));
+    }
+
+    #[tokio::test]
+    async fn health_and_the_internal_listener_do_not_wait_for_public_query_permits() {
+        let (_d, st) = empty_state(100);
+        let public = build_router(st.clone());
+        let internal = build_internal_router(st.clone());
+        let _all = Arc::clone(&st.engine_permits)
+            .acquire_many_owned(MAX_BLOCKING_QUERIES as u32)
+            .await
+            .unwrap();
+        let within = |app: &Router, path: &'static str| {
+            let app = app.clone();
+            async move {
+                tokio::time::timeout(Duration::from_millis(500), get_json(&app, path))
+                    .await
+                    .map(|(code, _)| code)
+                    .ok()
+            }
+        };
+        // Every public query permit is taken: an ordinary public query waits ...
+        assert_eq!(within(&public, "/v1/status").await, None);
+        // ... while the health check and the internal listener still answer.
+        assert_eq!(within(&public, "/health").await, Some(StatusCode::OK));
+        assert_eq!(within(&internal, "/v1/status").await, Some(StatusCode::OK));
+        assert_eq!(within(&internal, "/v1/leaderboard/usage").await, Some(StatusCode::OK));
+    }
+
+    #[tokio::test]
+    async fn health_reports_503_when_lib_stops_advancing() {
+        let (_d, st) = empty_state(100);
+        let sync = Arc::new(SyncHealth::new(100, 3).with_max_lib_stall(Duration::from_millis(60)));
+        let app = build_router(st.clone().with_sync_health(Arc::clone(&sync)));
+        // Nothing recorded yet (startup): not a stall.
+        assert_eq!(get_json(&app, "/health").await.0, StatusCode::OK);
+        sync.record_lib(100);
+        assert_eq!(get_json(&app, "/health").await.0, StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        // The same LIB reported again is not progress.
+        sync.record_lib(100);
+        let (code, v) = get_json(&app, "/health").await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(v["reason"].as_str().unwrap().contains("has not advanced"), "{v}");
+        sync.record_lib(101);
+        st.chain_lib.store(101, Ordering::Relaxed);
+        assert_eq!(get_json(&app, "/health").await.0, StatusCode::OK);
     }
 
     #[tokio::test]

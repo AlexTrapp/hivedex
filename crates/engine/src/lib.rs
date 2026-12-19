@@ -783,6 +783,64 @@ mod tests {
     }
 
     #[test]
+    fn full_node_directory_replaces_only_an_entry_without_updates_for_a_day() {
+        let dir = tempdir().unwrap();
+        let b0 = 1_000u64;
+        let e = Engine::open(dir.path().join("state.redb"), b0).unwrap();
+        let announce = |acct: &str| {
+            cj_posting(acct, serde_json::json!({ "op": "node.announce", "url": format!("https://{acct}.example.com") }))
+        };
+        let block_of = |b: u64, ops: Vec<HiveOperation>| {
+            mk_block(b, vec![HiveTransaction { tx_id: format!("tx{b}"), operations: ops }])
+        };
+        let listed = |e: &Engine, acct: &str| e.list_nodes().unwrap().iter().any(|n| n.account == acct);
+        let names: Vec<String> = (0..500).map(|i| format!("node{i:03}")).collect();
+
+        e.apply_block(&block_of(b0, names.iter().map(|n| announce(n)).collect())).unwrap();
+        assert_eq!(e.list_nodes().unwrap().len(), 500);
+        let root_full = e.status().unwrap().state_root;
+
+        // Full, and every entry is fresh: a newcomer is refused.
+        e.apply_block(&block_of(b0 + 1, vec![announce("newcomer")])).unwrap();
+        assert!(!listed(&e, "newcomer"));
+
+        // Everyone but node123 updates their entry later on.
+        for b in b0 + 2..b0 + 100 {
+            e.apply_block(&mk_block(b, vec![])).unwrap();
+        }
+        let refresh = names.iter().filter(|n| *n != "node123").map(|n| announce(n)).collect();
+        e.apply_block(&block_of(b0 + 100, refresh)).unwrap();
+
+        // One block short of a day since node123's last update: still refused.
+        for b in b0 + 101..b0 + 28_799 {
+            e.apply_block(&mk_block(b, vec![])).unwrap();
+        }
+        e.apply_block(&block_of(b0 + 28_799, vec![announce("newcomer")])).unwrap();
+        assert!(!listed(&e, "newcomer"));
+        assert!(listed(&e, "node123"));
+
+        // A day after it: the newcomer takes the place of node123, and only of node123.
+        e.apply_block(&block_of(b0 + 28_800, vec![announce("newcomer")])).unwrap();
+        assert!(listed(&e, "newcomer"));
+        assert!(!listed(&e, "node123"));
+        assert_eq!(e.list_nodes().unwrap().len(), 500);
+
+        // The remaining entries were updated at b0 + 100, less than a day ago: refused again.
+        e.apply_block(&block_of(b0 + 28_801, vec![announce("second")])).unwrap();
+        assert!(!listed(&e, "second"));
+        assert_eq!(e.list_nodes().unwrap().len(), 500);
+
+        // The directory is outside consensus state: only block linkage moved the state root.
+        assert_ne!(e.status().unwrap().state_root, root_full);
+        let dir2 = tempdir().unwrap();
+        let e2 = Engine::open(dir2.path().join("state.redb"), b0).unwrap();
+        for b in b0..=b0 + 28_801 {
+            e2.apply_block(&mk_block(b, vec![])).unwrap();
+        }
+        assert_eq!(e2.status().unwrap().state_root, e.status().unwrap().state_root);
+    }
+
+    #[test]
     fn usage_leaderboard_scores_real_trades_and_excludes_self_and_system() {
         let dir = tempdir().unwrap();
         let e = Engine::open(dir.path().join("state.redb"), UNIFIED_MIN_TRADE_ACTIVATION_BLOCK).unwrap();
@@ -825,7 +883,7 @@ mod tests {
 
         let root_after_fill = e.status().unwrap().state_root;
         assert_ne!(root_before, root_after_fill);
-        let (_from, to, rows) = e.usage_leaderboard(1_000, 10).unwrap();
+        let (_from, to, rows, _) = e.usage_leaderboard(1_000, 10).unwrap();
         assert_eq!(to, b0 + 1);
         // Self-trade by alice is excluded; carol (20 HIVE) ranks above bob (10 HIVE).
         assert_eq!(
@@ -864,7 +922,7 @@ mod tests {
             }],
         ))
         .unwrap();
-        let (_from2, _to2, rows2) = e.usage_leaderboard(1_000, 10).unwrap();
+        let (_from2, _to2, rows2, _) = e.usage_leaderboard(1_000, 10).unwrap();
         assert_eq!(
             rows2[0],
             UsageLeaderboardRow { account: "dave".into(), hive_volume_raw: 300_000, swaps: 1 }
@@ -896,10 +954,23 @@ mod tests {
         ))
         .unwrap();
         let root_after_l1 = e.status().unwrap().state_root;
-        let (_from3, _to3, rows3) = e.usage_leaderboard(1_000, 10).unwrap();
+        let (_from3, _to3, rows3, truncated3) = e.usage_leaderboard(1_000, 10).unwrap();
+        assert!(!truncated3);
         let erin = rows3.iter().find(|r| r.account == "erin").unwrap();
         assert_eq!(erin.hive_volume_raw, 30_000);
         assert_eq!(e.status().unwrap().state_root, root_after_l1);
+
+        // When the window holds more scored events than the scan limit, the newest ones are
+        // counted whatever their kind, and the result says it is incomplete: the two newest are
+        // the L1 swaps of erin and dave, not the older order fills.
+        let (_, _, newest, truncated) = e.usage_leaderboard_scan(1_000, 10, 2).unwrap();
+        assert!(truncated);
+        let accounts: Vec<&str> = newest.iter().map(|r| r.account.as_str()).collect();
+        assert_eq!(accounts, ["dave", "erin"]);
+        // A limit that covers the window changes nothing and reports a complete result.
+        let (_, _, all, truncated) = e.usage_leaderboard_scan(1_000, 10, 5).unwrap();
+        assert!(!truncated);
+        assert_eq!(all, rows3);
     }
 
     #[test]

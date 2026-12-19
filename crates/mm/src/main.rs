@@ -49,7 +49,7 @@ use crate::ledger::{
     TokenMarketState,
 };
 use crate::strategy::{
-    blend_fair_with_market_candles, build_market_ladder_with_context,
+    blend_fair_with_market_candles, build_market_ladder_with_context, fair_step_limit,
     build_payout_transfer_payloads, compute_hp_adaptive_fair_price_with_vests,
     compute_twap_buyback_split, compute_twap_slice_hive_raw, limit_bid_unit_price_hive,
     parse_decimal_to_raw, quote_combined_bids, rolling_sell_flow_hive, BidBookMatch, LadderPlan,
@@ -472,6 +472,9 @@ struct PointsLeaderboardEnvelope {
     data: Option<PointsLeaderboardData>,
     #[serde(default)]
     rows: Option<Vec<PointsLeaderboardRow>>,
+    /// Set by `hivedexd` when the window held more trades than it reads.
+    #[serde(default)]
+    truncated: bool,
 }
 
 #[derive(Deserialize)]
@@ -3457,6 +3460,9 @@ async fn run_buyback_tick(
                                 .await
                         {
                             if env.ok {
+                                if env.truncated {
+                                    warn!("usage leaderboard is truncated: weights cover only the newest trades of the window");
+                                }
                                 let rows = env
                                     .data
                                     .map(|d| d.rows)
@@ -4019,7 +4025,11 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 circ_supply_raw,
                 prec,
                 eff_cfg.max_price_hive,
+                fair_step_limit(tok_st.fair_stepped_block, status.synced_block),
             );
+            if next_fair != prev_fair {
+                tok_st.fair_stepped_block = status.synced_block;
+            }
             tok_st.fair_price_hive = next_fair;
             if prev_fair > 0.0 && ((next_fair - prev_fair).abs() / prev_fair) >= 0.005 {
                 let _ = st.ledger.save_token_state(&eff_cfg.symbol, &tok_st);
@@ -4961,6 +4971,7 @@ mod tests {
             circuit_breaker_until_unix: 0,
             recent_flows: vec![],
             hp_vests_samples: vec![],
+            fair_stepped_block: 0,
         };
         let eff = effective_market_config(&base, &ts);
         // Budget grows with authorized deposits, but risk caps MUST NOT scale upward!
