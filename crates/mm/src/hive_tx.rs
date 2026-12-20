@@ -842,12 +842,23 @@ fn incoming_hive_transfers(entries: &[(u64, Value)], account: &str) -> Vec<Incom
     out
 }
 
-/// Entries of `first` that a second endpoint reports identically.
+/// Entries of `first` that a second endpoint reports identically on consensus fields
+/// (`tx_id`, `op_in_trx`, `from`, `amount_hive_raw`, `memo`), ignoring node-local account-history
+/// `seq` offsets which legitimately differ across HAF/hived backends due to virtual-op indexing.
 fn keep_confirmed_transfers(
     mut first: Vec<IncomingHiveTransfer>,
     second: &[IncomingHiveTransfer],
 ) -> Vec<IncomingHiveTransfer> {
-    first.retain(|t| second.contains(t));
+    first.retain(|a| {
+        !a.tx_id.is_empty()
+            && second.iter().any(|b| {
+                a.tx_id == b.tx_id
+                    && a.op_in_trx == b.op_in_trx
+                    && a.from == b.from
+                    && a.amount_hive_raw == b.amount_hive_raw
+                    && a.memo == b.memo
+            })
+    });
     first
 }
 
@@ -1640,6 +1651,7 @@ mod tests {
     #[test]
     fn incoming_transfers_keep_only_entries_both_endpoints_report() {
         let both = history_transfer(5, "alice", "mm", "2.000 HIVE", "mm:fund:PIZZA", "t5");
+        let both_diff_seq = history_transfer(3, "alice", "mm", "2.000 HIVE", "mm:fund:PIZZA", "t5");
         let only_first = history_transfer(6, "mm", "mm", "1000000.000 HIVE", "mm:fund:EVIL", "t6");
         let altered = history_transfer(5, "alice", "mm", "2000.000 HIVE", "mm:fund:PIZZA", "t5");
 
@@ -1649,6 +1661,13 @@ mod tests {
         assert_eq!(agreed.len(), 1);
         assert_eq!(agreed[0].tx_id, "t5");
         assert_eq!(agreed[0].amount_hive_raw, 2_000);
+        // Differing node-local `seq` numbers across HAF/hived nodes still confirm when tx/amount/memo match.
+        let agreed_diff_seq = keep_confirmed_transfers(
+            first.clone(),
+            &incoming_hive_transfers(std::slice::from_ref(&both_diff_seq), "mm"),
+        );
+        assert_eq!(agreed_diff_seq.len(), 1);
+        assert_eq!(agreed_diff_seq[0].tx_id, "t5");
         // The same tx with a different amount on the second endpoint is not confirmed.
         assert!(keep_confirmed_transfers(first, &incoming_hive_transfers(&[altered], "mm")).is_empty());
     }
