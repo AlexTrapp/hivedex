@@ -6,7 +6,7 @@ mod strategy;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -433,6 +433,7 @@ struct SharedState {
     /// Cached `(hive_per_mvests, fetched_unix)` from Hive L1 dynamic global properties.
     hive_per_mvests_cache: RwLock<Option<(f64, u64)>>,
     last_fund_scan_unix: RwLock<u64>,
+    fund_backfill_done: AtomicBool,
     last_refund_scan_unix: RwLock<u64>,
     last_token_sync_unix: RwLock<u64>,
     last_dist_attempt_unix: RwLock<u64>,
@@ -1847,11 +1848,18 @@ async fn sync_market_funding_and_fills(st: &Arc<SharedState>, now: u64) {
     *st.last_fund_scan_unix.write().await = now;
 
     // 1. Watch incoming `mm:fund:<SYMBOL>` HIVE transfers to this MM account.
+    // Use a deeper 500-transfer backfill on the first successful scan after startup so deposits
+    // made while offline or before an allowlist update are recovered cleanly (redb deduplicates).
+    let backfill_done = st.fund_backfill_done.load(Ordering::Relaxed);
+    let transfer_limit = if backfill_done { 100 } else { 500 };
     if let Ok(transfers) = st
         .hive
-        .list_recent_incoming_hive_transfers(&st.account, 100)
+        .list_recent_incoming_hive_transfers(&st.account, transfer_limit)
         .await
     {
+        if !backfill_done {
+            st.fund_backfill_done.store(true, Ordering::Relaxed);
+        }
         for tr in transfers {
             if tr.amount_hive_raw < MIN_INTENT_HIVE_RAW {
                 continue;
@@ -5548,6 +5556,7 @@ async fn main() -> Result<()> {
         token_precisions: RwLock::new(BTreeMap::new()),
         hive_per_mvests_cache: RwLock::new(None),
         last_fund_scan_unix: RwLock::new(0),
+        fund_backfill_done: AtomicBool::new(false),
         last_refund_scan_unix: RwLock::new(0),
         last_token_sync_unix: RwLock::new(0),
         last_dist_attempt_unix: RwLock::new(0),

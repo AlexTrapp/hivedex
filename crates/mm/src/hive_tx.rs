@@ -558,6 +558,8 @@ fn dgp_time_sane(dgp: &DynamicGlobalProperties, now_unix: u64) -> bool {
 
 /// Maximum Hive RPC JSON response size accepted by `HiveBroadcaster` (2 MiB).
 const MAX_HIVE_RPC_RESP_BYTES: usize = 2 * 1024 * 1024;
+/// Hive `condenser_api.get_account_history` bitmask for `transfer` operations (Graphene op id = 2).
+const HIVE_OP_FILTER_TRANSFER: u64 = 1 << 2;
 
 /// Verify that `head_block_id` is hex with a 4-byte big-endian prefix matching `head_block_number`.
 fn head_block_id_matches_num(head_block_number: u64, head_block_id: &str) -> bool {
@@ -1199,7 +1201,7 @@ impl HiveBroadcaster {
         let answers: Vec<Vec<(u64, Value)>> = self
             .call_two(
                 "condenser_api.get_account_history",
-                json!([account, -1, limit]),
+                json!([account, -1, limit, HIVE_OP_FILTER_TRANSFER]),
             )
             .await?;
         Ok(answers
@@ -1252,7 +1254,7 @@ impl HiveBroadcaster {
         let answers: Vec<Vec<(u64, Value)>> = self
             .call_two(
                 "condenser_api.get_account_history",
-                json!([account, -1, limit]),
+                json!([account, -1, limit, HIVE_OP_FILTER_TRANSFER]),
             )
             .await?;
         let mut confirmed = incoming_hive_transfers(&answers[0], account);
