@@ -14,7 +14,7 @@ use axum::{Extension, Json, Router};
 use hivedex_engine::{CandleInterval, Engine, EngineError, IntentStatus, OrderStatus};
 use hivedex_protocol::{
     AccountName, BATCH_TOKEN_OPS_ACTIVATION_BLOCK, CHECKPOINT_INTERVAL, CLAIM_FEE_ACCOUNT,
-    SYMBOL_RESERVE_HIVE_RAW, TOKEN_CREATE_FEE_ACCOUNT,
+    STAKED_ORDER_LIMITS_ACTIVATION_BLOCK, SYMBOL_RESERVE_HIVE_RAW, TOKEN_CREATE_FEE_ACCOUNT,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -830,6 +830,7 @@ async fn status(State(st): State<AppState>) -> Response {
                 "version": s.version,
                 "node_version": env!("CARGO_PKG_VERSION"),
                 "batch_token_ops_block": BATCH_TOKEN_OPS_ACTIVATION_BLOCK,
+                "staked_order_limits_block": STAKED_ORDER_LIMITS_ACTIVATION_BLOCK,
                 "genesis_block": s.genesis_block,
                 "synced_block": s.synced_block,
                 "chain_lib": lib,
@@ -1229,6 +1230,8 @@ struct OrdersQuery {
     #[serde(default)]
     token: Option<String>,
     #[serde(default)]
+    seller: Option<String>,
+    #[serde(default)]
     status: Option<String>,
     #[serde(default)]
     claim_buyer: Option<String>,
@@ -1238,6 +1241,10 @@ struct OrdersQuery {
 
 async fn list_orders(State(st): State<AppState>, Query(q): Query<OrdersQuery>) -> Response {
     let tok = q.token.map(|s| s.to_ascii_uppercase());
+    let seller = q
+        .seller
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
     let claim_buyer = q
         .claim_buyer
         .map(|s| s.trim().to_ascii_lowercase())
@@ -1256,9 +1263,9 @@ async fn list_orders(State(st): State<AppState>, Query(q): Query<OrdersQuery>) -
             )
         }
     };
-    let limit = q.limit.unwrap_or(100).clamp(1, 200);
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
     match run_engine("list_orders", &st, move |e| {
-        let orders = e.list_orders(tok.as_deref(), status, limit)?;
+        let orders = e.list_orders_filtered(tok.as_deref(), seller.as_deref(), status, limit)?;
         let active_claims =
             e.list_active_claims_filtered(tok.as_deref(), claim_buyer.as_deref(), limit)?;
         Ok((orders, active_claims))
@@ -1639,6 +1646,22 @@ mod tests {
         assert_eq!(v["markets"][0]["total_trades"], 1);
         // Market stats/candles record contractual `min_hive` (4500), never solver overpayment tips (4800).
         assert_eq!(v["markets"][0]["total_volume_hive"], "4500");
+
+        let (st, v) = get_json(&app, "/v1/status").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            v["staked_order_limits_block"].as_u64(),
+            Some(STAKED_ORDER_LIMITS_ACTIVATION_BLOCK)
+        );
+
+        let (st, v) = get_json(&app, "/v1/orders?token=HONEYPOT&seller=alice&status=open&limit=500").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["orders"].as_array().unwrap().len(), 1);
+        assert_eq!(v["orders"][0]["seller"], "alice");
+
+        let (st, v) = get_json(&app, "/v1/orders?token=HONEYPOT&seller=bob&status=open&limit=500").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["orders"].as_array().unwrap().len(), 0);
 
         let (st, v) = get_json(&app, "/v1/markets/HONEYPOT/candles?interval=1h").await;
         assert_eq!(st, StatusCode::OK);

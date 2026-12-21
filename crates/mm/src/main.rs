@@ -4747,11 +4747,12 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
 
-            // Fetch open sell orders for this token to include our locked ask inventory & check external best ask
+            // Fetch open sell orders for this token to check external best ask, and fetch our own
+            // open sell orders directly via `seller=` so deep books (>200 asks) never hide our inventory.
             let orders_resp: OrdersResp = match st
                 .rpc_client
                 .get(format!(
-                    "{}/v1/orders?token={}&status=open&limit=200",
+                    "{}/v1/orders?token={}&status=open&limit=500",
                     st.hivedex_rpc_url, cfg.symbol
                 ))
                 .send()
@@ -4765,6 +4766,18 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                     orders: vec![],
                     active_claims: vec![],
                 },
+            };
+            let my_orders_resp: Option<OrdersResp> = match st
+                .rpc_client
+                .get(format!(
+                    "{}/v1/orders?token={}&seller={}&status=open&limit=500",
+                    st.hivedex_rpc_url, cfg.symbol, st.account
+                ))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r.json().await.ok(),
+                _ => None,
             };
             let tok_scale = 10f64.powi(prec as i32);
             let min_ask_hive_raw = if status.synced_block >= UNIFIED_MIN_TRADE_ACTIVATION_BLOCK {
@@ -4789,8 +4802,9 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 .filter(|p| p.is_finite() && *p > 0.0)
                 .fold(None::<f64>, |acc, p| Some(acc.map_or(p, |m| m.min(p))));
 
-            let my_orders: Vec<OrderRecord> = orders_resp
-                .orders
+            let my_orders: Vec<OrderRecord> = my_orders_resp
+                .map(|r| r.orders)
+                .unwrap_or(orders_resp.orders)
                 .into_iter()
                 .filter(|o| o.seller == st.account)
                 .collect();

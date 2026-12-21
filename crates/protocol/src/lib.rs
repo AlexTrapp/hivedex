@@ -408,4 +408,19 @@ mod tests {
         assert!(over_cap.len() <= MAX_PAYLOAD_BYTES);
         assert!(parse_custom_json(&active(over_cap)).is_err());
     }
+
+    #[test]
+    fn staked_swap_order_limit_tiers() {
+        let u = ORDER_LIMIT_STAKE_UNIT;
+        assert_eq!(max_open_orders_per_market(0), 25);
+        assert_eq!(max_open_orders_per_market(100 * u - 1), 25);
+        assert_eq!(max_open_orders_per_market(100 * u), 50);
+        assert_eq!(max_open_orders_per_market(1_000 * u - 1), 50);
+        assert_eq!(max_open_orders_per_market(1_000 * u), 100);
+        assert_eq!(max_open_orders_per_market(10_000 * u - 1), 100);
+        assert_eq!(max_open_orders_per_market(10_000 * u), 200);
+        assert_eq!(max_open_orders_per_market(50_000 * u - 1), 200);
+        assert_eq!(max_open_orders_per_market(50_000 * u), 300);
+        assert_eq!(max_open_orders_per_market(u128::MAX), 300);
+    }
 }

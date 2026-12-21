@@ -19,6 +19,29 @@ export const HIVEDEX_MAX_META_NAME_BYTES = 64; // Token metadata UTF-8 byte caps
 export const HIVEDEX_MAX_META_DESCRIPTION_BYTES = 280;
 export const HIVEDEX_MAX_META_URL_BYTES = 256;
 export const HIVEDEX_MAX_SUPPLY_CAP_RAW = '1000000000000000000000000000'; // 10^27 raw units: max token.create max_supply
+export const HIVEDEX_STAKED_ORDER_LIMITS_BLOCK = 112_810_000;
+export const HIVEDEX_ORDER_LIMIT_SWAP_TIERS = [
+  { minSwapWhole: 50_000, maxOpenOrders: 300 },
+  { minSwapWhole: 10_000, maxOpenOrders: 200 },
+  { minSwapWhole: 1_000, maxOpenOrders: 100 },
+  { minSwapWhole: 100, maxOpenOrders: 50 },
+  { minSwapWhole: 0, maxOpenOrders: 25 },
+] as const;
+
+export function computeMaxOpenOrdersPerMarket(effectiveSwapStakeRaw: string | bigint): number {
+  let raw = BigInt(0);
+  try {
+    raw = typeof effectiveSwapStakeRaw === 'bigint' ? effectiveSwapStakeRaw : BigInt(effectiveSwapStakeRaw || '0');
+  } catch {
+    raw = BigInt(0);
+  }
+  if (raw < BigInt(0)) raw = BigInt(0);
+  const unit = BigInt(100_000_000);
+  for (const tier of HIVEDEX_ORDER_LIMIT_SWAP_TIERS) {
+    if (raw >= BigInt(tier.minSwapWhole) * unit) return tier.maxOpenOrders;
+  }
+  return 25;
+}
 
 export interface BatchRecipientInput {
   to: string;
@@ -100,6 +123,9 @@ export interface ClaimRecord {
 export interface NodeStatus {
   protocol_id: string;
   version: string;
+  node_version?: string;
+  batch_token_ops_block?: number;
+  staked_order_limits_block?: number;
   genesis_block: number;
   synced_block: number;
   chain_lib: number;

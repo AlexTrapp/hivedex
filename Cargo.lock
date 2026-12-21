@@ -1035,7 +1035,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hivedex-api"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "axum",
  "hex",
@@ -1053,7 +1053,7 @@ dependencies = [
 
 [[package]]
 name = "hivedex-engine"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "blake3",
  "hex",
@@ -1069,7 +1069,7 @@ dependencies = [
 
 [[package]]
 name = "hivedex-hive-rpc"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "hivedex-mm"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1113,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "hivedex-node"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1137,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "hivedex-protocol"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "blake3",
  "hex",

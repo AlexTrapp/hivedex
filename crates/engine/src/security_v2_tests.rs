@@ -1846,3 +1846,281 @@ fn security_v5_post_activation_rules() {
     assert_eq!(hp_after.acc_remainder, None);
     assert_eq!(e.get_balance("dave", "HPREM").unwrap(), hp_after.total_emitted);
 }
+
+// ===========================================================================
+// STAKED_ORDER_LIMITS activation tests
+// ===========================================================================
+
+fn setup_swap_and_market(e: &Engine, b0: u64) {
+    let swap_supply: u128 = 100_000 * ORDER_LIMIT_STAKE_UNIT;
+    let beta_supply: u128 = 1_000_000_000;
+    e.apply_block(&mk_block(
+        b0,
+        tx(
+            "sol-setup".into(),
+            vec![
+                hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:SWAP"),
+                cj("alice", serde_json::json!({
+                    "op": "token.create", "symbol": "SWAP", "precision": 8,
+                    "max_supply": swap_supply.to_string(),
+                    "initial_supply": swap_supply.to_string(),
+                    "unstake_cooldown_blocks": 1200,
+                    "mintable": false
+                })),
+                hive("alice", TOKEN_CREATE_FEE_ACCOUNT, SYMBOL_RESERVE_HIVE_RAW, "hivedex:reserve:BETA"),
+                cj("alice", serde_json::json!({
+                    "op": "token.create", "symbol": "BETA", "precision": 3,
+                    "max_supply": beta_supply.to_string(),
+                    "initial_supply": beta_supply.to_string(),
+                    "mintable": false
+                })),
+                // Give bob, carol, and dave liquid BETA to place sell orders
+                cj("alice", serde_json::json!({
+                    "op": "token.transfer", "symbol": "BETA", "to": "bob", "amount": "100000000"
+                })),
+                cj("alice", serde_json::json!({
+                    "op": "token.transfer", "symbol": "BETA", "to": "carol", "amount": "100000000"
+                })),
+                cj("alice", serde_json::json!({
+                    "op": "token.transfer", "symbol": "BETA", "to": "dave", "amount": "100000000"
+                })),
+                // Give bob 50,000 SWAP and carol 9,000 SWAP
+                cj("alice", serde_json::json!({
+                    "op": "token.transfer", "symbol": "SWAP", "to": "bob",
+                    "amount": (50_000 * ORDER_LIMIT_STAKE_UNIT).to_string()
+                })),
+                cj("alice", serde_json::json!({
+                    "op": "token.transfer", "symbol": "SWAP", "to": "carol",
+                    "amount": (9_000 * ORDER_LIMIT_STAKE_UNIT).to_string()
+                })),
+            ],
+        ),
+    ))
+    .unwrap();
+}
+
+fn mk_orders_ops(seller: &str, count: usize, start_hive: u128, expiry: u64) -> Vec<HiveOperation> {
+    (0..count)
+        .map(|i| {
+            cj(
+                seller,
+                serde_json::json!({
+                    "op": "order.create",
+                    "token": "BETA",
+                    "sell_amount": "1000",
+                    "want_hive": (start_hive + i as u128).to_string(),
+                    "expiry_block": expiry
+                }),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn staked_order_limits_pre_activation_enforces_flat_25_even_for_whale_staker() {
+    let b0 = STAKED_ORDER_LIMITS_ACTIVATION_BLOCK - 5;
+    let dir = tempdir().unwrap();
+    let e = Engine::open(dir.path().join("sol-pre.redb"), b0).unwrap();
+    setup_swap_and_market(&e, b0);
+
+    // Stake 50,000 SWAP for bob before activation, then try to create 26 orders in one block.
+    let mut ops = vec![cj(
+        "bob",
+        serde_json::json!({
+            "op": "token.stake", "symbol": "SWAP",
+            "amount": (50_000 * ORDER_LIMIT_STAKE_UNIT).to_string()
+        }),
+    )];
+    ops.extend(mk_orders_ops("bob", 26, 100, b0 + 5_000));
+    e.apply_block(&mk_block(b0 + 1, tx("sol-pre-orders".into(), ops))).unwrap();
+
+    let res = e.get_tx_results("sol-pre-orders").unwrap().unwrap();
+    assert_eq!(res.len(), 27);
+    assert!(res[..26].iter().all(|r| r.ok));
+    assert!(!res[26].ok);
+    assert_eq!(
+        res[26].error.as_deref(),
+        Some("rejected: max 25 open orders per account in this market")
+    );
+    assert_eq!(e.list_orders_filtered(Some("BETA"), Some("bob"), Some(OrderStatus::Open), 500).unwrap().len(), 25);
+}
+
+#[test]
+fn staked_order_limits_post_activation_scales_with_effective_swap_stake_and_filters_by_seller() {
+    let b0 = STAKED_ORDER_LIMITS_ACTIVATION_BLOCK;
+    let dir = tempdir().unwrap();
+    let e = Engine::open(dir.path().join("sol-post.redb"), b0).unwrap();
+    setup_swap_and_market(&e, b0);
+    let expiry = b0 + 50_000;
+
+    // 1) dave (0 SWAP staked) stays at 25: 25 succeed, 26th rejected.
+    e.apply_block(&mk_block(
+        b0 + 1,
+        tx("dave-26".into(), mk_orders_ops("dave", 26, 100, expiry)),
+    ))
+    .unwrap();
+    let dave_res = e.get_tx_results("dave-26").unwrap().unwrap();
+    assert!(dave_res[..25].iter().all(|r| r.ok));
+    assert!(!dave_res[25].ok);
+    assert_eq!(
+        dave_res[25].error.as_deref(),
+        Some("rejected: max 25 open orders per account in this market")
+    );
+
+    // 2) Same-block stake of 100 SWAP for alice unlocks 50 orders immediately (51st rejected).
+    let mut alice_ops = vec![cj(
+        "alice",
+        serde_json::json!({
+            "op": "token.stake", "symbol": "SWAP",
+            "amount": (100 * ORDER_LIMIT_STAKE_UNIT).to_string()
+        }),
+    )];
+    alice_ops.extend(mk_orders_ops("alice", 51, 200, expiry));
+    e.apply_block(&mk_block(b0 + 2, tx("alice-51".into(), alice_ops))).unwrap();
+    let alice_res = e.get_tx_results("alice-51").unwrap().unwrap();
+    assert!(alice_res[..51].iter().all(|r| r.ok));
+    assert!(!alice_res[51].ok);
+    assert_eq!(
+        alice_res[51].error.as_deref(),
+        Some("rejected: max 50 open orders per account in this market")
+    );
+
+    // 3) Delegated-in effective stake: alice stakes + delegates 1,000 SWAP to dave (0 own stake)
+    //    -> dave now qualifies for 100 orders (already has 25, so 75 more succeed and 76th fails).
+    e.apply_block(&mk_block(
+        b0 + 3,
+        tx(
+            "alice-del-dave".into(),
+            vec![
+                cj("alice", serde_json::json!({
+                    "op": "token.stake", "symbol": "SWAP",
+                    "amount": (1_000 * ORDER_LIMIT_STAKE_UNIT).to_string()
+                })),
+                cj("alice", serde_json::json!({
+                    "op": "token.delegate", "symbol": "SWAP", "to": "dave",
+                    "amount": (1_000 * ORDER_LIMIT_STAKE_UNIT).to_string()
+                })),
+            ],
+        ),
+    ))
+    .unwrap();
+    e.apply_block(&mk_block(
+        b0 + 4,
+        tx("dave-to-100".into(), mk_orders_ops("dave", 76, 300, expiry)),
+    ))
+    .unwrap();
+    let dave2_res = e.get_tx_results("dave-to-100").unwrap().unwrap();
+    assert!(dave2_res[..75].iter().all(|r| r.ok));
+    assert!(!dave2_res[75].ok);
+    assert_eq!(
+        dave2_res[75].error.as_deref(),
+        Some("rejected: max 100 open orders per account in this market")
+    );
+
+    // 4) Combined own staked (9,000) + delegated_in (1,000) = 10,000 SWAP -> carol unlocks 200 orders.
+    e.apply_block(&mk_block(
+        b0 + 5,
+        tx(
+            "carol-10k".into(),
+            vec![
+                cj("carol", serde_json::json!({
+                    "op": "token.stake", "symbol": "SWAP",
+                    "amount": (9_000 * ORDER_LIMIT_STAKE_UNIT).to_string()
+                })),
+                cj("alice", serde_json::json!({
+                    "op": "token.stake", "symbol": "SWAP",
+                    "amount": (1_000 * ORDER_LIMIT_STAKE_UNIT).to_string()
+                })),
+                cj("alice", serde_json::json!({
+                    "op": "token.delegate", "symbol": "SWAP", "to": "carol",
+                    "amount": (1_000 * ORDER_LIMIT_STAKE_UNIT).to_string()
+                })),
+            ],
+        ),
+    ))
+    .unwrap();
+    e.apply_block(&mk_block(
+        b0 + 6,
+        tx("carol-201".into(), mk_orders_ops("carol", 201, 500, expiry)),
+    ))
+    .unwrap();
+    let carol_res = e.get_tx_results("carol-201").unwrap().unwrap();
+    assert!(carol_res[..200].iter().all(|r| r.ok));
+    assert!(!carol_res[200].ok);
+    assert_eq!(
+        carol_res[200].error.as_deref(),
+        Some("rejected: max 200 open orders per account in this market")
+    );
+
+    // 5) 50,000 SWAP staked -> bob unlocks 300 orders (301st rejected), with higher prices so bob's
+    //    asks sit behind dave/alice/carol's 350 cheaper orders on the global book.
+    e.apply_block(&mk_block(
+        b0 + 7,
+        tx(
+            "bob-stake".into(),
+            vec![cj("bob", serde_json::json!({
+                "op": "token.stake", "symbol": "SWAP",
+                "amount": (50_000 * ORDER_LIMIT_STAKE_UNIT).to_string()
+            }))],
+        ),
+    ))
+    .unwrap();
+    e.apply_block(&mk_block(
+        b0 + 8,
+        tx("bob-301".into(), mk_orders_ops("bob", 301, 5_000, expiry)),
+    ))
+    .unwrap();
+    let bob_res = e.get_tx_results("bob-301").unwrap().unwrap();
+    assert!(bob_res[..300].iter().all(|r| r.ok));
+    assert!(!bob_res[300].ok);
+    assert_eq!(
+        bob_res[300].error.as_deref(),
+        Some("rejected: max 300 open orders per account in this market")
+    );
+
+    // Verify `list_orders_filtered` with `seller = Some("bob")` returns all 300 of bob's orders
+    // in ascending price order even though 350 cheaper orders from other sellers sit ahead of them!
+    let bob_orders = e
+        .list_orders_filtered(Some("BETA"), Some("bob"), Some(OrderStatus::Open), 500)
+        .unwrap();
+    assert_eq!(bob_orders.len(), 300);
+    assert!(bob_orders.iter().all(|o| o.seller == "bob"));
+    assert_eq!(bob_orders[0].want_hive, 5_000);
+    assert_eq!(bob_orders[299].want_hive, 5_299);
+
+    // 6) Unstaking while above base cap succeeds, existing orders remain cancellable, and creating
+    //    a new order above the lowered tier is rejected.
+    let first_bob_id = bob_orders[0].order_id;
+    e.apply_block(&mk_block(
+        b0 + 9,
+        tx(
+            "bob-unstake-and-check".into(),
+            vec![
+                cj("bob", serde_json::json!({
+                    "op": "token.unstake", "symbol": "SWAP",
+                    "amount": (50_000 * ORDER_LIMIT_STAKE_UNIT).to_string()
+                })),
+                cj("bob", serde_json::json!({ "op": "order.cancel", "order_id": first_bob_id })),
+                cj("bob", serde_json::json!({
+                    "op": "order.create", "token": "BETA", "sell_amount": "1000",
+                    "want_hive": "9000", "expiry_block": expiry
+                })),
+            ],
+        ),
+    ))
+    .unwrap();
+    let post_unstake = e.get_tx_results("bob-unstake-and-check").unwrap().unwrap();
+    assert!(post_unstake[0].ok, "unstake must succeed while open_mkt > base cap");
+    assert!(post_unstake[1].ok, "existing orders stay cancellable after unstake");
+    assert!(!post_unstake[2].ok, "new order above lowered tier must be rejected");
+    assert_eq!(
+        post_unstake[2].error.as_deref(),
+        Some("rejected: max 25 open orders per account in this market")
+    );
+    assert_eq!(
+        e.list_orders_filtered(Some("BETA"), Some("bob"), Some(OrderStatus::Open), 500)
+            .unwrap()
+            .len(),
+        299
+    );
+}

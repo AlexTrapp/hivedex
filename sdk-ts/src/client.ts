@@ -109,11 +109,15 @@ export class HiveDexClient {
 
   async getOrders(params?: {
     token?: string;
+    seller?: string;
     status?: 'open' | 'filled' | 'cancelled' | 'expired' | 'all';
+    limit?: number;
   }): Promise<{ orders: OrderRecord[]; active_claims: ClaimRecord[] }> {
     const qs = new URLSearchParams();
     if (params?.token) qs.set('token', params.token.toUpperCase());
+    if (params?.seller) qs.set('seller', params.seller.trim().toLowerCase());
     if (params?.status) qs.set('status', params.status);
+    if (params?.limit !== undefined) qs.set('limit', String(params.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return this.getJson<{ orders: OrderRecord[]; active_claims: ClaimRecord[] }>(`/v1/orders${suffix}`, true);
   }

@@ -979,6 +979,16 @@ impl Engine {
         status: Option<OrderStatus>,
         limit: usize,
     ) -> Result<Vec<OrderRecord>, EngineError> {
+        self.list_orders_filtered(token, None, status, limit)
+    }
+
+    pub fn list_orders_filtered(
+        &self,
+        token: Option<&str>,
+        seller: Option<&str>,
+        status: Option<OrderStatus>,
+        limit: usize,
+    ) -> Result<Vec<OrderRecord>, EngineError> {
         let r = self.begin_read()?;
         let t = r.open_table(ORDERS)?;
         let mut out = Vec::new();
@@ -989,6 +999,8 @@ impl Engine {
             // decode, and kept in a bounded top-`limit` heap: O(limit) memory, no full sort.
             #[derive(Deserialize)]
             struct OrderPeek<'a> {
+                #[serde(borrow)]
+                seller: std::borrow::Cow<'a, str>,
                 #[serde(borrow)]
                 token: std::borrow::Cow<'a, str>,
                 status: OrderStatus,
@@ -1034,6 +1046,11 @@ impl Engine {
                         continue;
                     }
                 }
+                if let Some(sel) = seller {
+                    if !p.seller.eq_ignore_ascii_case(sel) {
+                        continue;
+                    }
+                }
                 best.push(Ranked {
                     want_hive: p.want_hive,
                     sell_total: p.sell_total,
@@ -1060,6 +1077,11 @@ impl Engine {
                 serde_json::from_slice(v.value()).map_err(|e| EngineError::Storage(e.to_string()))?;
             if let Some(tok) = token {
                 if o.token != tok {
+                    continue;
+                }
+            }
+            if let Some(sel) = seller {
+                if !o.seller.eq_ignore_ascii_case(sel) {
                     continue;
                 }
             }
@@ -4479,9 +4501,17 @@ fn execute_protocol_op(
             }
             let mkt_key = balance_key(sender, token.as_str());
             let open_mkt = staged_open_order_count(w, &m, &mkt_key)?;
-            if open_mkt >= MAX_OPEN_ORDERS_PER_ACCOUNT_TOKEN {
+            let market_limit = if block_num >= STAKED_ORDER_LIMITS_ACTIVATION_BLOCK {
+                let bk_swap = balance_key(sender, ORDER_LIMIT_STAKE_SYMBOL);
+                let staked = staged_staked(w, &m, sender, ORDER_LIMIT_STAKE_SYMBOL)?;
+                let delegated_in = staged_u128_table(w, &m.delegated_in, DELEGATED_IN, &bk_swap)?;
+                max_open_orders_per_market(staked.saturating_add(delegated_in))
+            } else {
+                MAX_OPEN_ORDERS_PER_ACCOUNT_TOKEN
+            };
+            if open_mkt >= market_limit {
                 return Err(EngineError::Rejected(format!(
-                    "max {MAX_OPEN_ORDERS_PER_ACCOUNT_TOKEN} open orders per account in this market"
+                    "max {market_limit} open orders per account in this market"
                 )));
             }
             let open_global = staged_open_order_count(w, &m, sender)?;

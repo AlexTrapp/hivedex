@@ -53,6 +53,13 @@ pub const STATE_PRUNE_ACTIVATION_BLOCK: u64 = 112_760_000;
 /// must still satisfy `order.min_fill_hive`.
 pub const SECURITY_V5_ACTIVATION_BLOCK: u64 = 112_770_000;
 
+/// STAKED_ORDER_LIMITS consensus upgrade height. Blocks below this replay byte-for-byte under
+/// prior rules (`MAX_OPEN_ORDERS_PER_ACCOUNT_TOKEN = 25`); from this block on, an account's
+/// per-market open sell order limit scales with its effective staked `SWAP` (`staked + delegated_in`,
+/// 8 decimals) according to `ORDER_LIMIT_SWAP_TIERS` (25 / 50 / 100 / 200 / 300), subject to
+/// `MAX_OPEN_ORDERS_GLOBAL_PER_ACCOUNT`.
+pub const STAKED_ORDER_LIMITS_ACTIVATION_BLOCK: u64 = 112_810_000;
+
 /// Blocks a finished order, claim, intent or unstake stays in consensus state: the history
 /// retention window plus one day (~8 days).
 pub const TERMINAL_RECORD_RETENTION_BLOCKS: u64 = HISTORY_RETENTION_BLOCKS + 28_800;
@@ -72,6 +79,7 @@ pub const CONSENSUS_ACTIVATIONS: &[(&str, u64)] = &[
     ("SECURITY_V4", SECURITY_V4_ACTIVATION_BLOCK),
     ("STATE_PRUNE", STATE_PRUNE_ACTIVATION_BLOCK),
     ("SECURITY_V5", SECURITY_V5_ACTIVATION_BLOCK),
+    ("STAKED_ORDER_LIMITS", STAKED_ORDER_LIMITS_ACTIVATION_BLOCK),
 ];
 
 /// Canonical mainnet `(block_num, state_root_hex)` checkpoints verified across independent nodes.
@@ -170,8 +178,35 @@ pub const MIN_ORDER_HIVE_V2_RAW: u128 = 100;
 pub const MIN_ORDER_TTL_BLOCKS: u64 = 60;
 pub const MAX_ORDER_TTL_BLOCKS: u64 = 864_000;
 
-/// Maximum simultaneously open sell orders per `(account, token)` market (fits 10+ ladder tiers cleanly).
+/// Maximum simultaneously open sell orders per `(account, token)` market before
+/// `STAKED_ORDER_LIMITS_ACTIVATION_BLOCK` (and base tier for accounts with `< 100 SWAP` effective stake).
 pub const MAX_OPEN_ORDERS_PER_ACCOUNT_TOKEN: u64 = 25;
+
+/// Protocol stake token used to scale per-market open sell order limits from
+/// `STAKED_ORDER_LIMITS_ACTIVATION_BLOCK` (`SWAP`, 8 decimals = `100_000_000` raw per whole token).
+pub const ORDER_LIMIT_STAKE_SYMBOL: &str = "SWAP";
+pub const ORDER_LIMIT_STAKE_UNIT: u128 = 100_000_000;
+
+/// Ordered `(min_effective_swap_stake_raw, max_open_orders_per_market)` tiers, highest first.
+pub const ORDER_LIMIT_SWAP_TIERS: &[(u128, u64)] = &[
+    (50_000 * ORDER_LIMIT_STAKE_UNIT, 300),
+    (10_000 * ORDER_LIMIT_STAKE_UNIT, 200),
+    (1_000 * ORDER_LIMIT_STAKE_UNIT, 100),
+    (100 * ORDER_LIMIT_STAKE_UNIT, 50),
+    (0, MAX_OPEN_ORDERS_PER_ACCOUNT_TOKEN),
+];
+
+/// Compute the maximum simultaneously open sell orders an account may hold in a single market
+/// from `STAKED_ORDER_LIMITS_ACTIVATION_BLOCK`, given its effective `SWAP` stake
+/// (`staked + delegated_in`, in 8-decimal raw units).
+pub fn max_open_orders_per_market(effective_swap_stake_raw: u128) -> u64 {
+    for &(min_raw, cap) in ORDER_LIMIT_SWAP_TIERS {
+        if effective_swap_stake_raw >= min_raw {
+            return cap;
+        }
+    }
+    MAX_OPEN_ORDERS_PER_ACCOUNT_TOKEN
+}
 
 /// Global safety ceiling on open sell orders per account across all markets combined.
 pub const MAX_OPEN_ORDERS_GLOBAL_PER_ACCOUNT: u64 = 2_000;
