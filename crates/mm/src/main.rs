@@ -53,8 +53,8 @@ use crate::ledger::{
     LimitBidRecord, MmLedger, TokenMarketState, TokenProfitAllocation,
 };
 use crate::strategy::{
-    blend_fair_with_market_candles, build_market_ladder_with_context, fair_step_limit,
-    build_payout_transfer_payloads, compute_hp_adaptive_fair_price_with_vests,
+    blend_fair_with_market_candles, build_market_ladder_with_context, compute_candle_market_anchor,
+    fair_step_limit, build_payout_transfer_payloads, compute_hp_adaptive_fair_price_with_vests,
     compute_twap_buyback_split, compute_twap_slice_hive_raw, limit_bid_unit_price_hive,
     parse_decimal_to_raw, quote_combined_bids, rolling_sell_flow_hive, BidBookMatch, LadderPlan,
     TargetAskRung, STRATEGY_BID_ID_BASE,
@@ -4811,6 +4811,14 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             let locked_in_asks: u128 = my_orders.iter().map(|o| o.sell_available).sum();
             let total_tok_inv = liquid_raw.saturating_add(locked_in_asks);
 
+            let candle_anchor_hive =
+                compute_candle_market_anchor(&hourly_candles, status.synced_block);
+            let market_ask_floor_hive = match (candle_anchor_hive, best_external_ask_hive) {
+                (Some(anchor), Some(ext)) => Some(anchor.min(ext)),
+                (Some(anchor), None) => Some(anchor),
+                _ => None,
+            };
+
             let plan = build_market_ladder_with_context(
                 &eff_cfg,
                 &tok_st,
@@ -4820,6 +4828,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 now,
                 min_ask_hive_raw,
                 best_external_ask_hive,
+                market_ask_floor_hive,
             );
             next_ladders.insert(eff_cfg.symbol.clone(), plan.clone());
 

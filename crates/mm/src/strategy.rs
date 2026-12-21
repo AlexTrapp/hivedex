@@ -104,35 +104,17 @@ pub fn fair_step_limit(last_step_block: u64, synced_block: u64) -> f64 {
     }
 }
 
-/// Manipulation-resistant, recency-weighted market price anchor for thin/nascent tokens.
+/// Compute a manipulation-resistant, recency-weighted market price anchor from recent hourly candles.
 ///
-/// - Requires at least `0.500 HIVE` cumulative volume and `>= 2` trades across recent candles
-///   (cold-start markets with 0 trades remain safely anchored at `current_fair.max(floor_price)`).
+/// - Requires at least `0.500 HIVE` cumulative volume and `>= 2` trades across recent candles.
 /// - Applies a 4-hour exponential time-decay half-life (4,800 Hive blocks) so fresh sustained
 ///   price discovery outweighs 20-hour-old prints while quiet markets keep their relative weights.
 /// - Clamps the time-decayed VWAP to `[0.5x, 1.5x]` of the time-decayed candle median (each hour
 ///   gets at most 1 time-weight regardless of wash volume), blocking single-candle spoof prints.
-/// - Rate-limits each adjustment to `±max_step` (see [`fair_step_limit`]) and enforces both
-///   `floor_price` and a hard solvency ceiling (`remaining_hive_budget / circulating_supply`),
-///   whatever `max_step` is, so wash-trading cannot drain the bot.
-#[allow(clippy::too_many_arguments)]
-pub fn blend_fair_with_market_candles(
-    current_fair: f64,
-    floor_price: f64,
-    candles: &[CandleRecord],
-    ref_block: u64,
-    remaining_hive_budget_raw: u128,
-    circulating_supply_raw: u128,
-    token_precision: u8,
-    max_price_hive: f64,
-    max_step: f64,
-) -> f64 {
+pub fn compute_candle_market_anchor(candles: &[CandleRecord], ref_block: u64) -> Option<f64> {
     const MIN_ANCHOR_VOLUME_HIVE_RAW: u128 = 500; // 0.500 HIVE
     const MIN_ANCHOR_TRADES: u64 = 2;
     const HALF_LIFE_BLOCKS: f64 = 4_800.0; // 4 hours at 3s/block
-
-    let floor = floor_price.max(1e-9);
-    let base = current_fair.max(floor);
 
     let max_candle_block = candles
         .iter()
@@ -164,31 +146,13 @@ pub fn blend_fair_with_market_candles(
         }
     }
 
-    let apply_hard_caps = |mut price: f64| -> f64 {
-        // Hard solvency ceiling: never bid higher than remaining HIVE budget divided by
-        // circulating supply, even during cold start or when `min_price_hive` is higher.
-        if circulating_supply_raw > 0 && remaining_hive_budget_raw > 0 {
-            let tok_scale = 10f64.powi(token_precision as i32);
-            let circ_whole = (circulating_supply_raw as f64) / tok_scale;
-            let rem_hive = (remaining_hive_budget_raw as f64) / 1_000.0;
-            if circ_whole > 0.0 && rem_hive > 0.0 {
-                let solvency_cap = (rem_hive / circ_whole).max(1e-12);
-                price = price.min(solvency_cap);
-            }
-        }
-        if max_price_hive > 0.0 {
-            price = price.min(max_price_hive);
-        }
-        price.max(1e-12)
-    };
-
     if total_vol < MIN_ANCHOR_VOLUME_HIVE_RAW
         || total_trades < MIN_ANCHOR_TRADES
         || total_vol_w <= 0.0
         || total_time_w <= 0.0
         || time_weighted_closes.is_empty()
     {
-        return apply_hard_caps(base);
+        return None;
     }
 
     let vwap = weighted_sum / total_vol_w;
@@ -204,6 +168,44 @@ pub fn blend_fair_with_market_candles(
         }
     }
     let anchor = vwap.clamp(median * 0.5, median * 1.5);
+    (anchor.is_finite() && anchor > 0.0).then_some(anchor)
+}
+
+/// Manipulation-resistant, recency-weighted market price anchor for thin/nascent tokens.
+///
+/// - Uses [`compute_candle_market_anchor`] (cold-start markets with `< 0.500 HIVE` volume or
+///   `< 2` trades remain safely anchored at `current_fair.max(floor_price)`).
+/// - Rate-limits each adjustment to `±max_step` (see [`fair_step_limit`]) and enforces
+///   `floor_price` and any operator-configured `max_price_hive`.
+/// - Does NOT cap `fair_price_hive` to `remaining_hive_budget / total_supply`, because that
+///   forces bots on successful/heavily-staked tokens (market cap > single-bot budget) to
+///   underprice bids and dump asks below market; HIVE exposure is already bounded by
+///   `hive_budget`, `max_single_buy_hive`, `daily_buy_cap_hive`, and the velocity circuit breaker.
+#[allow(clippy::too_many_arguments)]
+pub fn blend_fair_with_market_candles(
+    current_fair: f64,
+    floor_price: f64,
+    candles: &[CandleRecord],
+    ref_block: u64,
+    _remaining_hive_budget_raw: u128,
+    _circulating_supply_raw: u128,
+    _token_precision: u8,
+    max_price_hive: f64,
+    max_step: f64,
+) -> f64 {
+    let floor = floor_price.max(1e-9);
+    let base = current_fair.max(floor);
+
+    let apply_hard_caps = |mut price: f64| -> f64 {
+        if max_price_hive > 0.0 {
+            price = price.min(max_price_hive);
+        }
+        price.max(1e-12)
+    };
+
+    let Some(anchor) = compute_candle_market_anchor(candles, ref_block) else {
+        return apply_hard_caps(base);
+    };
 
     let alpha = if anchor > base { 0.15 } else { 0.08 };
     let blended = base * (1.0 - alpha) + anchor * alpha;
@@ -300,11 +302,13 @@ pub fn build_market_ladder_with_min_ask(
         now_unix,
         min_ask_hive_raw,
         None,
+        None,
     )
 }
 
-/// Build the 10-level Bid & Ask Ladder with an optional external best-ask ceiling so bids never
-/// cross above live asks while preserving Avellaneda-Stoikov positive skew on thin markets.
+/// Build the 10-level Bid & Ask Ladder with an optional external best-ask ceiling (so bids never
+/// cross above live asks) and an optional manipulation-resistant market ask floor (so lagging
+/// `fair_price_hive` never dumps acquired inventory far below live market candles/book).
 #[allow(clippy::too_many_arguments)]
 pub fn build_market_ladder_with_context(
     cfg: &ResolvedMarketConfig,
@@ -315,6 +319,7 @@ pub fn build_market_ladder_with_context(
     now_unix: u64,
     min_ask_hive_raw: u128,
     best_external_ask_hive: Option<f64>,
+    market_ask_floor_hive: Option<f64>,
 ) -> LadderPlan {
     let mut fair = st.fair_price_hive.max(cfg.min_price_hive).max(1e-9);
     if cfg.max_price_hive > 0.0 {
@@ -430,11 +435,16 @@ pub fn build_market_ladder_with_context(
     }
 
     // 4. Build 10-Level Ask Ladder (Red On-Chain Sell Orders)
+    // Protect asks against a lagging `fair_price_hive` by flooring the ask base price at the
+    // manipulation-resistant `market_ask_floor_hive` (candle anchor capped by external best ask).
+    let ask_base_price_hive = market_ask_floor_hive
+        .filter(|p| p.is_finite() && *p > 0.0)
+        .map_or(reservation_price_hive, |fl| reservation_price_hive.max(fl));
     let mut ask_rungs = Vec::new();
     if cfg.post_ask_ladder && active_tokens_raw > 0 && token_budget.is_ok() {
         let mut allocated_tok: u128 = 0;
         for (i, (&off_bps, &w)) in offsets.iter().zip(weights.iter()).enumerate() {
-            let ask_price = reservation_price_hive * (1.0 + (off_bps as f64) / 10_000.0);
+            let ask_price = ask_base_price_hive * (1.0 + (off_bps as f64) / 10_000.0);
             if ask_price <= 0.0 || !ask_price.is_finite() {
                 continue;
             }
@@ -1352,19 +1362,33 @@ mod tests {
         // Must stay clamped to <= 1.5x the multi-hour median (~0.00042 * 1.5 = 0.00063), nowhere near 0.025.
         assert!(fair_spoofed <= 0.00065);
 
-        // Solvency cap protects budget when circulating supply is large (10M supply vs 1000 HIVE => max 0.0001).
-        let p_capped = blend_fair_with_market_candles(
-            0.00005,
-            0.00005,
-            &[mk(0.01, 5_000, 10), mk(0.01, 5_000, 10)],
+        // High-market-cap / heavily-staked tokens (market cap > single-bot budget) are NOT artificially
+        // clamped to `remaining_budget / total_supply`, while explicit `max_price_hive` is still enforced.
+        let p_uncapped = blend_fair_with_market_candles(
+            0.05,
+            0.0002,
+            &[mk(0.15, 5_000, 10), mk(0.15, 5_000, 10)],
             100_000,
-            1_000_000,             // 1,000 HIVE
-            1_000_000_000_000_000, // 10,000,000 tokens
+            250_000,                // 250 HIVE budget (< 24,500 HIVE market cap)
+            16_309_432_192_087,     // 163,094 SWAP supply
             8,
             0.0,
             MAX_FAIR_STEP,
         );
-        assert!(p_capped <= 0.0001 + 1e-12);
+        assert!(p_uncapped > 0.05 && p_uncapped <= 0.05 * (1.0 + MAX_FAIR_STEP) + 1e-12);
+
+        let p_explicit_max = blend_fair_with_market_candles(
+            0.05,
+            0.0002,
+            &[mk(0.15, 5_000, 10), mk(0.15, 5_000, 10)],
+            100_000,
+            250_000,
+            16_309_432_192_087,
+            8,
+            0.04, // explicit operator max_price_hive ceiling
+            MAX_FAIR_STEP,
+        );
+        assert!((p_explicit_max - 0.04).abs() < 1e-12);
 
         // Candles may move the fair price once per FAIR_STEP_MIN_BLOCKS, in either direction.
         assert_eq!(fair_step_limit(0, 100_000), MAX_FAIR_STEP);
@@ -1383,9 +1407,9 @@ mod tests {
             assert_ne!(stepped, 0.0002);
             assert!((stepped / 0.0002 - 1.0).abs() <= MAX_FAIR_STEP + 1e-12);
         }
-        // Between steps the hard caps still apply: the solvency ceiling lowers a held price.
+        // Between steps explicit `max_price_hive` still lowers a held price.
         let held_capped = blend_fair_with_market_candles(
-            0.0002, 0.00005, &rally, 100_000, 1_000_000, 1_000_000_000_000_000, 8, 0.0, 0.0,
+            0.0002, 0.00005, &rally, 100_000, 1_000_000, 1_000_000_000_000_000, 8, 0.0001, 0.0,
         );
         assert!(held_capped <= 0.0001 + 1e-12);
 
@@ -1412,12 +1436,36 @@ mod tests {
             1000,
             100,
             Some(0.00027),
+            None,
         );
         assert!(plan.bid_rungs.len() >= 5);
         let top_bid = (plan.bid_rungs[0].remaining_hive_raw as f64 / 1000.0)
             / (plan.bid_rungs[0].remaining_tokens_raw as f64 / 1e8);
         assert!(top_bid < 0.00027);
         assert!(top_bid > 0.00024);
+
+        // Ask-ladder market floor prevents a lagging fair_price from dumping inventory below market.
+        let lagging = TokenMarketState {
+            fair_price_hive: 0.0235,
+            ..empty_inv.clone()
+        };
+        let protected_asks = build_market_ladder_with_context(
+            &cfg,
+            &lagging,
+            8,
+            500 * 100_000_000, // 500 SWAP inventory
+            &[0.14, 0.142, 0.145],
+            1000,
+            100,
+            Some(0.152),
+            Some(0.12), // candle anchor capped by external best ask
+        );
+        assert!(!protected_asks.ask_rungs.is_empty());
+        assert!(
+            protected_asks.ask_rungs[0].price_hive > 0.12,
+            "ask ladder must respect market_ask_floor_hive, got {}",
+            protected_asks.ask_rungs[0].price_hive
+        );
     }
 
     #[test]
