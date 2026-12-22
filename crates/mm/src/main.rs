@@ -82,6 +82,8 @@ const MAX_HBD_CONVERT_PER_TICK_RAW: u128 = 50_000; // 50.000 HBD max slice per t
 const L2_FEE_SWEEP_INTERVAL_SECS: u64 = 300; // Poll solver quotes for non-SWAP L2 fee tokens at most every 5 min
 const MAX_L2_FEE_SWEEP_HIVE_RAW: u128 = 50_000; // 50.000 HIVE max L2 fee token slice per tick
 const L2_FEE_SWEEP_SLIPPAGE_BPS: u128 = 100; // 1.00% slippage tolerance on solver quote
+/// A sell signed at our own quote is still filled when the ladder bid has slipped by up to this much since.
+const INTENT_PRICE_TOLERANCE_BPS: u128 = 10; // 0.10%
 const L2_FEE_SWEEP_MIN_CANDLE_RATIO: f64 = 0.60; // Reject rogue solver quotes < 60% of 1h candle reference
 const L2_FEE_SWEEP_PROBE_BUDGET_SECS: u64 = 20; // Wall-clock budget for all solver quote probes of one sweep
 const BUYBACK_MIN_VALID_CANDLES: usize = 4; // Matches mm.toml.example: >= 4 valid 1h candles
@@ -850,6 +852,16 @@ async fn compute_best_bid_match(
         max_single,
         eff_spread,
     ))
+}
+
+/// The most HIVE we pay for a sell we now quote at `quoted_hive_raw`. Only pure strategy-ladder bids may slip:
+/// a custom Limit Bid never pays more than its owner's price.
+fn max_payable_hive_raw(quoted_hive_raw: u128, ladder_only: bool) -> u128 {
+    if ladder_only {
+        quoted_hive_raw.saturating_add(quoted_hive_raw.saturating_mul(INTENT_PRICE_TOLERANCE_BPS) / 10_000)
+    } else {
+        quoted_hive_raw
+    }
 }
 
 /// Enforce the same risk caps on `/quote` that `poll_once` enforces before filling an intent.
@@ -4990,7 +5002,8 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             continue;
         }
         let quoted_hive_raw: u128 = matched.quote.hive_out_raw.parse().unwrap_or(0);
-        if quoted_hive_raw < intent.min_hive {
+        let ladder_only = matched.used_strategy_ladder && matched.custom_consumptions.is_empty();
+        if max_payable_hive_raw(quoted_hive_raw, ladder_only) < intent.min_hive {
             warn!(
                 intent_id = intent.intent_id,
                 min_hive = intent.min_hive,
@@ -5683,6 +5696,21 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use hivedex_engine::challenge_response_hash;
+
+    // Ways the price tolerance could go wrong: it still refuses a sell our own quote just missed, pays a sell far
+    // above the bid, pays more than a custom Limit Bid allows, rounds up in the seller's favour, or overflows.
+    #[test]
+    fn price_tolerance_fills_small_slips_only() {
+        // Real sells: #659 and #545 missed by a hair, #604 by 0.66%.
+        assert!(max_payable_hive_raw(13_187, true) >= 13_191);
+        assert!(max_payable_hive_raw(2_353, true) >= 2_354);
+        assert!(max_payable_hive_raw(2_560, true) < 2_577);
+        assert_eq!(max_payable_hive_raw(100_000, true), 100_100);
+        assert_eq!(max_payable_hive_raw(100_000, false), 100_000);
+        assert_eq!(max_payable_hive_raw(999, true), 999);
+        assert_eq!(max_payable_hive_raw(0, true), 0);
+        assert_eq!(max_payable_hive_raw(u128::MAX, true), u128::MAX);
+    }
 
     fn resp(operator: &str, block: u64, response: String) -> ChallengeResp {
         ChallengeResp {
