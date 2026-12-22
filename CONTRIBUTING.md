@@ -111,8 +111,9 @@ HiveDEX V2 is intentionally designed so **no single person, server, or account i
   docker compose up -d
   ```
   using `HIVEDEX_GENESIS_BLOCK=112549930` and any public Hive L1 API node.
-- **Independent Frontends & Bots:** Any third-party or community frontend can build directly against the open HTTP/WebSocket RPC API (or the open-source TypeScript client in [`sdk-ts/`](sdk-ts/)) and point at any independent `hivedexd` node, and anyone can run independent `hivedex-mm` market makers. Operational accounts like `@hive-swap.com` and `@hive-swap-fees` have no special consensus privileges over other tokens, markets, or nodes.
+- **Independent Frontends & Bots:** Any third-party or community frontend can build directly against the open HTTP/WebSocket RPC API (or the open-source TypeScript client in [`sdk-ts/`](sdk-ts/)) and point at any independent `hivedexd` node, and anyone can run independent `hivedex-mm` market makers. `@hive-swap.com` and `@hive-swap-fees` have no control over other accounts' tokens, markets, or nodes, but they are hardcoded as fee recipients: `@hive-swap-fees` receives the 0.25% trade fee and the claim-lock fee (`CLAIM_FEE_ACCOUNT`), and `@hive-swap.com` receives the 50 HIVE token creation fee (`TOKEN_CREATE_FEE_ACCOUNT`).
 - **Community Upgrades:** If the community coordinates a future protocol upgrade under a fork, node operators simply agree on a shared activation block height and publish a tagged release.
+- **If the original operator disappears:** The ledger keeps running, but the buyback bot on `@hive-swap-fees` stops, and with it burns and staker, node, and usage payouts. To restore them, a fork changes the two fee accounts from a future activation height, publishes under its own signing key (`HIVEDEX_REPO` and `HIVEDEX_ALLOWED_SIGNERS` point `deploy/hivedex-update.sh` at it), and runs the buyback bot on the new account. L2 balances carry over; HIVE held in the original Layer-1 accounts cannot be recovered by a fork.
 
 ---
 
