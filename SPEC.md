@@ -108,3 +108,90 @@ This document describes what `crates/protocol` and `crates/engine` implement. If
 | `112,760,000` | `STATE_PRUNE_ACTIVATION_BLOCK` | Finished orders, claims, intents and unstakes are removed from consensus state `230,400` blocks after they were last written, at most `1,000` per block (§4). |
 | `112,770,000` | `SECURITY_V5_ACTIVATION_BLOCK` | `token.distribute_stakers` and HP launch emission carry forward scaled division remainders (`acc_remainder`) so no reward dust is lost on high-stake/high-vest pools; order fills leaving unclaimable dust (`sell_available > 0`, `sell_claimed == 0`, `floor(rem_hive) == 0`) refund the dust to the seller and close the order; partial claims whose price is lowered by `SECURITY_V4` must still satisfy `order.min_fill_hive`. |
 | `112,810,000` | `STAKED_ORDER_LIMITS_ACTIVATION_BLOCK` | Per-market open sell order limit (`order.create`) scales with the seller's effective `SWAP` stake (`staked + delegated_in`, 8 decimals): `0 -> 25`, `100+ -> 50`, `1,000+ -> 100`, `10,000+ -> 200`, `50,000+ -> 300` (global ceiling remains `2,000`). |
+
+## 5. Read API (non-consensus)
+
+`hivedexd` serves a read-only JSON API from `crates/api`. The API itself is not consensus: `state_root` and `checkpoint_root` do not depend on it. Most routes read consensus state (tokens, balances, stakes); event, transaction and candle history is not consensus and can be pruned (§4). The routes are the ones registered in `crates/api/src/lib.rs`. This section covers the token, holder, staker and event routes; the other routes (markets, orders, intents, nodes, solvers, leaderboard, transactions, status, state root, challenge, balances, HP launches and the WebSocket) are not described here yet.
+
+### 5.1 Envelope, errors and pagination
+
+- **Success:** `{ "ok": true, ... }`. The payload keys depend on the route (`tokens`, `token`, `stakers`, `events`, ...).
+- **Error:** `{ "ok": false, "error": { "code": "<CODE>", "message": "<text>" } }`. A missing token is HTTP `404` with `code: "NOT_FOUND"`.
+- **Amounts** are raw unsigned base-unit strings (§2), never numbers.
+- **Page size.** A `limit` outside the range is clamped, not rejected, so asking for more than the maximum returns the maximum.
+
+| Route | `limit` default | `limit` range | Paging |
+| --- | --- | --- | --- |
+| `GET /v1/tokens` | `200` | `1..=200` | `offset` |
+| `GET /v1/tokens/{symbol}/holders` | `100` | `1..=500` | `offset` |
+| `GET /v1/stakers/{symbol}` | `200` | `1..=500` | `offset`, capped at `10_000` |
+| `GET /v1/events` | `50` | `1..=200` | `before_event_id` cursor |
+
+For the token, holder and staker lists, a client that wants every row pages until a page comes back shorter than the `limit` it sent. Events are the exception (see 5.3).
+
+### 5.2 Tokens
+
+`GET /v1/tokens/{symbol}` returns `{ "ok": true, "token": { ... } }`; `symbol` is case-insensitive. Fields a client commonly needs:
+
+- `issuer`: the account that can mint and hand over the role. After `token.transfer_issuer` to the account `null` (written `@null` in §3.1) it is the string `"null"`, and `mintable` is `false`.
+- `stake_rewards.total_owned_stake`: the sum of every account's *owned* staked balance, as a raw string. It does not include delegated-in weight, so it equals the sum of `staked` over `GET /v1/stakers/{symbol}` (not `effective_stake`).
+- `hp_launch.emission_curve`: `flat`, `decay` or `halving` (§3.2). Present only for HP-launch tokens.
+
+### 5.3 Events
+
+`GET /v1/events` lists indexed events, **newest first**.
+
+| Query | Meaning |
+| --- | --- |
+| `kind` | An event kind, matched as a **prefix**: `token.issued` also returns `token.issued_many`. Case-insensitive. |
+| `token` | A token symbol, matched against `details.token` or, if absent, `details.symbol`. Case-insensitive. |
+| `account` | Matches the event's `actor`, case-insensitively. |
+| `to` | Matches `details.to`, or any recipient of a `recipients` batch. |
+| `tx_id` | An exact Hive transaction id. |
+| `block` | One block's events, **oldest first** (the only ascending query). Cursor and `limit` still apply. |
+| `before_event_id` | Return only events with a smaller `event_id`. Pass the smallest `event_id` of the previous page to get the next one. |
+| `limit` | See §5.1. |
+
+Each event is `{ "event_id", "block_num", "tx_id", "op_index", "kind", "actor", "details" }`. `event_id` increases with time and is unique. A query reads at most `10_000` index entries, so with some filter mixes a page can come back short, or empty, while older matches exist. `token` together with `kind` (and `account` together with `kind`) use a combined index, so every entry read is a match and a short page really is the last one. Events are **not consensus** and are pruned by default (`HIVEDEX_HISTORY_DAYS`, §4): a node that is not in Full Archive Mode cannot answer "who created this token" for an old token, so a client should treat a missing `token.created` as "unknown", not as "no history".
+
+**Issuer history** is `token.created` (its `actor` is the creator) followed by every `token.issuer_transferred` for the symbol (its `actor` is the outgoing issuer, `details.new_issuer` the incoming one). One block can hold both: order them by `event_id`, not by `block_num`.
+
+### 5.4 Event kinds
+
+The kinds below are emitted by `crates/engine/src/executor.rs`. `actor` is who the event is about; `details` lists the top-level fields.
+
+| `kind` | `actor` | `details` fields |
+| --- | --- | --- |
+| `claim.expired` | `system` (expiry hook) | `claim_id`, `order_id` |
+| `hp_launch.delegation_updated` | the delegator | `symbol`, `delegatee`, `vesting_shares` |
+| `intent.cancelled` | the op sender | `intent_id`, `refunded` |
+| `intent.created` | the op sender | `intent_id`, `token`, `sell_amount`, `min_hive`, `solver` |
+| `intent.expired` | the seller | `intent_id`, `token`, `refunded` |
+| `intent.filled` | the solver | `intent_id`, `seller`, `token`, `token_amount`, `hive_amount`, `protocol_fee`, `partner_fee`, `partner_fee_to`, `referrer_fee` |
+| `order.cancelled` | the op sender | `order_id`, `refunded` |
+| `order.claimed` | the L1 transfer sender | `claim_id`, `order_id`, `token`, `token_amount`, `expected_hive`, `expires_block` |
+| `order.created` | the op sender | `order_id`, `token`, `sell_amount`, `want_hive` |
+| `order.expired` | the seller | `order_id`, `refunded` |
+| `token.burned` | the op sender | `symbol`, `amount`, `memo` |
+| `token.created` | the op sender | `symbol`, `precision`, `max_supply`, `initial_supply`, `unstake_cooldown_blocks`, `hp_launch` |
+| `token.delegated` | the op sender | `symbol`, `to`, `amount` |
+| `token.issued` | the op sender | `symbol`, `to`, `amount`, `memo` |
+| `token.issued_many` | the op sender | `symbol`, `total_amount`, `count`, `recipients`, `memo` |
+| `token.issuer_transferred` | the op sender | `symbol`, `new_issuer` |
+| `token.launch_claimed` | the op sender | `symbol`, `amount`, `staked` |
+| `token.meta_updated` | the op sender | `symbol` |
+| `token.mint_renounced` | the op sender | `symbol` |
+| `token.reserved` | the L1 transfer sender | `symbol`, `paid_hive`, `expires_block` |
+| `token.stake_rewards_claimed` | the op sender | `symbol`, `amount` |
+| `token.staked` | the op sender | `symbol`, `to`, `amount` |
+| `token.staked_many` | the op sender | `symbol`, `total_amount`, `count`, `recipients`, `memo` |
+| `token.stakers_distributed` | the op sender | `symbol`, `amount`, `memo` |
+| `token.transferred` | the op sender | `symbol`, `to`, `amount`, `memo` |
+| `token.transferred_many` | the op sender | `symbol`, `total_amount`, `count`, `recipients`, `memo` |
+| `token.undelegate_completed` | the account whose unstake matured | `unstake_id`, `symbol`, `amount` |
+| `token.undelegate_started` | the op sender | `unstake_id`, `symbol`, `from`, `amount`, `unlock_block` |
+| `token.unstake_cancelled` | the op sender | `unstake_id`, `symbol`, `amount` |
+| `token.unstake_completed` | the account whose unstake matured | `unstake_id`, `symbol`, `amount` |
+| `token.unstake_started` | the op sender | `unstake_id`, `symbol`, `amount`, `unlock_block` |
+
+The kinds `order.filled`, `fill.unmatched`, `node.announced`, `node.heartbeat`, `node.removed`, `solver.announced`, `solver.removed`, `l1.swap` and `l1.limit_order` are also emitted; their `details` are not listed here.
