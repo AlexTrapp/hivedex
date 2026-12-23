@@ -219,6 +219,8 @@ services:
         max-file: "3"
 
   # Dedicated Frontend/Partner Fee Sweeper & HIVE Forwarder (e.g. `@crypt0gnome-fees` -> HIVE -> `@crypt0gnome`).
+  # FEE_SWEEPER_FORWARD_TO also takes a Lightning address (`user@domain`), paid in BTC through v4v.app for a fee
+  # of about 3.1% + 50 sats per payout: raise FEE_SWEEPER_MIN_FORWARD_HIVE to 100 or so to keep that small.
   # Start with: docker compose --profile mm --profile buyback --profile fee-sweeper up -d
   fee-sweeper:
     build: .

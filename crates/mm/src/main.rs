@@ -1,6 +1,7 @@
 mod config;
 mod hive_tx;
 mod ledger;
+mod lightning;
 mod strategy;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -292,6 +293,7 @@ struct Args {
 
     /// Optional Hive account to forward swept native L1 HIVE fees to (e.g. `crypt0gnome`).
     /// Setting this enables Fee-Sweeper mode (auto-sweeps L1 HBD & liquid L2 tokens -> HIVE -> recipient).
+    /// A Lightning address (`user@domain`) is paid in BTC through v4v.app, which charges a fee per payout.
     #[arg(long, env = "MM_FEE_SWEEP_FORWARD_TO", default_value = "")]
     fee_sweep_forward_to: String,
 
@@ -3185,7 +3187,8 @@ fn compute_forwardable_hive_raw(
 /// 1. Converts accumulated L1 HBD fees (`>= 1.000 HBD`) to native HIVE on the Hive Internal Market.
 /// 2. Sweeps liquid L2 fee tokens (leaving tokens without an active `>= 0.100 HIVE` solver bid untouched)
 ///    to native HIVE via best live solver quotes.
-/// 3. Forwards accumulated liquid HIVE (`>= min_forward_hive_raw` above `reserve_hive_raw`) to `fs.forward_to`.
+/// 3. Forwards accumulated liquid HIVE (`>= min_forward_hive_raw` above `reserve_hive_raw`) to `fs.forward_to`,
+///    or through v4v.app when that is a Lightning address.
 async fn run_fee_sweeper_tick(
     st: &Arc<SharedState>,
     fs: &FeeSweeperConfig,
@@ -3219,6 +3222,18 @@ async fn run_fee_sweeper_tick(
     };
     *st.last_hive_forward_unix.write().await = now;
 
+    let (to, amount_raw, memo) = if fs.forward_to.contains('@') {
+        let Some(p) = lightning::prepare_payout(&st.rpc_client, &fs.forward_to, amount_raw).await? else {
+            info!(to = %fs.forward_to, "swept fee HIVE is below the smallest Lightning payout");
+            return Ok(());
+        };
+        info!(to = %fs.forward_to, sats = p.sats, "got a Lightning invoice for swept fee HIVE");
+        (lightning::V4V_ACCOUNT.to_string(), p.transfer_hive_raw, p.invoice)
+    } else {
+        let memo = format!("HiveSwap frontend fees auto-sweep from @{}", st.account);
+        (fs.forward_to.clone(), amount_raw, memo)
+    };
+
     if st.dry_run {
         info!(
             to = %fs.forward_to,
@@ -3230,9 +3245,9 @@ async fn run_fee_sweeper_tick(
     if let Some(key) = st.active_key.as_ref() {
         let op = HiveOperation::Transfer {
             from: st.account.clone(),
-            to: fs.forward_to.clone(),
+            to,
             amount_hive_raw: amount_raw,
-            memo: format!("HiveSwap frontend fees auto-sweep from @{}", st.account),
+            memo,
         };
         match st.hive.broadcast_ops(&[op], key).await {
             Ok(tx_id) => {
@@ -5441,10 +5456,17 @@ async fn main() -> Result<()> {
     };
 
     let fee_sweeper = if !args.fee_sweep_forward_to.trim().is_empty() {
-        let forward_to = AccountName::parse(args.fee_sweep_forward_to.trim().trim_start_matches('@'))
-            .map_err(|e| anyhow::anyhow!("invalid MM_FEE_SWEEP_FORWARD_TO: {e}"))?
-            .as_str()
-            .to_string();
+        let raw_to = args.fee_sweep_forward_to.trim().trim_start_matches('@');
+        let forward_to = if raw_to.contains('@') {
+            let address = raw_to.to_ascii_lowercase();
+            lightning::lnurlp_url(&address).context("invalid MM_FEE_SWEEP_FORWARD_TO")?;
+            address
+        } else {
+            AccountName::parse(raw_to)
+                .map_err(|e| anyhow::anyhow!("invalid MM_FEE_SWEEP_FORWARD_TO: {e}"))?
+                .as_str()
+                .to_string()
+        };
         if forward_to == account {
             bail!("MM_FEE_SWEEP_FORWARD_TO cannot equal MM_ACCOUNT ({account})");
         }
