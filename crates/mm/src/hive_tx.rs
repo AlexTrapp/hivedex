@@ -2,21 +2,18 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::Client;
-use ripemd::Ripemd160;
-use secp256k1::{
-    ecdsa::{RecoverableSignature, RecoveryId},
-    Message, PublicKey, Secp256k1, SecretKey,
-};
-use serde::{Deserialize, Serialize};
+use hive_xylem::errors::BroadcastError;
+use hive_xylem::operations::{LimitOrderCreate, Operation};
+use hive_xylem::types::HiveTime;
+use hive_xylem::Transaction;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
-/// Hive Mainnet Chain ID (32 bytes):
-/// `beeab0de00000000000000000000000000000000000000000000000000000000`
-pub const HIVE_MAINNET_CHAIN_ID: [u8; 32] = [
-    0xbe, 0xea, 0xb0, 0xde, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
+/// Hive Mainnet Chain ID as hex (32 bytes), as `hive-xylem` expects it.
+pub const HIVE_MAINNET_CHAIN_ID_HEX: &str =
+    "beeab0de00000000000000000000000000000000000000000000000000000000";
 
 /// Supported Hive Layer-1 operations signed by `hivedex-mm`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,56 +47,30 @@ pub enum HiveOperation {
 }
 
 /// Decoded Hive WIF Active (or Posting) private key.
+///
+/// Keeps the validated WIF so `hive-xylem` can sign with it. Deliberately not `Debug`.
 #[derive(Clone)]
 pub struct HivePrivateKey {
-    secret: SecretKey,
+    wif: String,
 }
 
 impl HivePrivateKey {
-    /// Decode a standard Base58Check WIF private key (version byte `0x80`).
+    /// Decode a standard Base58Check WIF private key (version byte `0x80`) and check that it is
+    /// a valid secp256k1 secret.
     pub fn from_wif(wif: &str) -> Result<Self> {
-        let decoded = bs58::decode(wif.trim())
-            .into_vec()
-            .context("invalid base58 WIF private key")?;
-        if decoded.len() != 37 && decoded.len() != 38 {
-            bail!(
-                "invalid WIF key length: expected 37 or 38 bytes, got {}",
-                decoded.len()
-            );
-        }
-        let split = decoded.len() - 4;
-        let (payload, checksum) = decoded.split_at(split);
-        let h1 = Sha256::digest(payload);
-        let h2 = Sha256::digest(h1);
-        if &h2[..4] != checksum {
-            bail!("invalid WIF checksum");
-        }
-        if payload[0] != 0x80 {
-            bail!("unexpected WIF version byte: 0x{:02x}", payload[0]);
-        }
-        let secret = SecretKey::from_slice(&payload[1..33]).context("invalid secp256k1 key")?;
-        Ok(Self { secret })
+        let wif = wif.trim();
+        hive_xylem::wif_to_public_key(wif).map_err(|e| anyhow!("invalid WIF private key: {e}"))?;
+        Ok(Self { wif: wif.to_string() })
     }
 
-    pub fn secret_key(&self) -> &SecretKey {
-        &self.secret
+    fn wif(&self) -> &str {
+        &self.wif
     }
 
     #[cfg(test)]
     pub fn hive_public_key(&self) -> String {
-        let secp = Secp256k1::new();
-        pubkey_to_hive_stm(&self.secret.public_key(&secp))
+        hive_xylem::wif_to_public_key(&self.wif).expect("validated at construction")
     }
-}
-
-/// Encode a compressed secp256k1 public key (33 bytes) into Hive's `STM...` Base58+RIPEMD160 format.
-pub fn pubkey_to_hive_stm(pk: &PublicKey) -> String {
-    let bytes = pk.serialize();
-    let checksum = Ripemd160::digest(bytes);
-    let mut full = Vec::with_capacity(37);
-    full.extend_from_slice(&bytes);
-    full.extend_from_slice(&checksum[..4]);
-    format!("STM{}", bs58::encode(full).into_string())
 }
 
 /// Recover the Hive `STM...` public key that signed `message` via Hive Keychain `requestSignBuffer`.
@@ -113,40 +84,20 @@ pub fn recover_hive_buffer_signer(message: &str, signature_hex: &str) -> Result<
     if !(27..=34).contains(&header) {
         bail!("invalid Hive signature recovery header: {header}");
     }
-    let rec_id_i32 = ((header - 27) & 3) as i32;
-    let rec_id = RecoveryId::from_i32(rec_id_i32).context("invalid recovery id")?;
-    let rec_sig = RecoverableSignature::from_compact(&raw[1..65], rec_id)
-        .context("invalid compact secp256k1 signature")?;
-
-    let digest: [u8; 32] = Sha256::digest(message.as_bytes()).into();
-    let secp = Secp256k1::new();
-    let pk = secp
-        .recover_ecdsa(&Message::from_digest(digest), &rec_sig)
-        .context("failed to recover public key from signature")?;
-    Ok(pubkey_to_hive_stm(&pk))
+    let digest = Sha256::digest(message.as_bytes());
+    hive_xylem::recover_key_from_signature(signature_hex.trim(), &digest)
+        .map_err(|e| anyhow!("failed to recover public key from signature: {e}"))
 }
 
 /// Sign an arbitrary UTF-8 buffer identically to Hive Keychain `requestSignBuffer` (for tests/CLI).
+/// With an empty chain id, `sign_transaction_bytes` hashes exactly `SHA256(message)`.
 #[cfg(test)]
 pub fn sign_hive_buffer(message: &str, key: &HivePrivateKey) -> Result<String> {
-    let digest: [u8; 32] = Sha256::digest(message.as_bytes()).into();
-    let secp = Secp256k1::new();
-    let msg = Message::from_digest(digest);
-    for counter in 0u32..10_000 {
-        let mut nd = Sha256::new();
-        nd.update(digest);
-        nd.update(counter.to_le_bytes());
-        let nonce_data: [u8; 32] = nd.finalize().into();
-        let rec_sig = secp.sign_ecdsa_recoverable_with_noncedata(&msg, key.secret_key(), &nonce_data);
-        let (rec_id, compact) = rec_sig.serialize_compact();
-        let mut sig65 = [0u8; 65];
-        sig65[0] = 31u8 + (rec_id.to_i32() as u8);
-        sig65[1..65].copy_from_slice(&compact);
-        if is_canonical_hive_signature(&sig65) {
-            return Ok(hex::encode(sig65));
-        }
-    }
-    bail!("failed to produce canonical buffer signature")
+    Ok(hive_xylem::sign_transaction_bytes(
+        message.as_bytes(),
+        key.wif(),
+        "",
+    )?)
 }
 
 /// Format raw milli-HIVE (`u128`) as `"X.YYY HIVE"`.
@@ -163,211 +114,74 @@ pub fn format_hbd_l1(raw: u128) -> String {
     format!("{whole}.{frac:03} HBD")
 }
 
-/// Unsigned LEB128 varint encoding used by Graphene / Hive FC serialization.
-fn write_varint(out: &mut Vec<u8>, mut v: u64) {
-    loop {
-        let mut byte = (v & 0x7f) as u8;
-        v >>= 7;
-        if v != 0 {
-            byte |= 0x80;
+impl HiveOperation {
+    /// The matching `hive-xylem` operation. Amounts keep their exact raw integer value.
+    pub fn to_xylem(&self) -> Result<Box<dyn Operation>> {
+        fn amount(raw: u128, is_hbd: bool) -> Result<String> {
+            i64::try_from(raw).context("L1 amount overflows i64")?;
+            Ok(if is_hbd { format_hbd_l1(raw) } else { format_hive_l1(raw) })
         }
-        out.push(byte);
-        if v == 0 {
-            break;
-        }
+        Ok(match self {
+            HiveOperation::Transfer {
+                from,
+                to,
+                amount_hive_raw,
+                memo,
+            } => Box::new(hive_xylem::operations::Transfer {
+                from: from.clone(),
+                to: to.clone(),
+                amount: amount(*amount_hive_raw, false)?,
+                memo: memo.clone(),
+            }),
+            HiveOperation::CustomJson {
+                required_auths,
+                required_posting_auths,
+                id,
+                json,
+            } => Box::new(hive_xylem::operations::CustomJson {
+                id: id.clone(),
+                json: json.clone(),
+                required_auths: required_auths.clone(),
+                required_posting_auths: required_posting_auths.clone(),
+            }),
+            HiveOperation::LimitOrderCreate {
+                owner,
+                orderid,
+                amount_to_sell_raw,
+                sell_is_hbd,
+                min_to_receive_raw,
+                receive_is_hbd,
+                fill_or_kill,
+                expiration_unix,
+            } => Box::new(LimitOrderCreate {
+                owner: owner.clone(),
+                orderid: *orderid,
+                amount_to_sell: amount(*amount_to_sell_raw, *sell_is_hbd)?,
+                min_to_receive: amount(*min_to_receive_raw, *receive_is_hbd)?,
+                fill_or_kill: *fill_or_kill,
+                expiration: HiveTime::from_unix_timestamp(i64::from(*expiration_unix))?,
+            }),
+        })
     }
 }
 
-fn write_string(out: &mut Vec<u8>, s: &str) {
-    write_varint(out, s.len() as u64);
-    out.extend_from_slice(s.as_bytes());
-}
-
-fn write_string_vec(out: &mut Vec<u8>, list: &[String]) {
-    write_varint(out, list.len() as u64);
-    for s in list {
-        write_string(out, s);
-    }
-}
-
-/// Serialize a legacy Hive Asset (`i64 amount` LE + `u8 precision` + 7-byte NUL-padded legacy symbol).
-/// Note: Hive condenser legacy FC binary encoding ALWAYS uses `STEEM\0\0` for HIVE and `SBD\0\0\0\0` for HBD
-/// (verified byte-for-byte against `condenser_api.get_transaction_hex` on Hive mainnet).
-fn write_l1_asset(out: &mut Vec<u8>, amount_raw: u128, is_hbd: bool) -> Result<()> {
-    let amt_i64 = i64::try_from(amount_raw).context("L1 amount overflows i64")?;
-    out.extend_from_slice(&amt_i64.to_le_bytes());
-    out.push(3u8);
-    if is_hbd {
-        out.extend_from_slice(b"SBD\0\0\0\0");
-    } else {
-        out.extend_from_slice(b"STEEM\0\0");
-    }
-    Ok(())
-}
-
-/// Serialize a single Hive operation to Graphene FC binary bytes.
-pub fn serialize_operation(out: &mut Vec<u8>, op: &HiveOperation) -> Result<()> {
-    match op {
-        HiveOperation::Transfer {
-            from,
-            to,
-            amount_hive_raw,
-            memo,
-        } => {
-            write_varint(out, 2); // transfer op id = 2
-            write_string(out, from);
-            write_string(out, to);
-            write_l1_asset(out, *amount_hive_raw, false)?;
-            write_string(out, memo);
-        }
-        HiveOperation::CustomJson {
-            required_auths,
-            required_posting_auths,
-            id,
-            json,
-        } => {
-            write_varint(out, 18); // custom_json op id = 18
-            write_string_vec(out, required_auths);
-            write_string_vec(out, required_posting_auths);
-            write_string(out, id);
-            write_string(out, json);
-        }
-        HiveOperation::LimitOrderCreate {
-            owner,
-            orderid,
-            amount_to_sell_raw,
-            sell_is_hbd,
-            min_to_receive_raw,
-            receive_is_hbd,
-            fill_or_kill,
-            expiration_unix,
-        } => {
-            write_varint(out, 5); // limit_order_create op id = 5
-            write_string(out, owner);
-            out.extend_from_slice(&orderid.to_le_bytes());
-            write_l1_asset(out, *amount_to_sell_raw, *sell_is_hbd)?;
-            write_l1_asset(out, *min_to_receive_raw, *receive_is_hbd)?;
-            out.push(if *fill_or_kill { 1u8 } else { 0u8 });
-            out.extend_from_slice(&expiration_unix.to_le_bytes());
-        }
-    }
-    Ok(())
-}
-
-/// Convert a `HiveOperation` into Hive condenser JSON tuple format: `["op_name", { ... }]`.
-pub fn operation_to_json(op: &HiveOperation) -> Value {
-    match op {
-        HiveOperation::Transfer {
-            from,
-            to,
-            amount_hive_raw,
-            memo,
-        } => json!([
-            "transfer",
-            {
-                "from": from,
-                "to": to,
-                "amount": format_hive_l1(*amount_hive_raw),
-                "memo": memo,
-            }
-        ]),
-        HiveOperation::CustomJson {
-            required_auths,
-            required_posting_auths,
-            id,
-            json: payload,
-        } => json!([
-            "custom_json",
-            {
-                "required_auths": required_auths,
-                "required_posting_auths": required_posting_auths,
-                "id": id,
-                "json": payload,
-            }
-        ]),
-        HiveOperation::LimitOrderCreate {
-            owner,
-            orderid,
-            amount_to_sell_raw,
-            sell_is_hbd,
-            min_to_receive_raw,
-            receive_is_hbd,
-            fill_or_kill,
-            expiration_unix,
-        } => json!([
-            "limit_order_create",
-            {
-                "owner": owner,
-                "orderid": orderid,
-                "amount_to_sell": if *sell_is_hbd { format_hbd_l1(*amount_to_sell_raw) } else { format_hive_l1(*amount_to_sell_raw) },
-                "min_to_receive": if *receive_is_hbd { format_hbd_l1(*min_to_receive_raw) } else { format_hive_l1(*min_to_receive_raw) },
-                "fill_or_kill": fill_or_kill,
-                "expiration": format_hive_utc_time(*expiration_unix as u64),
-            }
-        ]),
-    }
-}
-
-/// Binary serialization of a Hive transaction body (excluding signatures).
+/// Binary serialization of a Hive transaction body (excluding signatures), via `hive-xylem`.
+#[cfg(test)]
 pub fn serialize_transaction(
     ref_block_num: u16,
     ref_block_prefix: u32,
     expiration_unix: u32,
     operations: &[HiveOperation],
 ) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(128);
-    out.extend_from_slice(&ref_block_num.to_le_bytes());
-    out.extend_from_slice(&ref_block_prefix.to_le_bytes());
-    out.extend_from_slice(&expiration_unix.to_le_bytes());
-    write_varint(&mut out, operations.len() as u64);
+    let mut tx = Transaction::new(
+        ref_block_num,
+        ref_block_prefix,
+        HiveTime::from_unix_timestamp(i64::from(expiration_unix))?,
+    );
     for op in operations {
-        serialize_operation(&mut out, op)?;
+        tx.append_op(op.to_xylem()?);
     }
-    write_varint(&mut out, 0); // extensions = []
-    Ok(out)
-}
-
-/// Graphene/Hive canonical signature rule (enforced by all Hive witness nodes since HF20).
-pub fn is_canonical_hive_signature(sig: &[u8; 65]) -> bool {
-    (sig[1] & 0x80) == 0
-        && !(sig[1] == 0 && (sig[2] & 0x80) == 0)
-        && (sig[33] & 0x80) == 0
-        && !(sig[33] == 0 && (sig[34] & 0x80) == 0)
-}
-
-/// Sign `SHA256(chain_id || tx_bytes)` with canonical secp256k1 recovery loop.
-pub fn sign_tx_bytes(
-    tx_bytes: &[u8],
-    chain_id: &[u8; 32],
-    key: &HivePrivateKey,
-) -> Result<[u8; 65]> {
-    let mut hasher = Sha256::new();
-    hasher.update(chain_id);
-    hasher.update(tx_bytes);
-    let digest: [u8; 32] = hasher.finalize().into();
-
-    let secp = Secp256k1::new();
-    let msg = Message::from_digest(digest);
-
-    for counter in 0u32..10_000 {
-        let mut nd = Sha256::new();
-        nd.update(digest);
-        nd.update(counter.to_le_bytes());
-        let nonce_data: [u8; 32] = nd.finalize().into();
-
-        let rec_sig: RecoverableSignature =
-            secp.sign_ecdsa_recoverable_with_noncedata(&msg, key.secret_key(), &nonce_data);
-        let (rec_id, compact) = rec_sig.serialize_compact();
-
-        let mut sig65 = [0u8; 65];
-        sig65[0] = 31u8 + (rec_id.to_i32() as u8); // 27 + 4 (compressed) + recovery_id
-        sig65[1..65].copy_from_slice(&compact);
-
-        if is_canonical_hive_signature(&sig65) {
-            return Ok(sig65);
-        }
-    }
-    bail!("failed to find canonical Hive signature within 10000 attempts")
+    Ok(tx.to_bytes()?)
 }
 
 /// Parse `"YYYY-MM-DDTHH:MM:SS"` (Hive UTC timestamp format) to Unix seconds.
@@ -394,6 +208,7 @@ pub fn parse_hive_utc_time(s: &str) -> Result<u64> {
 }
 
 /// Format Unix seconds as `"YYYY-MM-DDTHH:MM:SS"` (Hive UTC timestamp format, no `Z`).
+#[cfg(test)]
 pub fn format_hive_utc_time(unix_secs: u64) -> String {
     let days = (unix_secs / 86_400) as i64;
     let rem = unix_secs % 86_400;
@@ -476,16 +291,6 @@ impl DynamicGlobalProperties {
             None
         }
     }
-}
-
-#[derive(Debug, Serialize)]
-pub struct SignedHiveTransaction {
-    pub ref_block_num: u16,
-    pub ref_block_prefix: u32,
-    pub expiration: String,
-    pub operations: Vec<Value>,
-    pub extensions: Vec<Value>,
-    pub signatures: Vec<String>,
 }
 
 /// `broadcast_ops` error returned after the signed transaction was sent to at least one node without a
@@ -692,12 +497,6 @@ fn agreed_median_feed(feeds: &[Value]) -> Result<f64> {
     Ok(lowest)
 }
 
-/// Whether a `broadcast_transaction_synchronous` result reports this exact transaction as included.
-fn broadcast_result_confirms(result: &Value, local_tx_id: &str) -> bool {
-    result.get("id").and_then(|v| v.as_str()) == Some(local_tx_id)
-        && result.get("expired").and_then(|v| v.as_bool()) != Some(true)
-}
-
 /// Transaction id of a transfer `account -> to` carrying one of `memos` in account-history entries.
 fn sent_transfer_in_history(
     entries: &[(u64, Value)],
@@ -865,6 +664,8 @@ fn keep_confirmed_transfers(
 #[derive(Clone)]
 pub struct HiveBroadcaster {
     client: Client,
+    /// Signs-and-broadcast path (`hive-xylem`), same nodes and limits as `client`.
+    xylem: Arc<hive_xylem::Client>,
     nodes: Vec<String>,
 }
 
@@ -896,8 +697,15 @@ impl HiveBroadcaster {
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("hivedex-mm/0.1")
             .build()?;
+        let xylem = hive_xylem::Client::builder(deduped.clone())
+            .timeout(Duration::from_secs(12))
+            .user_agent("hivedex-mm/0.1")
+            .max_response_bytes(MAX_HIVE_RPC_RESP_BYTES)
+            .require_https(true)
+            .build()?;
         Ok(Self {
             client,
+            xylem: Arc::new(xylem),
             nodes: deduped,
         })
     }
@@ -1321,88 +1129,30 @@ impl HiveBroadcaster {
         let head_unix = parse_hive_utc_time(&dgp.time)?;
         let expiration_unix =
             u32::try_from(head_unix + TX_EXPIRATION_SECS).context("expiration overflows u32")?;
-        let expiration_str = format_hive_utc_time(expiration_unix as u64);
-
-        let tx_bytes =
-            serialize_transaction(ref_block_num, ref_block_prefix, expiration_unix, operations)?;
-        let sig65 = sign_tx_bytes(&tx_bytes, &HIVE_MAINNET_CHAIN_ID, key)?;
-
-        let signed = SignedHiveTransaction {
+        let mut tx = Transaction::new(
             ref_block_num,
             ref_block_prefix,
-            expiration: expiration_str,
-            operations: operations.iter().map(operation_to_json).collect(),
-            extensions: vec![],
-            signatures: vec![hex::encode(sig65)],
-        };
+            HiveTime::from_unix_timestamp(i64::from(expiration_unix))?,
+        );
+        for op in operations {
+            tx.append_op(op.to_xylem()?);
+        }
+        tx.sign(key.wif(), HIVE_MAINNET_CHAIN_ID_HEX)?;
 
-        // Hive tx id = first 20 bytes of SHA256(unsigned tx bytes).
-        let local_tx_id = hex::encode(&Sha256::digest(&tx_bytes)[..20]);
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "condenser_api.broadcast_transaction_synchronous",
-            "params": [signed],
-        });
-        let mut last_err = String::from("no Hive RPC nodes available");
-        for (i, node) in self.nodes.iter().enumerate() {
-            match self.client.post(node).json(&payload).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    match read_bounded_rpc_json::<RpcEnvelope<Value>>(
-                        resp,
-                        MAX_HIVE_RPC_RESP_BYTES,
-                        node,
-                    )
-                    .await
-                    {
-                        Ok(env) => {
-                            if let Some(err) = env.error {
-                                // Only trust "duplicate transaction" after at least one earlier
-                                // node was already handed the signed transaction (i > 0), so a
-                                // malicious first node cannot silently drop an unsent payment.
-                                if i > 0
-                                    && err
-                                        .to_string()
-                                        .to_ascii_lowercase()
-                                        .contains("duplicate transaction")
-                                {
-                                    return Ok(local_tx_id);
-                                }
-                                last_err = format!("{node} RPC error: {err}");
-                            } else if env
-                                .result
-                                .is_some_and(|r| broadcast_result_confirms(&r, &local_tx_id))
-                            {
-                                // Hand the same signed bytes to a second node; a repeat is rejected as a duplicate.
-                                if self.nodes.len() > 1 {
-                                    let next = self.nodes[(i + 1) % self.nodes.len()].clone();
-                                    let (client, payload) = (self.client.clone(), payload.clone());
-                                    tokio::spawn(async move {
-                                        let _ = client.post(next).json(&payload).send().await;
-                                    });
-                                }
-                                return Ok(local_tx_id);
-                            } else {
-                                last_err = format!("{node}: result does not confirm tx {local_tx_id}");
-                            }
-                        }
-                        Err(e) => last_err = format!("{e}"),
-                    }
-                }
-                Ok(resp) => last_err = format!("{node}: HTTP {}", resp.status()),
-                Err(e) => last_err = format!("{node}: request error: {e}"),
+        // Everything from here on may have left this process: any failure is "outcome unknown".
+        match self.xylem.broadcast_transaction_synchronous(&tx).await {
+            Ok(receipt) => Ok(receipt.tx_id),
+            Err(BroadcastError::OutcomeUnknown(msg)) => Err(BroadcastOutcomeUnknown(msg).into()),
+            Err(BroadcastError::NotSent(e)) => {
+                Err(anyhow!(e).context("transaction was not sent to any Hive node"))
             }
         }
-        // The signed bytes left this process and stay valid until their expiration, whatever each
-        // node answered.
-        Err(BroadcastOutcomeUnknown(last_err).into())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use secp256k1::ecdsa::RecoveryId;
 
     fn make_test_wif(raw_key: [u8; 32]) -> String {
         let mut payload = Vec::with_capacity(33);
@@ -1420,13 +1170,18 @@ mod tests {
         let raw = [0x11u8; 32];
         let wif = make_test_wif(raw);
         let key = HivePrivateKey::from_wif(&wif).expect("valid WIF");
-        assert_eq!(key.secret_key().secret_bytes(), raw);
+        assert!(key.hive_public_key().starts_with("STM"));
+        // Surrounding whitespace is tolerated and gives the same key.
+        let padded = HivePrivateKey::from_wif(&format!("  {wif}\n")).unwrap();
+        assert_eq!(padded.hive_public_key(), key.hive_public_key());
 
         // Corrupt last char => checksum must fail
         let mut bad = wif.clone();
         bad.pop();
         bad.push(if wif.ends_with('A') { 'B' } else { 'A' });
         assert!(HivePrivateKey::from_wif(&bad).is_err());
+        // An all-zero secret is not a valid secp256k1 key.
+        assert!(HivePrivateKey::from_wif(&make_test_wif([0u8; 32])).is_err());
     }
 
     #[test]
@@ -1466,23 +1221,26 @@ mod tests {
         assert_eq!(tx_bytes[11], 2); // transfer op id = 2
         assert_eq!(*tx_bytes.last().unwrap(), 0); // extensions = []
 
-        let sig65 = sign_tx_bytes(&tx_bytes, &HIVE_MAINNET_CHAIN_ID, &key).unwrap();
-        assert!(is_canonical_hive_signature(&sig65));
+        // Sign through the production path and check the signature recovers the exact key.
+        let mut tx = Transaction::new(
+            0x1234,
+            0xdeadbeef,
+            HiveTime::from_unix_timestamp(1_797_333_753).unwrap(),
+        );
+        for op in &ops {
+            tx.append_op(op.to_xylem().unwrap());
+        }
+        assert_eq!(tx.to_bytes().unwrap(), tx_bytes);
+        tx.sign(key.wif(), HIVE_MAINNET_CHAIN_ID_HEX).unwrap();
+        let sig: [u8; 65] = hex::decode(&tx.signatures[0]).unwrap().try_into().unwrap();
+        assert!(hive_xylem::crypto::is_canonical_signature(&sig));
 
-        // Verify signature recovers exact compressed public key
         let mut h = Sha256::new();
-        h.update(HIVE_MAINNET_CHAIN_ID);
+        h.update(hex::decode(HIVE_MAINNET_CHAIN_ID_HEX).unwrap());
         h.update(&tx_bytes);
-        let digest: [u8; 32] = h.finalize().into();
-
-        let secp = Secp256k1::new();
-        let rec_id = RecoveryId::from_i32((sig65[0] - 31) as i32).unwrap();
-        let rec_sig = RecoverableSignature::from_compact(&sig65[1..65], rec_id).unwrap();
-        let recovered = secp
-            .recover_ecdsa(&Message::from_digest(digest), &rec_sig)
-            .unwrap();
-        let expected = key.secret_key().public_key(&secp);
-        assert_eq!(recovered, expected);
+        let recovered =
+            hive_xylem::recover_key_from_signature(&tx.signatures[0], &h.finalize()).unwrap();
+        assert_eq!(recovered, key.hive_public_key());
     }
 
     #[test]
@@ -1608,17 +1366,6 @@ mod tests {
         assert_eq!(b.nodes.len(), 2);
         assert!(HiveBroadcaster::new(vec!["http://evil.example.com".into()]).is_err());
         assert!(HiveBroadcaster::new(vec!["http://127.0.0.1:8080".into()]).is_ok());
-    }
-
-    #[test]
-    fn broadcast_result_confirms_only_this_unexpired_transaction() {
-        let id = "aabbccddeeff00112233445566778899aabbccdd";
-        assert!(broadcast_result_confirms(&json!({"id": id, "block_num": 7, "expired": false}), id));
-        assert!(broadcast_result_confirms(&json!({"id": id}), id));
-        assert!(!broadcast_result_confirms(&json!({"id": id, "expired": true}), id));
-        assert!(!broadcast_result_confirms(&json!({"id": "00".repeat(20)}), id));
-        assert!(!broadcast_result_confirms(&json!({}), id));
-        assert!(!broadcast_result_confirms(&json!(null), id));
     }
 
     fn history_transfer(seq: u64, from: &str, to: &str, amount: &str, memo: &str, trx: &str) -> (u64, Value) {
@@ -1771,5 +1518,121 @@ mod tests {
         assert!(agreed_median_feed(&[feed("0.250 HBD", "1.000 HIVE"), feed("0.250 HBD", "0.000 HIVE")]).is_err());
         assert!(agreed_median_feed(&[feed("0.250 HBD", "1.000 HIVE"), json!({ "base": "0.250 HBD" })]).is_err());
         assert!(agreed_median_feed(&[]).is_err());
+    }
+
+    // ---- end-to-end broadcast through hive-xylem against a mock node ----
+
+    /// One mock Hive node: serves a sane DGP and answers `broadcast_transaction_synchronous` with
+    /// `confirm_id` (confirming that tx) or an HTTP 500. Records every signed tx it receives.
+    async fn mock_node(
+        confirm_id: Option<String>,
+        now: u64,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        use axum::{extract::State, routing::post, Json, Router};
+        #[derive(Clone)]
+        struct St {
+            confirm_id: Option<String>,
+            now: u64,
+            seen: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        }
+        async fn handle(State(st): State<St>, Json(req): Json<Value>) -> (axum::http::StatusCode, Json<Value>) {
+            let method = req["method"].as_str().unwrap_or("");
+            let ok = |result: Value| {
+                (axum::http::StatusCode::OK, Json(json!({"jsonrpc":"2.0","id":1,"result":result})))
+            };
+            if method == "condenser_api.get_dynamic_global_properties" {
+                return ok(json!({
+                    "head_block_number": 1000,
+                    "head_block_id": format!("000003e8{}", "ab".repeat(16)),
+                    "time": format_hive_utc_time(st.now),
+                    "last_irreversible_block_num": 990,
+                }));
+            }
+            if method == "condenser_api.broadcast_transaction_synchronous" {
+                st.seen.lock().unwrap().push(req["params"][0].clone());
+                return match &st.confirm_id {
+                    Some(id) => ok(json!({"id": id, "block_num": 1001, "trx_num": 0, "expired": false})),
+                    None => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(json!({}))),
+                };
+            }
+            (axum::http::StatusCode::NOT_FOUND, Json(json!({})))
+        }
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/", post(handle))
+            .with_state(St { confirm_id, now, seen: seen.clone() });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, seen)
+    }
+
+    fn e2e_ops() -> Vec<HiveOperation> {
+        vec![HiveOperation::Transfer {
+            from: "alice".into(),
+            to: "bob".into(),
+            amount_hive_raw: 1_500,
+            memo: "e2e".into(),
+        }]
+    }
+
+    #[tokio::test]
+    async fn broadcast_ops_signs_canonically_and_returns_confirmed_tx_id() {
+        let now = now_unix_secs();
+        // The id depends only on the unsigned bytes, so the test can compute what the node confirms.
+        let mut expect = Transaction::new(
+            1000,
+            u32::from_le_bytes([0xab; 4]),
+            HiveTime::from_unix_timestamp((now + TX_EXPIRATION_SECS) as i64).unwrap(),
+        );
+        for op in e2e_ops() {
+            expect.append_op(op.to_xylem().unwrap());
+        }
+        let want_id = expect.id().unwrap();
+
+        let (url, seen) = mock_node(Some(want_id.clone()), now).await;
+        let key = HivePrivateKey::from_wif(&make_test_wif([0x42u8; 32])).unwrap();
+        let b = HiveBroadcaster::new(vec![url]).unwrap();
+        let id = b.broadcast_ops(&e2e_ops(), &key).await.unwrap();
+        assert_eq!(id, want_id);
+
+        let seen = seen.lock().unwrap();
+        let tx = &seen[0];
+        assert_eq!(tx["ref_block_num"], 1000);
+        assert_eq!(tx["operations"][0][0], "transfer");
+        assert_eq!(tx["operations"][0][1]["amount"], "1.500 HIVE");
+        let sig: [u8; 65] = hex::decode(tx["signatures"][0].as_str().unwrap()).unwrap().try_into().unwrap();
+        assert!(hive_xylem::crypto::is_canonical_signature(&sig));
+        let mut h = Sha256::new();
+        h.update(hex::decode(HIVE_MAINNET_CHAIN_ID_HEX).unwrap());
+        h.update(expect.to_bytes().unwrap());
+        let signer = hive_xylem::recover_key_from_signature(tx["signatures"][0].as_str().unwrap(), &h.finalize()).unwrap();
+        assert_eq!(signer, key.hive_public_key());
+    }
+
+    #[tokio::test]
+    async fn broadcast_ops_failure_after_send_is_outcome_unknown() {
+        let (url, seen) = mock_node(None, now_unix_secs()).await;
+        let key = HivePrivateKey::from_wif(&make_test_wif([0x42u8; 32])).unwrap();
+        let b = HiveBroadcaster::new(vec![url]).unwrap();
+        let err = b.broadcast_ops(&e2e_ops(), &key).await.unwrap_err();
+        assert!(err.downcast_ref::<BroadcastOutcomeUnknown>().is_some(), "{err:#}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "signed tx must have been sent");
+    }
+
+    #[tokio::test]
+    async fn broadcast_ops_that_never_signs_is_not_outcome_unknown() {
+        let (url, seen) = mock_node(None, now_unix_secs()).await;
+        let key = HivePrivateKey::from_wif(&make_test_wif([0x42u8; 32])).unwrap();
+        let b = HiveBroadcaster::new(vec![url]).unwrap();
+        let bad = vec![HiveOperation::Transfer {
+            from: "a".into(),
+            to: "b".into(),
+            amount_hive_raw: u128::MAX,
+            memo: String::new(),
+        }];
+        let err = b.broadcast_ops(&bad, &key).await.unwrap_err();
+        assert!(err.downcast_ref::<BroadcastOutcomeUnknown>().is_none());
+        assert!(seen.lock().unwrap().is_empty(), "nothing may be sent");
     }
 }

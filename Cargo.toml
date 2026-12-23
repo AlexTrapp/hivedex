@@ -45,3 +45,5 @@ hivedex-protocol = { path = "crates/protocol" }
 hivedex-engine = { path = "crates/engine" }
 hivedex-hive-rpc = { path = "crates/hive-rpc" }
 hivedex-api = { path = "crates/api" }
+# TEMP (draft): sibling checkout of srbde/hive-xylem until a release carries the needed changes.
+hive-xylem = { path = "../hive-xylem", default-features = false, features = ["rustls-tls"] }

@@ -1,7 +1,7 @@
 mod config;
 mod hive_tx;
 #[cfg(test)]
-mod hive_tx_xylem_parity;
+mod hive_tx_golden;
 mod ledger;
 mod lightning;
 mod strategy;
