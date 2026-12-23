@@ -1156,7 +1156,9 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hive-xylem"
-version = "0.2.1"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d954a1f4dad65a42b7743a0cc7a9b85da02ea9bf4f2ce0a01cec0e12bfc6850"
 dependencies = [
  "aes",
  "bs58",
