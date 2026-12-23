@@ -1,5 +1,7 @@
 mod config;
 mod hive_tx;
+#[cfg(test)]
+mod hive_tx_xylem_parity;
 mod ledger;
 mod lightning;
 mod strategy;
@@ -5900,6 +5902,7 @@ mod tests {
         assert_eq!(eff.circuit_breaker_15m_hive_raw, 15_000);
     }
 
+    #[cfg(unix)]
     #[test]
     fn active_key_file_enforces_permissions_and_overrides_env() {
         use std::os::unix::fs::PermissionsExt;

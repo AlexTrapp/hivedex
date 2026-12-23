@@ -36,3 +36,5 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# TEMP (draft): sibling checkout of srbde/hive-xylem until the upgrades land upstream.
+hive-xylem = { path = "../../../hive-xylem" }
