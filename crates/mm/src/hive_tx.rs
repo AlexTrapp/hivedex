@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use reqwest::Client;
 use hive_xylem::errors::BroadcastError;
+use hive_xylem::quorum::{policy, CollectOptions, QuorumClient};
 use hive_xylem::operations::{LimitOrderCreate, Operation};
 use hive_xylem::types::HiveTime;
 use hive_xylem::Transaction;
@@ -251,12 +251,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m as u32, d as u32)
 }
 
-#[derive(Debug, Deserialize)]
-struct RpcEnvelope<T> {
-    result: Option<T>,
-    error: Option<Value>,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct DynamicGlobalProperties {
     pub head_block_number: u64,
@@ -376,30 +370,6 @@ fn head_block_id_matches_num(head_block_number: u64, head_block_id: &str) -> boo
     }
     let prefix = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     u64::from(prefix) == (head_block_number & 0xFFFF_FFFF)
-}
-
-async fn read_bounded_rpc_json<T: for<'de> Deserialize<'de>>(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-    node: &str,
-) -> Result<T> {
-    if let Some(len) = resp.content_length() {
-        if len > max_bytes as u64 {
-            bail!("{node}: RPC response exceeds {max_bytes} bytes");
-        }
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| anyhow!("{node}: body read error: {e}"))?
-    {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            bail!("{node}: RPC response exceeds {max_bytes} bytes");
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&buf).map_err(|e| anyhow!("{node}: decode error: {e}"))
 }
 
 /// The higher-head sample of two endpoints' dynamic global properties when they describe the same
@@ -663,8 +633,10 @@ fn keep_confirmed_transfers(
 
 #[derive(Clone)]
 pub struct HiveBroadcaster {
-    client: Client,
-    /// Signs-and-broadcast path (`hive-xylem`), same nodes and limits as `client`.
+    /// Read path (`hive-xylem`): transport, size cap, no redirects and per-node cooldowns. The
+    /// agreement rules for payment-gating reads live in this module, not in the client.
+    reads: Arc<QuorumClient>,
+    /// Signs-and-broadcast path (`hive-xylem`), same nodes and limits as `reads`.
     xylem: Arc<hive_xylem::Client>,
     nodes: Vec<String>,
 }
@@ -692,10 +664,12 @@ impl HiveBroadcaster {
         if deduped.is_empty() {
             bail!("at least one Hive API node URL is required");
         }
-        let client = Client::builder()
+        let reads = QuorumClient::builder(deduped.clone())
+            .quorum(deduped.len().min(2))
             .timeout(Duration::from_secs(12))
-            .redirect(reqwest::redirect::Policy::none())
             .user_agent("hivedex-mm/0.1")
+            .max_response_bytes(MAX_HIVE_RPC_RESP_BYTES)
+            .require_https(true)
             .build()?;
         let xylem = hive_xylem::Client::builder(deduped.clone())
             .timeout(Duration::from_secs(12))
@@ -704,52 +678,41 @@ impl HiveBroadcaster {
             .require_https(true)
             .build()?;
         Ok(Self {
-            client,
+            reads: Arc::new(reads),
             xylem: Arc::new(xylem),
             nodes: deduped,
         })
     }
 
-    async fn call_node<T: for<'de> Deserialize<'de>>(
-        &self,
-        node: &str,
-        payload: &Value,
-    ) -> Result<T> {
-        let resp = self
-            .client
-            .post(node)
-            .json(payload)
-            .send()
-            .await
-            .map_err(|e| anyhow!("{node}: request error: {e}"))?;
-        let status = resp.status();
-        if !status.is_success() {
-            bail!("{node}: HTTP {status}");
-        }
-        let env: RpcEnvelope<T> =
-            read_bounded_rpc_json(resp, MAX_HIVE_RPC_RESP_BYTES, node).await?;
-        if let Some(err) = env.error {
-            bail!("{node} RPC error: {err}");
-        }
-        env.result
-            .ok_or_else(|| anyhow!("{node}: empty RPC result"))
+    /// Number of endpoints a payment-gating read needs: two, or one when only one is configured.
+    fn want(&self) -> usize {
+        self.nodes.len().min(2)
     }
 
+    /// One specific endpoint (an index into `self.nodes`).
+    async fn call_node<T: for<'de> Deserialize<'de>>(
+        &self,
+        node: usize,
+        method: &str,
+        params: Value,
+    ) -> Result<T> {
+        self.reads
+            .call_node::<T>(node, method, params)
+            .await
+            .map_err(|f| anyhow!("{}: {}", f.url, f.message))
+    }
+
+    /// The first endpoint that answers, trying them in turn.
     async fn call<T: for<'de> Deserialize<'de>>(&self, method: &str, params: Value) -> Result<T> {
-        let mut last_err = anyhow!("no Hive RPC nodes available");
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": method,
-            "params": params,
-        });
-        for node in &self.nodes {
-            match self.call_node::<T>(node, &payload).await {
-                Ok(result) => return Ok(result),
-                Err(e) => last_err = e,
-            }
+        let got = self
+            .reads
+            .collect::<T, T, _, _>(method, params, CollectOptions::default(), Ok, |a| !a.is_empty())
+            .await;
+        let err = got.no_answer_error();
+        match got.answers.into_iter().next() {
+            Some(a) => Ok(a.value),
+            None => Err(anyhow!(err)),
         }
-        Err(last_err)
     }
 
     /// Answers from two distinct endpoints (one when a single endpoint is configured), for reads
@@ -759,49 +722,41 @@ impl HiveBroadcaster {
         method: &str,
         params: Value,
     ) -> Result<Vec<T>> {
-        let want = self.nodes.len().min(2);
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": method,
-            "params": params,
-        });
-        let mut out = Vec::with_capacity(want);
-        let mut last_err = anyhow!("no Hive RPC nodes available");
-        for node in &self.nodes {
-            match self.call_node::<T>(node, &payload).await {
-                Ok(result) => {
-                    out.push(result);
-                    if out.len() == want {
-                        return Ok(out);
-                    }
-                }
-                Err(e) => last_err = e,
-            }
+        let want = self.want();
+        let got = self
+            .reads
+            .collect::<T, T, _, _>(
+                method,
+                params,
+                CollectOptions { all_ready: false, first_wave: if want == 2 { 2 } else { 0 } },
+                Ok,
+                |a| a.len() >= want,
+            )
+            .await;
+        if got.answers.len() >= want {
+            return Ok(got.answers.into_iter().take(want).map(|a| a.value).collect());
         }
-        Err(last_err.context(format!(
+        Err(anyhow!(got.no_answer_error()).context(format!(
             "fewer than {want} Hive RPC endpoint(s) answered `{method}`"
         )))
     }
 
-    /// Confirm that `node`'s block header at `block_num + 1` has `previous == expected_block_id`,
-    /// proving that `node` cryptographically agrees on `expected_block_id` at `block_num`.
+    /// Confirm that endpoint `node`'s block header at `block_num + 1` has
+    /// `previous == expected_block_id`, proving that it cryptographically agrees on
+    /// `expected_block_id` at `block_num`.
     async fn node_confirms_block_id(
         &self,
-        node: &str,
+        node: usize,
         block_num: u64,
         expected_block_id: &str,
     ) -> bool {
         let Some(next_blk) = block_num.checked_add(1) else {
             return false;
         };
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "condenser_api.get_block_header",
-            "params": [next_blk],
-        });
-        let Ok(hdr) = self.call_node::<Value>(node, &payload).await else {
+        let Ok(hdr) = self
+            .call_node::<Value>(node, "condenser_api.get_block_header", json!([next_blk]))
+            .await
+        else {
             return false;
         };
         hdr.get("previous")
@@ -828,16 +783,17 @@ impl HiveBroadcaster {
             }
             return Ok(dgp);
         }
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "condenser_api.get_dynamic_global_properties",
-            "params": [],
-        });
-        let mut collected: Vec<(String, DynamicGlobalProperties)> = Vec::new();
+        let mut collected: Vec<(usize, DynamicGlobalProperties)> = Vec::new();
         let mut last_err = anyhow!("no Hive RPC nodes available");
-        for node in &self.nodes {
-            match self.call_node::<DynamicGlobalProperties>(node, &payload).await {
+        for node in 0..self.nodes.len() {
+            match self
+                .call_node::<DynamicGlobalProperties>(
+                    node,
+                    "condenser_api.get_dynamic_global_properties",
+                    json!([]),
+                )
+                .await
+            {
                 Ok(dgp) if dgp.head_block_number > 0 => {
                     for (prev_node, prev_dgp) in &collected {
                         let Some(mut agreed) = agree_dgp(prev_dgp, &dgp, now) else {
@@ -846,9 +802,9 @@ impl HiveBroadcaster {
                         if prev_dgp.head_block_number != dgp.head_block_number {
                             let (lower_dgp, higher_node) =
                                 if dgp.head_block_number > prev_dgp.head_block_number {
-                                    (prev_dgp, node.as_str())
+                                    (prev_dgp, node)
                                 } else {
-                                    (&dgp, prev_node.as_str())
+                                    (&dgp, *prev_node)
                                 };
                             if !self
                                 .node_confirms_block_id(
@@ -859,7 +815,8 @@ impl HiveBroadcaster {
                                 .await
                             {
                                 last_err = anyhow!(
-                                    "{higher_node}: failed to confirm block_id for lower head {}",
+                                    "{}: failed to confirm block_id for lower head {}",
+                                    self.nodes[higher_node],
                                     lower_dgp.head_block_number
                                 );
                                 continue;
@@ -869,9 +826,9 @@ impl HiveBroadcaster {
                         }
                         return Ok(agreed);
                     }
-                    collected.push((node.clone(), dgp));
+                    collected.push((node, dgp));
                 }
-                Ok(_) => last_err = anyhow!("{node}: zero head_block_number"),
+                Ok(_) => last_err = anyhow!("{}: zero head_block_number", self.nodes[node]),
                 Err(e) => last_err = e,
             }
         }
@@ -916,34 +873,30 @@ impl HiveBroadcaster {
     /// multisig keys). Requires 2 distinct Hive RPC endpoints to agree on the exact key set when
     /// `>= 2` endpoints are configured so a single compromised RPC cannot forge operator authority.
     pub async fn get_account_authorized_pubkeys(&self, account: &str) -> Result<Vec<String>> {
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "condenser_api.get_accounts",
-            "params": [[account]],
-        });
         if self.nodes.len() < 2 {
             let accounts: Vec<Value> = self
                 .call("condenser_api.get_accounts", json!([[account]]))
                 .await?;
             return Self::extract_active_pubkeys(&accounts, account);
         }
-        let mut seen: Vec<Vec<String>> = Vec::new();
-        let mut last_err = anyhow!("no Hive RPC nodes available");
-        for node in &self.nodes {
-            match self.call_node::<Vec<Value>>(node, &payload).await {
-                Ok(accounts) => match Self::extract_active_pubkeys(&accounts, account) {
-                    Ok(keys) => {
-                        if seen.contains(&keys) {
-                            return Ok(keys);
-                        }
-                        seen.push(keys);
-                    }
-                    Err(e) => last_err = e,
-                },
-                Err(e) => last_err = e,
-            }
+        let got = self
+            .reads
+            .collect::<Vec<Value>, Vec<String>, _, _>(
+                "condenser_api.get_accounts",
+                json!([[account]]),
+                CollectOptions { all_ready: false, first_wave: 2 },
+                |accounts| Self::extract_active_pubkeys(&accounts, account).map_err(|e| e.to_string()),
+                |a| policy::identical_group(a, 2).is_some(),
+            )
+            .await;
+        if let Some(i) = policy::identical_group(&got.answers, 2) {
+            return Ok(got.answers[i].value.clone());
         }
+        let last_err = got
+            .failures
+            .last()
+            .map(|f| format!("{}: {}", f.url, f.message))
+            .unwrap_or_else(|| "no Hive RPC nodes available".to_string());
         bail!(
             "Hive RPC active-authority quorum not reached for @{account}: {last_err}"
         )
@@ -1038,25 +991,31 @@ impl HiveBroadcaster {
         memos: &[&str],
         since_unix: u64,
     ) -> SentTransfer {
-        let want = self.nodes.len().min(2);
-        let rpc = |method: &str, params: Value| {
-            json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })
-        };
-        let dgp_req = rpc("condenser_api.get_dynamic_global_properties", json!([]));
-        let history_req = rpc("condenser_api.get_account_history", json!([account, -1, 1000]));
+        let want = self.want();
         let mut answers: Vec<Vec<(u64, Value)>> = Vec::with_capacity(want);
-        for node in &self.nodes {
+        for node in 0..self.nodes.len() {
             if answers.len() == want {
                 break;
             }
-            let Ok(dgp) = self.call_node::<DynamicGlobalProperties>(node, &dgp_req).await else {
+            let Ok(dgp) = self
+                .call_node::<DynamicGlobalProperties>(
+                    node,
+                    "condenser_api.get_dynamic_global_properties",
+                    json!([]),
+                )
+                .await
+            else {
                 continue;
             };
             if !node_settled(&dgp, since_unix, now_unix_secs()) {
                 continue;
             }
-            // Read after the head check, so this history is at least as recent as that head.
-            if let Ok(entries) = self.call_node(node, &history_req).await {
+            // Read after the head check, from the same endpoint, so this history is at least as
+            // recent as that head.
+            if let Ok(entries) = self
+                .call_node(node, "condenser_api.get_account_history", json!([account, -1, 1000]))
+                .await
+            {
                 answers.push(entries);
             }
         }
