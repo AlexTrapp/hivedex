@@ -1635,4 +1635,237 @@ mod tests {
         assert!(err.downcast_ref::<BroadcastOutcomeUnknown>().is_none());
         assert!(seen.lock().unwrap().is_empty(), "nothing may be sent");
     }
+
+    // ---- multi-node read behaviour (characterization tests, written before the xylem move) ----
+
+    type Script = Vec<(&'static str, Value)>;
+
+    /// Mock Hive node answering each listed RPC method with a fixed result; any other method is a
+    /// JSON-RPC error. `None` is a node that is down (HTTP 500 for everything).
+    async fn script_node(script: Option<Script>) -> String {
+        use axum::{extract::State, routing::post, Json, Router};
+        use std::collections::HashMap;
+        type St = std::sync::Arc<Option<HashMap<String, Value>>>;
+        async fn handle(
+            State(st): State<St>,
+            Json(req): Json<Value>,
+        ) -> (axum::http::StatusCode, Json<Value>) {
+            let Some(map) = st.as_ref() else {
+                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(json!({})));
+            };
+            let method = req["method"].as_str().unwrap_or("");
+            match map.get(method) {
+                Some(r) => (
+                    axum::http::StatusCode::OK,
+                    Json(json!({"jsonrpc":"2.0","id":1,"result":r})),
+                ),
+                None => (
+                    axum::http::StatusCode::OK,
+                    Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no such method"}})),
+                ),
+            }
+        }
+        let state: St = std::sync::Arc::new(
+            script.map(|v| v.into_iter().map(|(k, r)| (k.to_string(), r)).collect()),
+        );
+        let app = Router::new().route("/", post(handle)).with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    fn block_id(head: u64, tag: &str) -> String {
+        format!("{head:08x}{}", tag.repeat(16 / tag.len()))
+    }
+
+    fn dgp_script(head: u64, tag: &str, time_unix: u64) -> Script {
+        vec![(
+            "condenser_api.get_dynamic_global_properties",
+            json!({
+                "head_block_number": head,
+                "head_block_id": block_id(head, tag),
+                "time": format_hive_utc_time(time_unix),
+                "last_irreversible_block_num": head - 10,
+            }),
+        )]
+    }
+
+    async fn broadcaster(nodes: Vec<Option<Script>>) -> HiveBroadcaster {
+        let mut urls = Vec::new();
+        for n in nodes {
+            urls.push(script_node(n).await);
+        }
+        HiveBroadcaster::new(urls).unwrap()
+    }
+
+    #[tokio::test]
+    async fn two_node_dgp_with_equal_heads_is_accepted() {
+        let now = now_unix_secs();
+        let b = broadcaster(vec![Some(dgp_script(1000, "ab", now)), Some(dgp_script(1000, "ab", now))]).await;
+        let dgp = b.get_dynamic_global_properties().await.unwrap();
+        assert_eq!(dgp.head_block_number, 1000);
+        assert_eq!(dgp.tapos_block_number, None);
+    }
+
+    #[tokio::test]
+    async fn two_node_dgp_with_a_gap_pins_tapos_to_the_lower_head_the_higher_node_confirms() {
+        let now = now_unix_secs();
+        let lower = dgp_script(1000, "ab", now - 15);
+        let mut higher = dgp_script(1005, "cd", now);
+        // The higher node's header for block 1001 links back to the lower node's head id.
+        higher.push((
+            "condenser_api.get_block_header",
+            json!({"previous": block_id(1000, "ab")}),
+        ));
+        let b = broadcaster(vec![Some(lower), Some(higher)]).await;
+        let dgp = b.get_dynamic_global_properties().await.unwrap();
+        assert_eq!(dgp.head_block_number, 1005);
+        assert_eq!(dgp.tapos_block_number, Some(1000));
+        assert_eq!(dgp.tapos_block_id.as_deref(), Some(block_id(1000, "ab").as_str()));
+    }
+
+    #[tokio::test]
+    async fn two_node_dgp_is_rejected_when_the_higher_node_cannot_confirm_the_lower_head() {
+        let now = now_unix_secs();
+        let lower = dgp_script(1000, "ab", now - 15);
+        let mut higher = dgp_script(1005, "cd", now);
+        higher.push((
+            "condenser_api.get_block_header",
+            json!({"previous": block_id(1000, "ef")}), // a different chain
+        ));
+        let b = broadcaster(vec![Some(lower), Some(higher)]).await;
+        let err = b.get_dynamic_global_properties().await.unwrap_err();
+        assert!(format!("{err:#}").contains("quorum not reached"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn dgp_nodes_on_different_chains_do_not_agree_but_a_third_honest_node_breaks_the_tie() {
+        let now = now_unix_secs();
+        let liar = Some(dgp_script(1000, "ef", now));
+        let honest = || Some(dgp_script(1000, "ab", now));
+        let two = broadcaster(vec![liar.clone(), honest()]).await;
+        assert!(two.get_dynamic_global_properties().await.is_err());
+        let three = broadcaster(vec![liar, honest(), honest()]).await;
+        let dgp = three.get_dynamic_global_properties().await.unwrap();
+        assert_eq!(dgp.head_block_id, block_id(1000, "ab"));
+    }
+
+    fn accounts_script(hive: &str, hbd: &str, key: &str) -> Script {
+        vec![(
+            "condenser_api.get_accounts",
+            json!([{
+                "name": "alice",
+                "balance": hive,
+                "hbd_balance": hbd,
+                "active": {"weight_threshold": 1, "key_auths": [[key, 1]]},
+            }]),
+        )]
+    }
+
+    #[tokio::test]
+    async fn balances_take_the_lower_of_two_endpoints() {
+        let b = broadcaster(vec![
+            Some(accounts_script("10.000 HIVE", "5.000 HBD", "STMa")),
+            Some(accounts_script("9.000 HIVE", "6.000 HBD", "STMa")),
+        ])
+        .await;
+        assert_eq!(b.get_account_l1_balances("alice").await.unwrap(), (9_000, 5_000));
+    }
+
+    #[tokio::test]
+    async fn balances_need_two_answers_when_two_endpoints_are_configured() {
+        let one_down = broadcaster(vec![Some(accounts_script("10.000 HIVE", "5.000 HBD", "STMa")), None]).await;
+        let err = one_down.get_account_l1_balances("alice").await.unwrap_err();
+        assert!(format!("{err:#}").contains("fewer than 2"), "{err:#}");
+        let single = broadcaster(vec![Some(accounts_script("10.000 HIVE", "5.000 HBD", "STMa"))]).await;
+        assert_eq!(single.get_account_l1_balances("alice").await.unwrap(), (10_000, 5_000));
+    }
+
+    #[tokio::test]
+    async fn a_down_first_node_is_skipped_for_the_next_one() {
+        let b = broadcaster(vec![
+            None,
+            Some(accounts_script("10.000 HIVE", "5.000 HBD", "STMa")),
+            Some(accounts_script("12.000 HIVE", "4.000 HBD", "STMa")),
+        ])
+        .await;
+        assert_eq!(b.get_account_l1_balances("alice").await.unwrap(), (10_000, 4_000));
+    }
+
+    #[tokio::test]
+    async fn authority_needs_two_agreeing_endpoints() {
+        let k = |key| Some(accounts_script("1.000 HIVE", "0.000 HBD", key));
+        let split = broadcaster(vec![k("STMa"), k("STMb")]).await;
+        let err = split.get_account_authorized_pubkeys("alice").await.unwrap_err();
+        assert!(format!("{err:#}").contains("quorum not reached"), "{err:#}");
+        let tie_break = broadcaster(vec![k("STMa"), k("STMb"), k("STMb")]).await;
+        assert_eq!(tie_break.get_account_authorized_pubkeys("alice").await.unwrap(), vec!["STMb".to_string()]);
+        let single = broadcaster(vec![k("STMa")]).await;
+        assert_eq!(single.get_account_authorized_pubkeys("alice").await.unwrap(), vec!["STMa".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn lowest_ask_takes_the_lower_of_two_endpoints() {
+        let t = |ask: &str| Some(vec![("market_history_api.get_ticker", json!({"lowest_ask": ask}))]);
+        let b = broadcaster(vec![t("0.300"), t("0.280")]).await;
+        assert_eq!(b.get_l1_lowest_ask_hbd_per_hive().await.unwrap(), 0.28);
+    }
+
+    fn history_script(head_time: u64, entries: Value) -> Script {
+        let mut s = dgp_script(2000, "ab", head_time);
+        s.push(("condenser_api.get_account_history", entries));
+        s
+    }
+
+    fn transfer_entry(seq: u64, to: &str, memo: &str, trx: &str) -> Value {
+        json!([seq, {
+            "trx_id": trx,
+            "timestamp": "2020-01-01T00:00:00",
+            "op": ["transfer", {"from": "alice", "to": to, "amount": "1.000 HIVE", "memo": memo}],
+        }])
+    }
+
+    #[tokio::test]
+    async fn settle_check_asks_only_nodes_whose_head_is_current_and_past_the_settle_time() {
+        let now = now_unix_secs();
+        let since = now - 1_000;
+        let empty = || json!([[0, {"trx_id": "00", "timestamp": "2020-01-01T00:00:00", "op": ["vote", {}]}]]);
+        // Stale head (500s old) is skipped; the two current nodes show full, empty-of-it history.
+        let b = broadcaster(vec![
+            Some(history_script(now - 500, empty())),
+            Some(history_script(now, empty())),
+            Some(history_script(now, empty())),
+        ])
+        .await;
+        assert_eq!(b.sent_transfer_since("alice", "bob", &["m"], since).await, SentTransfer::Absent);
+
+        // One current node is not enough when two are configured.
+        let b = broadcaster(vec![
+            Some(history_script(now - 500, empty())),
+            Some(history_script(now, empty())),
+        ])
+        .await;
+        assert_eq!(b.sent_transfer_since("alice", "bob", &["m"], since).await, SentTransfer::Unknown);
+
+        // A transfer reported by either qualifying node is Found.
+        let with = json!([[0, {"trx_id": "00", "timestamp": "2020-01-01T00:00:00", "op": ["vote", {}]}], transfer_entry(1, "bob", "m", "abc123")]);
+        let b = broadcaster(vec![Some(history_script(now, empty())), Some(history_script(now, with))]).await;
+        assert_eq!(
+            b.sent_transfer_since("alice", "bob", &["m"], since).await,
+            SentTransfer::Found("abc123".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn sent_transfer_by_memo_is_found_when_either_endpoint_reports_it() {
+        let h = |entries: Value| Some(vec![("condenser_api.get_account_history", entries)]);
+        let b = broadcaster(vec![h(json!([])), h(json!([transfer_entry(5, "bob", "memo-1", "feed01")]))]).await;
+        assert_eq!(
+            b.find_sent_transfer_by_memo("alice", "bob", &["memo-1"], 100).await.unwrap(),
+            Some("feed01".to_string())
+        );
+        let none = broadcaster(vec![h(json!([])), h(json!([]))]).await;
+        assert_eq!(none.find_sent_transfer_by_memo("alice", "bob", &["memo-1"], 100).await.unwrap(), None);
+    }
 }
