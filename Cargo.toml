@@ -45,3 +45,4 @@ hivedex-protocol = { path = "crates/protocol" }
 hivedex-engine = { path = "crates/engine" }
 hivedex-hive-rpc = { path = "crates/hive-rpc" }
 hivedex-api = { path = "crates/api" }
+hive-xylem = { version = "0.3.2", default-features = false, features = ["rustls-tls"] }

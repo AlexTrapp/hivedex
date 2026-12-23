@@ -6,9 +6,9 @@ license.workspace = true
 
 [dependencies]
 hivedex-protocol.workspace = true
+hive-xylem.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 thiserror.workspace = true
 reqwest.workspace = true
 tokio.workspace = true

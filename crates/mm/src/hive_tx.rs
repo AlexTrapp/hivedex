@@ -1,22 +1,19 @@
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use reqwest::Client;
-use ripemd::Ripemd160;
-use secp256k1::{
-    ecdsa::{RecoverableSignature, RecoveryId},
-    Message, PublicKey, Secp256k1, SecretKey,
-};
-use serde::{Deserialize, Serialize};
+use hive_xylem::errors::BroadcastError;
+use hive_xylem::quorum::{policy, CollectOptions, QuorumClient};
+use hive_xylem::operations::{LimitOrderCreate, Operation};
+use hive_xylem::types::HiveTime;
+use hive_xylem::Transaction;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
-/// Hive Mainnet Chain ID (32 bytes):
-/// `beeab0de00000000000000000000000000000000000000000000000000000000`
-pub const HIVE_MAINNET_CHAIN_ID: [u8; 32] = [
-    0xbe, 0xea, 0xb0, 0xde, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
+/// Hive Mainnet Chain ID as hex (32 bytes), as `hive-xylem` expects it.
+pub const HIVE_MAINNET_CHAIN_ID_HEX: &str =
+    "beeab0de00000000000000000000000000000000000000000000000000000000";
 
 /// Supported Hive Layer-1 operations signed by `hivedex-mm`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,56 +47,30 @@ pub enum HiveOperation {
 }
 
 /// Decoded Hive WIF Active (or Posting) private key.
+///
+/// Keeps the validated WIF so `hive-xylem` can sign with it. Deliberately not `Debug`.
 #[derive(Clone)]
 pub struct HivePrivateKey {
-    secret: SecretKey,
+    wif: String,
 }
 
 impl HivePrivateKey {
-    /// Decode a standard Base58Check WIF private key (version byte `0x80`).
+    /// Decode a standard Base58Check WIF private key (version byte `0x80`) and check that it is
+    /// a valid secp256k1 secret.
     pub fn from_wif(wif: &str) -> Result<Self> {
-        let decoded = bs58::decode(wif.trim())
-            .into_vec()
-            .context("invalid base58 WIF private key")?;
-        if decoded.len() != 37 && decoded.len() != 38 {
-            bail!(
-                "invalid WIF key length: expected 37 or 38 bytes, got {}",
-                decoded.len()
-            );
-        }
-        let split = decoded.len() - 4;
-        let (payload, checksum) = decoded.split_at(split);
-        let h1 = Sha256::digest(payload);
-        let h2 = Sha256::digest(h1);
-        if &h2[..4] != checksum {
-            bail!("invalid WIF checksum");
-        }
-        if payload[0] != 0x80 {
-            bail!("unexpected WIF version byte: 0x{:02x}", payload[0]);
-        }
-        let secret = SecretKey::from_slice(&payload[1..33]).context("invalid secp256k1 key")?;
-        Ok(Self { secret })
+        let wif = wif.trim();
+        hive_xylem::wif_to_public_key(wif).map_err(|e| anyhow!("invalid WIF private key: {e}"))?;
+        Ok(Self { wif: wif.to_string() })
     }
 
-    pub fn secret_key(&self) -> &SecretKey {
-        &self.secret
+    fn wif(&self) -> &str {
+        &self.wif
     }
 
     #[cfg(test)]
     pub fn hive_public_key(&self) -> String {
-        let secp = Secp256k1::new();
-        pubkey_to_hive_stm(&self.secret.public_key(&secp))
+        hive_xylem::wif_to_public_key(&self.wif).expect("validated at construction")
     }
-}
-
-/// Encode a compressed secp256k1 public key (33 bytes) into Hive's `STM...` Base58+RIPEMD160 format.
-pub fn pubkey_to_hive_stm(pk: &PublicKey) -> String {
-    let bytes = pk.serialize();
-    let checksum = Ripemd160::digest(bytes);
-    let mut full = Vec::with_capacity(37);
-    full.extend_from_slice(&bytes);
-    full.extend_from_slice(&checksum[..4]);
-    format!("STM{}", bs58::encode(full).into_string())
 }
 
 /// Recover the Hive `STM...` public key that signed `message` via Hive Keychain `requestSignBuffer`.
@@ -113,40 +84,20 @@ pub fn recover_hive_buffer_signer(message: &str, signature_hex: &str) -> Result<
     if !(27..=34).contains(&header) {
         bail!("invalid Hive signature recovery header: {header}");
     }
-    let rec_id_i32 = ((header - 27) & 3) as i32;
-    let rec_id = RecoveryId::from_i32(rec_id_i32).context("invalid recovery id")?;
-    let rec_sig = RecoverableSignature::from_compact(&raw[1..65], rec_id)
-        .context("invalid compact secp256k1 signature")?;
-
-    let digest: [u8; 32] = Sha256::digest(message.as_bytes()).into();
-    let secp = Secp256k1::new();
-    let pk = secp
-        .recover_ecdsa(&Message::from_digest(digest), &rec_sig)
-        .context("failed to recover public key from signature")?;
-    Ok(pubkey_to_hive_stm(&pk))
+    let digest = Sha256::digest(message.as_bytes());
+    hive_xylem::recover_key_from_signature(signature_hex.trim(), &digest)
+        .map_err(|e| anyhow!("failed to recover public key from signature: {e}"))
 }
 
 /// Sign an arbitrary UTF-8 buffer identically to Hive Keychain `requestSignBuffer` (for tests/CLI).
+/// With an empty chain id, `sign_transaction_bytes` hashes exactly `SHA256(message)`.
 #[cfg(test)]
 pub fn sign_hive_buffer(message: &str, key: &HivePrivateKey) -> Result<String> {
-    let digest: [u8; 32] = Sha256::digest(message.as_bytes()).into();
-    let secp = Secp256k1::new();
-    let msg = Message::from_digest(digest);
-    for counter in 0u32..10_000 {
-        let mut nd = Sha256::new();
-        nd.update(digest);
-        nd.update(counter.to_le_bytes());
-        let nonce_data: [u8; 32] = nd.finalize().into();
-        let rec_sig = secp.sign_ecdsa_recoverable_with_noncedata(&msg, key.secret_key(), &nonce_data);
-        let (rec_id, compact) = rec_sig.serialize_compact();
-        let mut sig65 = [0u8; 65];
-        sig65[0] = 31u8 + (rec_id.to_i32() as u8);
-        sig65[1..65].copy_from_slice(&compact);
-        if is_canonical_hive_signature(&sig65) {
-            return Ok(hex::encode(sig65));
-        }
-    }
-    bail!("failed to produce canonical buffer signature")
+    Ok(hive_xylem::sign_transaction_bytes(
+        message.as_bytes(),
+        key.wif(),
+        "",
+    )?)
 }
 
 /// Format raw milli-HIVE (`u128`) as `"X.YYY HIVE"`.
@@ -163,211 +114,74 @@ pub fn format_hbd_l1(raw: u128) -> String {
     format!("{whole}.{frac:03} HBD")
 }
 
-/// Unsigned LEB128 varint encoding used by Graphene / Hive FC serialization.
-fn write_varint(out: &mut Vec<u8>, mut v: u64) {
-    loop {
-        let mut byte = (v & 0x7f) as u8;
-        v >>= 7;
-        if v != 0 {
-            byte |= 0x80;
+impl HiveOperation {
+    /// The matching `hive-xylem` operation. Amounts keep their exact raw integer value.
+    pub fn to_xylem(&self) -> Result<Box<dyn Operation>> {
+        fn amount(raw: u128, is_hbd: bool) -> Result<String> {
+            i64::try_from(raw).context("L1 amount overflows i64")?;
+            Ok(if is_hbd { format_hbd_l1(raw) } else { format_hive_l1(raw) })
         }
-        out.push(byte);
-        if v == 0 {
-            break;
-        }
+        Ok(match self {
+            HiveOperation::Transfer {
+                from,
+                to,
+                amount_hive_raw,
+                memo,
+            } => Box::new(hive_xylem::operations::Transfer {
+                from: from.clone(),
+                to: to.clone(),
+                amount: amount(*amount_hive_raw, false)?,
+                memo: memo.clone(),
+            }),
+            HiveOperation::CustomJson {
+                required_auths,
+                required_posting_auths,
+                id,
+                json,
+            } => Box::new(hive_xylem::operations::CustomJson {
+                id: id.clone(),
+                json: json.clone(),
+                required_auths: required_auths.clone(),
+                required_posting_auths: required_posting_auths.clone(),
+            }),
+            HiveOperation::LimitOrderCreate {
+                owner,
+                orderid,
+                amount_to_sell_raw,
+                sell_is_hbd,
+                min_to_receive_raw,
+                receive_is_hbd,
+                fill_or_kill,
+                expiration_unix,
+            } => Box::new(LimitOrderCreate {
+                owner: owner.clone(),
+                orderid: *orderid,
+                amount_to_sell: amount(*amount_to_sell_raw, *sell_is_hbd)?,
+                min_to_receive: amount(*min_to_receive_raw, *receive_is_hbd)?,
+                fill_or_kill: *fill_or_kill,
+                expiration: HiveTime::from_unix_timestamp(i64::from(*expiration_unix))?,
+            }),
+        })
     }
 }
 
-fn write_string(out: &mut Vec<u8>, s: &str) {
-    write_varint(out, s.len() as u64);
-    out.extend_from_slice(s.as_bytes());
-}
-
-fn write_string_vec(out: &mut Vec<u8>, list: &[String]) {
-    write_varint(out, list.len() as u64);
-    for s in list {
-        write_string(out, s);
-    }
-}
-
-/// Serialize a legacy Hive Asset (`i64 amount` LE + `u8 precision` + 7-byte NUL-padded legacy symbol).
-/// Note: Hive condenser legacy FC binary encoding ALWAYS uses `STEEM\0\0` for HIVE and `SBD\0\0\0\0` for HBD
-/// (verified byte-for-byte against `condenser_api.get_transaction_hex` on Hive mainnet).
-fn write_l1_asset(out: &mut Vec<u8>, amount_raw: u128, is_hbd: bool) -> Result<()> {
-    let amt_i64 = i64::try_from(amount_raw).context("L1 amount overflows i64")?;
-    out.extend_from_slice(&amt_i64.to_le_bytes());
-    out.push(3u8);
-    if is_hbd {
-        out.extend_from_slice(b"SBD\0\0\0\0");
-    } else {
-        out.extend_from_slice(b"STEEM\0\0");
-    }
-    Ok(())
-}
-
-/// Serialize a single Hive operation to Graphene FC binary bytes.
-pub fn serialize_operation(out: &mut Vec<u8>, op: &HiveOperation) -> Result<()> {
-    match op {
-        HiveOperation::Transfer {
-            from,
-            to,
-            amount_hive_raw,
-            memo,
-        } => {
-            write_varint(out, 2); // transfer op id = 2
-            write_string(out, from);
-            write_string(out, to);
-            write_l1_asset(out, *amount_hive_raw, false)?;
-            write_string(out, memo);
-        }
-        HiveOperation::CustomJson {
-            required_auths,
-            required_posting_auths,
-            id,
-            json,
-        } => {
-            write_varint(out, 18); // custom_json op id = 18
-            write_string_vec(out, required_auths);
-            write_string_vec(out, required_posting_auths);
-            write_string(out, id);
-            write_string(out, json);
-        }
-        HiveOperation::LimitOrderCreate {
-            owner,
-            orderid,
-            amount_to_sell_raw,
-            sell_is_hbd,
-            min_to_receive_raw,
-            receive_is_hbd,
-            fill_or_kill,
-            expiration_unix,
-        } => {
-            write_varint(out, 5); // limit_order_create op id = 5
-            write_string(out, owner);
-            out.extend_from_slice(&orderid.to_le_bytes());
-            write_l1_asset(out, *amount_to_sell_raw, *sell_is_hbd)?;
-            write_l1_asset(out, *min_to_receive_raw, *receive_is_hbd)?;
-            out.push(if *fill_or_kill { 1u8 } else { 0u8 });
-            out.extend_from_slice(&expiration_unix.to_le_bytes());
-        }
-    }
-    Ok(())
-}
-
-/// Convert a `HiveOperation` into Hive condenser JSON tuple format: `["op_name", { ... }]`.
-pub fn operation_to_json(op: &HiveOperation) -> Value {
-    match op {
-        HiveOperation::Transfer {
-            from,
-            to,
-            amount_hive_raw,
-            memo,
-        } => json!([
-            "transfer",
-            {
-                "from": from,
-                "to": to,
-                "amount": format_hive_l1(*amount_hive_raw),
-                "memo": memo,
-            }
-        ]),
-        HiveOperation::CustomJson {
-            required_auths,
-            required_posting_auths,
-            id,
-            json: payload,
-        } => json!([
-            "custom_json",
-            {
-                "required_auths": required_auths,
-                "required_posting_auths": required_posting_auths,
-                "id": id,
-                "json": payload,
-            }
-        ]),
-        HiveOperation::LimitOrderCreate {
-            owner,
-            orderid,
-            amount_to_sell_raw,
-            sell_is_hbd,
-            min_to_receive_raw,
-            receive_is_hbd,
-            fill_or_kill,
-            expiration_unix,
-        } => json!([
-            "limit_order_create",
-            {
-                "owner": owner,
-                "orderid": orderid,
-                "amount_to_sell": if *sell_is_hbd { format_hbd_l1(*amount_to_sell_raw) } else { format_hive_l1(*amount_to_sell_raw) },
-                "min_to_receive": if *receive_is_hbd { format_hbd_l1(*min_to_receive_raw) } else { format_hive_l1(*min_to_receive_raw) },
-                "fill_or_kill": fill_or_kill,
-                "expiration": format_hive_utc_time(*expiration_unix as u64),
-            }
-        ]),
-    }
-}
-
-/// Binary serialization of a Hive transaction body (excluding signatures).
+/// Binary serialization of a Hive transaction body (excluding signatures), via `hive-xylem`.
+#[cfg(test)]
 pub fn serialize_transaction(
     ref_block_num: u16,
     ref_block_prefix: u32,
     expiration_unix: u32,
     operations: &[HiveOperation],
 ) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(128);
-    out.extend_from_slice(&ref_block_num.to_le_bytes());
-    out.extend_from_slice(&ref_block_prefix.to_le_bytes());
-    out.extend_from_slice(&expiration_unix.to_le_bytes());
-    write_varint(&mut out, operations.len() as u64);
+    let mut tx = Transaction::new(
+        ref_block_num,
+        ref_block_prefix,
+        HiveTime::from_unix_timestamp(i64::from(expiration_unix))?,
+    );
     for op in operations {
-        serialize_operation(&mut out, op)?;
+        tx.append_op(op.to_xylem()?);
     }
-    write_varint(&mut out, 0); // extensions = []
-    Ok(out)
-}
-
-/// Graphene/Hive canonical signature rule (enforced by all Hive witness nodes since HF20).
-pub fn is_canonical_hive_signature(sig: &[u8; 65]) -> bool {
-    (sig[1] & 0x80) == 0
-        && !(sig[1] == 0 && (sig[2] & 0x80) == 0)
-        && (sig[33] & 0x80) == 0
-        && !(sig[33] == 0 && (sig[34] & 0x80) == 0)
-}
-
-/// Sign `SHA256(chain_id || tx_bytes)` with canonical secp256k1 recovery loop.
-pub fn sign_tx_bytes(
-    tx_bytes: &[u8],
-    chain_id: &[u8; 32],
-    key: &HivePrivateKey,
-) -> Result<[u8; 65]> {
-    let mut hasher = Sha256::new();
-    hasher.update(chain_id);
-    hasher.update(tx_bytes);
-    let digest: [u8; 32] = hasher.finalize().into();
-
-    let secp = Secp256k1::new();
-    let msg = Message::from_digest(digest);
-
-    for counter in 0u32..10_000 {
-        let mut nd = Sha256::new();
-        nd.update(digest);
-        nd.update(counter.to_le_bytes());
-        let nonce_data: [u8; 32] = nd.finalize().into();
-
-        let rec_sig: RecoverableSignature =
-            secp.sign_ecdsa_recoverable_with_noncedata(&msg, key.secret_key(), &nonce_data);
-        let (rec_id, compact) = rec_sig.serialize_compact();
-
-        let mut sig65 = [0u8; 65];
-        sig65[0] = 31u8 + (rec_id.to_i32() as u8); // 27 + 4 (compressed) + recovery_id
-        sig65[1..65].copy_from_slice(&compact);
-
-        if is_canonical_hive_signature(&sig65) {
-            return Ok(sig65);
-        }
-    }
-    bail!("failed to find canonical Hive signature within 10000 attempts")
+    Ok(tx.to_bytes()?)
 }
 
 /// Parse `"YYYY-MM-DDTHH:MM:SS"` (Hive UTC timestamp format) to Unix seconds.
@@ -394,6 +208,7 @@ pub fn parse_hive_utc_time(s: &str) -> Result<u64> {
 }
 
 /// Format Unix seconds as `"YYYY-MM-DDTHH:MM:SS"` (Hive UTC timestamp format, no `Z`).
+#[cfg(test)]
 pub fn format_hive_utc_time(unix_secs: u64) -> String {
     let days = (unix_secs / 86_400) as i64;
     let rem = unix_secs % 86_400;
@@ -436,12 +251,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m as u32, d as u32)
 }
 
-#[derive(Debug, Deserialize)]
-struct RpcEnvelope<T> {
-    result: Option<T>,
-    error: Option<Value>,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct DynamicGlobalProperties {
     pub head_block_number: u64,
@@ -476,16 +285,6 @@ impl DynamicGlobalProperties {
             None
         }
     }
-}
-
-#[derive(Debug, Serialize)]
-pub struct SignedHiveTransaction {
-    pub ref_block_num: u16,
-    pub ref_block_prefix: u32,
-    pub expiration: String,
-    pub operations: Vec<Value>,
-    pub extensions: Vec<Value>,
-    pub signatures: Vec<String>,
 }
 
 /// `broadcast_ops` error returned after the signed transaction was sent to at least one node without a
@@ -571,30 +370,6 @@ fn head_block_id_matches_num(head_block_number: u64, head_block_id: &str) -> boo
     }
     let prefix = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     u64::from(prefix) == (head_block_number & 0xFFFF_FFFF)
-}
-
-async fn read_bounded_rpc_json<T: for<'de> Deserialize<'de>>(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-    node: &str,
-) -> Result<T> {
-    if let Some(len) = resp.content_length() {
-        if len > max_bytes as u64 {
-            bail!("{node}: RPC response exceeds {max_bytes} bytes");
-        }
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| anyhow!("{node}: body read error: {e}"))?
-    {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            bail!("{node}: RPC response exceeds {max_bytes} bytes");
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&buf).map_err(|e| anyhow!("{node}: decode error: {e}"))
 }
 
 /// The higher-head sample of two endpoints' dynamic global properties when they describe the same
@@ -690,12 +465,6 @@ fn agreed_median_feed(feeds: &[Value]) -> Result<f64> {
         bail!("endpoints disagree on the witness median feed");
     }
     Ok(lowest)
-}
-
-/// Whether a `broadcast_transaction_synchronous` result reports this exact transaction as included.
-fn broadcast_result_confirms(result: &Value, local_tx_id: &str) -> bool {
-    result.get("id").and_then(|v| v.as_str()) == Some(local_tx_id)
-        && result.get("expired").and_then(|v| v.as_bool()) != Some(true)
 }
 
 /// Transaction id of a transfer `account -> to` carrying one of `memos` in account-history entries.
@@ -864,7 +633,11 @@ fn keep_confirmed_transfers(
 
 #[derive(Clone)]
 pub struct HiveBroadcaster {
-    client: Client,
+    /// Read path (`hive-xylem`): transport, size cap, no redirects and per-node cooldowns. The
+    /// agreement rules for payment-gating reads live in this module, not in the client.
+    reads: Arc<QuorumClient>,
+    /// Signs-and-broadcast path (`hive-xylem`), same nodes and limits as `reads`.
+    xylem: Arc<hive_xylem::Client>,
     nodes: Vec<String>,
 }
 
@@ -891,57 +664,55 @@ impl HiveBroadcaster {
         if deduped.is_empty() {
             bail!("at least one Hive API node URL is required");
         }
-        let client = Client::builder()
+        let reads = QuorumClient::builder(deduped.clone())
+            .quorum(deduped.len().min(2))
             .timeout(Duration::from_secs(12))
-            .redirect(reqwest::redirect::Policy::none())
             .user_agent("hivedex-mm/0.1")
+            .max_response_bytes(MAX_HIVE_RPC_RESP_BYTES)
+            .require_https(true)
+            .build()?;
+        let xylem = hive_xylem::Client::builder(deduped.clone())
+            .timeout(Duration::from_secs(12))
+            .user_agent("hivedex-mm/0.1")
+            .max_response_bytes(MAX_HIVE_RPC_RESP_BYTES)
+            .require_https(true)
             .build()?;
         Ok(Self {
-            client,
+            reads: Arc::new(reads),
+            xylem: Arc::new(xylem),
             nodes: deduped,
         })
     }
 
-    async fn call_node<T: for<'de> Deserialize<'de>>(
-        &self,
-        node: &str,
-        payload: &Value,
-    ) -> Result<T> {
-        let resp = self
-            .client
-            .post(node)
-            .json(payload)
-            .send()
-            .await
-            .map_err(|e| anyhow!("{node}: request error: {e}"))?;
-        let status = resp.status();
-        if !status.is_success() {
-            bail!("{node}: HTTP {status}");
-        }
-        let env: RpcEnvelope<T> =
-            read_bounded_rpc_json(resp, MAX_HIVE_RPC_RESP_BYTES, node).await?;
-        if let Some(err) = env.error {
-            bail!("{node} RPC error: {err}");
-        }
-        env.result
-            .ok_or_else(|| anyhow!("{node}: empty RPC result"))
+    /// Number of endpoints a payment-gating read needs: two, or one when only one is configured.
+    fn want(&self) -> usize {
+        self.nodes.len().min(2)
     }
 
+    /// One specific endpoint (an index into `self.nodes`).
+    async fn call_node<T: for<'de> Deserialize<'de>>(
+        &self,
+        node: usize,
+        method: &str,
+        params: Value,
+    ) -> Result<T> {
+        self.reads
+            .call_node::<T>(node, method, params)
+            .await
+            .map_err(|f| anyhow!("{}: {}", f.url, f.message))
+    }
+
+    /// The first endpoint that answers, trying them in turn.
     async fn call<T: for<'de> Deserialize<'de>>(&self, method: &str, params: Value) -> Result<T> {
-        let mut last_err = anyhow!("no Hive RPC nodes available");
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": method,
-            "params": params,
-        });
-        for node in &self.nodes {
-            match self.call_node::<T>(node, &payload).await {
-                Ok(result) => return Ok(result),
-                Err(e) => last_err = e,
-            }
+        let got = self
+            .reads
+            .collect::<T, T, _, _>(method, params, CollectOptions::default(), Ok, |a| !a.is_empty())
+            .await;
+        let err = got.no_answer_error();
+        match got.answers.into_iter().next() {
+            Some(a) => Ok(a.value),
+            None => Err(anyhow!(err)),
         }
-        Err(last_err)
     }
 
     /// Answers from two distinct endpoints (one when a single endpoint is configured), for reads
@@ -951,49 +722,41 @@ impl HiveBroadcaster {
         method: &str,
         params: Value,
     ) -> Result<Vec<T>> {
-        let want = self.nodes.len().min(2);
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": method,
-            "params": params,
-        });
-        let mut out = Vec::with_capacity(want);
-        let mut last_err = anyhow!("no Hive RPC nodes available");
-        for node in &self.nodes {
-            match self.call_node::<T>(node, &payload).await {
-                Ok(result) => {
-                    out.push(result);
-                    if out.len() == want {
-                        return Ok(out);
-                    }
-                }
-                Err(e) => last_err = e,
-            }
+        let want = self.want();
+        let got = self
+            .reads
+            .collect::<T, T, _, _>(
+                method,
+                params,
+                CollectOptions { all_ready: false, first_wave: if want == 2 { 2 } else { 0 } },
+                Ok,
+                |a| a.len() >= want,
+            )
+            .await;
+        if got.answers.len() >= want {
+            return Ok(got.answers.into_iter().take(want).map(|a| a.value).collect());
         }
-        Err(last_err.context(format!(
+        Err(anyhow!(got.no_answer_error()).context(format!(
             "fewer than {want} Hive RPC endpoint(s) answered `{method}`"
         )))
     }
 
-    /// Confirm that `node`'s block header at `block_num + 1` has `previous == expected_block_id`,
-    /// proving that `node` cryptographically agrees on `expected_block_id` at `block_num`.
+    /// Confirm that endpoint `node`'s block header at `block_num + 1` has
+    /// `previous == expected_block_id`, proving that it cryptographically agrees on
+    /// `expected_block_id` at `block_num`.
     async fn node_confirms_block_id(
         &self,
-        node: &str,
+        node: usize,
         block_num: u64,
         expected_block_id: &str,
     ) -> bool {
         let Some(next_blk) = block_num.checked_add(1) else {
             return false;
         };
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "condenser_api.get_block_header",
-            "params": [next_blk],
-        });
-        let Ok(hdr) = self.call_node::<Value>(node, &payload).await else {
+        let Ok(hdr) = self
+            .call_node::<Value>(node, "condenser_api.get_block_header", json!([next_blk]))
+            .await
+        else {
             return false;
         };
         hdr.get("previous")
@@ -1020,16 +783,17 @@ impl HiveBroadcaster {
             }
             return Ok(dgp);
         }
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "condenser_api.get_dynamic_global_properties",
-            "params": [],
-        });
-        let mut collected: Vec<(String, DynamicGlobalProperties)> = Vec::new();
+        let mut collected: Vec<(usize, DynamicGlobalProperties)> = Vec::new();
         let mut last_err = anyhow!("no Hive RPC nodes available");
-        for node in &self.nodes {
-            match self.call_node::<DynamicGlobalProperties>(node, &payload).await {
+        for node in 0..self.nodes.len() {
+            match self
+                .call_node::<DynamicGlobalProperties>(
+                    node,
+                    "condenser_api.get_dynamic_global_properties",
+                    json!([]),
+                )
+                .await
+            {
                 Ok(dgp) if dgp.head_block_number > 0 => {
                     for (prev_node, prev_dgp) in &collected {
                         let Some(mut agreed) = agree_dgp(prev_dgp, &dgp, now) else {
@@ -1038,9 +802,9 @@ impl HiveBroadcaster {
                         if prev_dgp.head_block_number != dgp.head_block_number {
                             let (lower_dgp, higher_node) =
                                 if dgp.head_block_number > prev_dgp.head_block_number {
-                                    (prev_dgp, node.as_str())
+                                    (prev_dgp, node)
                                 } else {
-                                    (&dgp, prev_node.as_str())
+                                    (&dgp, *prev_node)
                                 };
                             if !self
                                 .node_confirms_block_id(
@@ -1051,7 +815,8 @@ impl HiveBroadcaster {
                                 .await
                             {
                                 last_err = anyhow!(
-                                    "{higher_node}: failed to confirm block_id for lower head {}",
+                                    "{}: failed to confirm block_id for lower head {}",
+                                    self.nodes[higher_node],
                                     lower_dgp.head_block_number
                                 );
                                 continue;
@@ -1061,9 +826,9 @@ impl HiveBroadcaster {
                         }
                         return Ok(agreed);
                     }
-                    collected.push((node.clone(), dgp));
+                    collected.push((node, dgp));
                 }
-                Ok(_) => last_err = anyhow!("{node}: zero head_block_number"),
+                Ok(_) => last_err = anyhow!("{}: zero head_block_number", self.nodes[node]),
                 Err(e) => last_err = e,
             }
         }
@@ -1108,34 +873,30 @@ impl HiveBroadcaster {
     /// multisig keys). Requires 2 distinct Hive RPC endpoints to agree on the exact key set when
     /// `>= 2` endpoints are configured so a single compromised RPC cannot forge operator authority.
     pub async fn get_account_authorized_pubkeys(&self, account: &str) -> Result<Vec<String>> {
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "condenser_api.get_accounts",
-            "params": [[account]],
-        });
         if self.nodes.len() < 2 {
             let accounts: Vec<Value> = self
                 .call("condenser_api.get_accounts", json!([[account]]))
                 .await?;
             return Self::extract_active_pubkeys(&accounts, account);
         }
-        let mut seen: Vec<Vec<String>> = Vec::new();
-        let mut last_err = anyhow!("no Hive RPC nodes available");
-        for node in &self.nodes {
-            match self.call_node::<Vec<Value>>(node, &payload).await {
-                Ok(accounts) => match Self::extract_active_pubkeys(&accounts, account) {
-                    Ok(keys) => {
-                        if seen.contains(&keys) {
-                            return Ok(keys);
-                        }
-                        seen.push(keys);
-                    }
-                    Err(e) => last_err = e,
-                },
-                Err(e) => last_err = e,
-            }
+        let got = self
+            .reads
+            .collect::<Vec<Value>, Vec<String>, _, _>(
+                "condenser_api.get_accounts",
+                json!([[account]]),
+                CollectOptions { all_ready: false, first_wave: 2 },
+                |accounts| Self::extract_active_pubkeys(&accounts, account).map_err(|e| e.to_string()),
+                |a| policy::identical_group(a, 2).is_some(),
+            )
+            .await;
+        if let Some(i) = policy::identical_group(&got.answers, 2) {
+            return Ok(got.answers[i].value.clone());
         }
+        let last_err = got
+            .failures
+            .last()
+            .map(|f| format!("{}: {}", f.url, f.message))
+            .unwrap_or_else(|| "no Hive RPC nodes available".to_string());
         bail!(
             "Hive RPC active-authority quorum not reached for @{account}: {last_err}"
         )
@@ -1230,25 +991,31 @@ impl HiveBroadcaster {
         memos: &[&str],
         since_unix: u64,
     ) -> SentTransfer {
-        let want = self.nodes.len().min(2);
-        let rpc = |method: &str, params: Value| {
-            json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })
-        };
-        let dgp_req = rpc("condenser_api.get_dynamic_global_properties", json!([]));
-        let history_req = rpc("condenser_api.get_account_history", json!([account, -1, 1000]));
+        let want = self.want();
         let mut answers: Vec<Vec<(u64, Value)>> = Vec::with_capacity(want);
-        for node in &self.nodes {
+        for node in 0..self.nodes.len() {
             if answers.len() == want {
                 break;
             }
-            let Ok(dgp) = self.call_node::<DynamicGlobalProperties>(node, &dgp_req).await else {
+            let Ok(dgp) = self
+                .call_node::<DynamicGlobalProperties>(
+                    node,
+                    "condenser_api.get_dynamic_global_properties",
+                    json!([]),
+                )
+                .await
+            else {
                 continue;
             };
             if !node_settled(&dgp, since_unix, now_unix_secs()) {
                 continue;
             }
-            // Read after the head check, so this history is at least as recent as that head.
-            if let Ok(entries) = self.call_node(node, &history_req).await {
+            // Read after the head check, from the same endpoint, so this history is at least as
+            // recent as that head.
+            if let Ok(entries) = self
+                .call_node(node, "condenser_api.get_account_history", json!([account, -1, 1000]))
+                .await
+            {
                 answers.push(entries);
             }
         }
@@ -1321,88 +1088,30 @@ impl HiveBroadcaster {
         let head_unix = parse_hive_utc_time(&dgp.time)?;
         let expiration_unix =
             u32::try_from(head_unix + TX_EXPIRATION_SECS).context("expiration overflows u32")?;
-        let expiration_str = format_hive_utc_time(expiration_unix as u64);
-
-        let tx_bytes =
-            serialize_transaction(ref_block_num, ref_block_prefix, expiration_unix, operations)?;
-        let sig65 = sign_tx_bytes(&tx_bytes, &HIVE_MAINNET_CHAIN_ID, key)?;
-
-        let signed = SignedHiveTransaction {
+        let mut tx = Transaction::new(
             ref_block_num,
             ref_block_prefix,
-            expiration: expiration_str,
-            operations: operations.iter().map(operation_to_json).collect(),
-            extensions: vec![],
-            signatures: vec![hex::encode(sig65)],
-        };
+            HiveTime::from_unix_timestamp(i64::from(expiration_unix))?,
+        );
+        for op in operations {
+            tx.append_op(op.to_xylem()?);
+        }
+        tx.sign(key.wif(), HIVE_MAINNET_CHAIN_ID_HEX)?;
 
-        // Hive tx id = first 20 bytes of SHA256(unsigned tx bytes).
-        let local_tx_id = hex::encode(&Sha256::digest(&tx_bytes)[..20]);
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "condenser_api.broadcast_transaction_synchronous",
-            "params": [signed],
-        });
-        let mut last_err = String::from("no Hive RPC nodes available");
-        for (i, node) in self.nodes.iter().enumerate() {
-            match self.client.post(node).json(&payload).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    match read_bounded_rpc_json::<RpcEnvelope<Value>>(
-                        resp,
-                        MAX_HIVE_RPC_RESP_BYTES,
-                        node,
-                    )
-                    .await
-                    {
-                        Ok(env) => {
-                            if let Some(err) = env.error {
-                                // Only trust "duplicate transaction" after at least one earlier
-                                // node was already handed the signed transaction (i > 0), so a
-                                // malicious first node cannot silently drop an unsent payment.
-                                if i > 0
-                                    && err
-                                        .to_string()
-                                        .to_ascii_lowercase()
-                                        .contains("duplicate transaction")
-                                {
-                                    return Ok(local_tx_id);
-                                }
-                                last_err = format!("{node} RPC error: {err}");
-                            } else if env
-                                .result
-                                .is_some_and(|r| broadcast_result_confirms(&r, &local_tx_id))
-                            {
-                                // Hand the same signed bytes to a second node; a repeat is rejected as a duplicate.
-                                if self.nodes.len() > 1 {
-                                    let next = self.nodes[(i + 1) % self.nodes.len()].clone();
-                                    let (client, payload) = (self.client.clone(), payload.clone());
-                                    tokio::spawn(async move {
-                                        let _ = client.post(next).json(&payload).send().await;
-                                    });
-                                }
-                                return Ok(local_tx_id);
-                            } else {
-                                last_err = format!("{node}: result does not confirm tx {local_tx_id}");
-                            }
-                        }
-                        Err(e) => last_err = format!("{e}"),
-                    }
-                }
-                Ok(resp) => last_err = format!("{node}: HTTP {}", resp.status()),
-                Err(e) => last_err = format!("{node}: request error: {e}"),
+        // Everything from here on may have left this process: any failure is "outcome unknown".
+        match self.xylem.broadcast_transaction_synchronous(&tx).await {
+            Ok(receipt) => Ok(receipt.tx_id),
+            Err(BroadcastError::OutcomeUnknown(msg)) => Err(BroadcastOutcomeUnknown(msg).into()),
+            Err(BroadcastError::NotSent(e)) => {
+                Err(anyhow!(e).context("transaction was not sent to any Hive node"))
             }
         }
-        // The signed bytes left this process and stay valid until their expiration, whatever each
-        // node answered.
-        Err(BroadcastOutcomeUnknown(last_err).into())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use secp256k1::ecdsa::RecoveryId;
 
     fn make_test_wif(raw_key: [u8; 32]) -> String {
         let mut payload = Vec::with_capacity(33);
@@ -1420,13 +1129,18 @@ mod tests {
         let raw = [0x11u8; 32];
         let wif = make_test_wif(raw);
         let key = HivePrivateKey::from_wif(&wif).expect("valid WIF");
-        assert_eq!(key.secret_key().secret_bytes(), raw);
+        assert!(key.hive_public_key().starts_with("STM"));
+        // Surrounding whitespace is tolerated and gives the same key.
+        let padded = HivePrivateKey::from_wif(&format!("  {wif}\n")).unwrap();
+        assert_eq!(padded.hive_public_key(), key.hive_public_key());
 
         // Corrupt last char => checksum must fail
         let mut bad = wif.clone();
         bad.pop();
         bad.push(if wif.ends_with('A') { 'B' } else { 'A' });
         assert!(HivePrivateKey::from_wif(&bad).is_err());
+        // An all-zero secret is not a valid secp256k1 key.
+        assert!(HivePrivateKey::from_wif(&make_test_wif([0u8; 32])).is_err());
     }
 
     #[test]
@@ -1466,23 +1180,26 @@ mod tests {
         assert_eq!(tx_bytes[11], 2); // transfer op id = 2
         assert_eq!(*tx_bytes.last().unwrap(), 0); // extensions = []
 
-        let sig65 = sign_tx_bytes(&tx_bytes, &HIVE_MAINNET_CHAIN_ID, &key).unwrap();
-        assert!(is_canonical_hive_signature(&sig65));
+        // Sign through the production path and check the signature recovers the exact key.
+        let mut tx = Transaction::new(
+            0x1234,
+            0xdeadbeef,
+            HiveTime::from_unix_timestamp(1_797_333_753).unwrap(),
+        );
+        for op in &ops {
+            tx.append_op(op.to_xylem().unwrap());
+        }
+        assert_eq!(tx.to_bytes().unwrap(), tx_bytes);
+        tx.sign(key.wif(), HIVE_MAINNET_CHAIN_ID_HEX).unwrap();
+        let sig: [u8; 65] = hex::decode(&tx.signatures[0]).unwrap().try_into().unwrap();
+        assert!(hive_xylem::crypto::is_canonical_signature(&sig));
 
-        // Verify signature recovers exact compressed public key
         let mut h = Sha256::new();
-        h.update(HIVE_MAINNET_CHAIN_ID);
+        h.update(hex::decode(HIVE_MAINNET_CHAIN_ID_HEX).unwrap());
         h.update(&tx_bytes);
-        let digest: [u8; 32] = h.finalize().into();
-
-        let secp = Secp256k1::new();
-        let rec_id = RecoveryId::from_i32((sig65[0] - 31) as i32).unwrap();
-        let rec_sig = RecoverableSignature::from_compact(&sig65[1..65], rec_id).unwrap();
-        let recovered = secp
-            .recover_ecdsa(&Message::from_digest(digest), &rec_sig)
-            .unwrap();
-        let expected = key.secret_key().public_key(&secp);
-        assert_eq!(recovered, expected);
+        let recovered =
+            hive_xylem::recover_key_from_signature(&tx.signatures[0], &h.finalize()).unwrap();
+        assert_eq!(recovered, key.hive_public_key());
     }
 
     #[test]
@@ -1608,17 +1325,6 @@ mod tests {
         assert_eq!(b.nodes.len(), 2);
         assert!(HiveBroadcaster::new(vec!["http://evil.example.com".into()]).is_err());
         assert!(HiveBroadcaster::new(vec!["http://127.0.0.1:8080".into()]).is_ok());
-    }
-
-    #[test]
-    fn broadcast_result_confirms_only_this_unexpired_transaction() {
-        let id = "aabbccddeeff00112233445566778899aabbccdd";
-        assert!(broadcast_result_confirms(&json!({"id": id, "block_num": 7, "expired": false}), id));
-        assert!(broadcast_result_confirms(&json!({"id": id}), id));
-        assert!(!broadcast_result_confirms(&json!({"id": id, "expired": true}), id));
-        assert!(!broadcast_result_confirms(&json!({"id": "00".repeat(20)}), id));
-        assert!(!broadcast_result_confirms(&json!({}), id));
-        assert!(!broadcast_result_confirms(&json!(null), id));
     }
 
     fn history_transfer(seq: u64, from: &str, to: &str, amount: &str, memo: &str, trx: &str) -> (u64, Value) {
@@ -1771,5 +1477,354 @@ mod tests {
         assert!(agreed_median_feed(&[feed("0.250 HBD", "1.000 HIVE"), feed("0.250 HBD", "0.000 HIVE")]).is_err());
         assert!(agreed_median_feed(&[feed("0.250 HBD", "1.000 HIVE"), json!({ "base": "0.250 HBD" })]).is_err());
         assert!(agreed_median_feed(&[]).is_err());
+    }
+
+    // ---- end-to-end broadcast through hive-xylem against a mock node ----
+
+    /// One mock Hive node: serves a sane DGP and answers `broadcast_transaction_synchronous` with
+    /// `confirm_id` (confirming that tx) or an HTTP 500. Records every signed tx it receives.
+    async fn mock_node(
+        confirm_id: Option<String>,
+        now: u64,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        use axum::{extract::State, routing::post, Json, Router};
+        #[derive(Clone)]
+        struct St {
+            confirm_id: Option<String>,
+            now: u64,
+            seen: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        }
+        async fn handle(State(st): State<St>, Json(req): Json<Value>) -> (axum::http::StatusCode, Json<Value>) {
+            let method = req["method"].as_str().unwrap_or("");
+            let ok = |result: Value| {
+                (axum::http::StatusCode::OK, Json(json!({"jsonrpc":"2.0","id":1,"result":result})))
+            };
+            if method == "condenser_api.get_dynamic_global_properties" {
+                return ok(json!({
+                    "head_block_number": 1000,
+                    "head_block_id": format!("000003e8{}", "ab".repeat(16)),
+                    "time": format_hive_utc_time(st.now),
+                    "last_irreversible_block_num": 990,
+                }));
+            }
+            if method == "condenser_api.broadcast_transaction_synchronous" {
+                st.seen.lock().unwrap().push(req["params"][0].clone());
+                return match &st.confirm_id {
+                    Some(id) => ok(json!({"id": id, "block_num": 1001, "trx_num": 0, "expired": false})),
+                    None => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(json!({}))),
+                };
+            }
+            (axum::http::StatusCode::NOT_FOUND, Json(json!({})))
+        }
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/", post(handle))
+            .with_state(St { confirm_id, now, seen: seen.clone() });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, seen)
+    }
+
+    fn e2e_ops() -> Vec<HiveOperation> {
+        vec![HiveOperation::Transfer {
+            from: "alice".into(),
+            to: "bob".into(),
+            amount_hive_raw: 1_500,
+            memo: "e2e".into(),
+        }]
+    }
+
+    #[tokio::test]
+    async fn broadcast_ops_signs_canonically_and_returns_confirmed_tx_id() {
+        let now = now_unix_secs();
+        // The id depends only on the unsigned bytes, so the test can compute what the node confirms.
+        let mut expect = Transaction::new(
+            1000,
+            u32::from_le_bytes([0xab; 4]),
+            HiveTime::from_unix_timestamp((now + TX_EXPIRATION_SECS) as i64).unwrap(),
+        );
+        for op in e2e_ops() {
+            expect.append_op(op.to_xylem().unwrap());
+        }
+        let want_id = expect.id().unwrap();
+
+        let (url, seen) = mock_node(Some(want_id.clone()), now).await;
+        let key = HivePrivateKey::from_wif(&make_test_wif([0x42u8; 32])).unwrap();
+        let b = HiveBroadcaster::new(vec![url]).unwrap();
+        let id = b.broadcast_ops(&e2e_ops(), &key).await.unwrap();
+        assert_eq!(id, want_id);
+
+        let seen = seen.lock().unwrap();
+        let tx = &seen[0];
+        assert_eq!(tx["ref_block_num"], 1000);
+        assert_eq!(tx["operations"][0][0], "transfer");
+        assert_eq!(tx["operations"][0][1]["amount"], "1.500 HIVE");
+        let sig: [u8; 65] = hex::decode(tx["signatures"][0].as_str().unwrap()).unwrap().try_into().unwrap();
+        assert!(hive_xylem::crypto::is_canonical_signature(&sig));
+        let mut h = Sha256::new();
+        h.update(hex::decode(HIVE_MAINNET_CHAIN_ID_HEX).unwrap());
+        h.update(expect.to_bytes().unwrap());
+        let signer = hive_xylem::recover_key_from_signature(tx["signatures"][0].as_str().unwrap(), &h.finalize()).unwrap();
+        assert_eq!(signer, key.hive_public_key());
+    }
+
+    #[tokio::test]
+    async fn broadcast_ops_failure_after_send_is_outcome_unknown() {
+        let (url, seen) = mock_node(None, now_unix_secs()).await;
+        let key = HivePrivateKey::from_wif(&make_test_wif([0x42u8; 32])).unwrap();
+        let b = HiveBroadcaster::new(vec![url]).unwrap();
+        let err = b.broadcast_ops(&e2e_ops(), &key).await.unwrap_err();
+        assert!(err.downcast_ref::<BroadcastOutcomeUnknown>().is_some(), "{err:#}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "signed tx must have been sent");
+    }
+
+    #[tokio::test]
+    async fn broadcast_ops_that_never_signs_is_not_outcome_unknown() {
+        let (url, seen) = mock_node(None, now_unix_secs()).await;
+        let key = HivePrivateKey::from_wif(&make_test_wif([0x42u8; 32])).unwrap();
+        let b = HiveBroadcaster::new(vec![url]).unwrap();
+        let bad = vec![HiveOperation::Transfer {
+            from: "a".into(),
+            to: "b".into(),
+            amount_hive_raw: u128::MAX,
+            memo: String::new(),
+        }];
+        let err = b.broadcast_ops(&bad, &key).await.unwrap_err();
+        assert!(err.downcast_ref::<BroadcastOutcomeUnknown>().is_none());
+        assert!(seen.lock().unwrap().is_empty(), "nothing may be sent");
+    }
+
+    // ---- multi-node read behaviour (characterization tests, written before the xylem move) ----
+
+    type Script = Vec<(&'static str, Value)>;
+
+    /// Mock Hive node answering each listed RPC method with a fixed result; any other method is a
+    /// JSON-RPC error. `None` is a node that is down (HTTP 500 for everything).
+    async fn script_node(script: Option<Script>) -> String {
+        use axum::{extract::State, routing::post, Json, Router};
+        use std::collections::HashMap;
+        type St = std::sync::Arc<Option<HashMap<String, Value>>>;
+        async fn handle(
+            State(st): State<St>,
+            Json(req): Json<Value>,
+        ) -> (axum::http::StatusCode, Json<Value>) {
+            let Some(map) = st.as_ref() else {
+                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(json!({})));
+            };
+            let method = req["method"].as_str().unwrap_or("");
+            match map.get(method) {
+                Some(r) => (
+                    axum::http::StatusCode::OK,
+                    Json(json!({"jsonrpc":"2.0","id":1,"result":r})),
+                ),
+                None => (
+                    axum::http::StatusCode::OK,
+                    Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no such method"}})),
+                ),
+            }
+        }
+        let state: St = std::sync::Arc::new(
+            script.map(|v| v.into_iter().map(|(k, r)| (k.to_string(), r)).collect()),
+        );
+        let app = Router::new().route("/", post(handle)).with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    fn block_id(head: u64, tag: &str) -> String {
+        format!("{head:08x}{}", tag.repeat(16 / tag.len()))
+    }
+
+    fn dgp_script(head: u64, tag: &str, time_unix: u64) -> Script {
+        vec![(
+            "condenser_api.get_dynamic_global_properties",
+            json!({
+                "head_block_number": head,
+                "head_block_id": block_id(head, tag),
+                "time": format_hive_utc_time(time_unix),
+                "last_irreversible_block_num": head - 10,
+            }),
+        )]
+    }
+
+    async fn broadcaster(nodes: Vec<Option<Script>>) -> HiveBroadcaster {
+        let mut urls = Vec::new();
+        for n in nodes {
+            urls.push(script_node(n).await);
+        }
+        HiveBroadcaster::new(urls).unwrap()
+    }
+
+    #[tokio::test]
+    async fn two_node_dgp_with_equal_heads_is_accepted() {
+        let now = now_unix_secs();
+        let b = broadcaster(vec![Some(dgp_script(1000, "ab", now)), Some(dgp_script(1000, "ab", now))]).await;
+        let dgp = b.get_dynamic_global_properties().await.unwrap();
+        assert_eq!(dgp.head_block_number, 1000);
+        assert_eq!(dgp.tapos_block_number, None);
+    }
+
+    #[tokio::test]
+    async fn two_node_dgp_with_a_gap_pins_tapos_to_the_lower_head_the_higher_node_confirms() {
+        let now = now_unix_secs();
+        let lower = dgp_script(1000, "ab", now - 15);
+        let mut higher = dgp_script(1005, "cd", now);
+        // The higher node's header for block 1001 links back to the lower node's head id.
+        higher.push((
+            "condenser_api.get_block_header",
+            json!({"previous": block_id(1000, "ab")}),
+        ));
+        let b = broadcaster(vec![Some(lower), Some(higher)]).await;
+        let dgp = b.get_dynamic_global_properties().await.unwrap();
+        assert_eq!(dgp.head_block_number, 1005);
+        assert_eq!(dgp.tapos_block_number, Some(1000));
+        assert_eq!(dgp.tapos_block_id.as_deref(), Some(block_id(1000, "ab").as_str()));
+    }
+
+    #[tokio::test]
+    async fn two_node_dgp_is_rejected_when_the_higher_node_cannot_confirm_the_lower_head() {
+        let now = now_unix_secs();
+        let lower = dgp_script(1000, "ab", now - 15);
+        let mut higher = dgp_script(1005, "cd", now);
+        higher.push((
+            "condenser_api.get_block_header",
+            json!({"previous": block_id(1000, "ef")}), // a different chain
+        ));
+        let b = broadcaster(vec![Some(lower), Some(higher)]).await;
+        let err = b.get_dynamic_global_properties().await.unwrap_err();
+        assert!(format!("{err:#}").contains("quorum not reached"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn dgp_nodes_on_different_chains_do_not_agree_but_a_third_honest_node_breaks_the_tie() {
+        let now = now_unix_secs();
+        let liar = Some(dgp_script(1000, "ef", now));
+        let honest = || Some(dgp_script(1000, "ab", now));
+        let two = broadcaster(vec![liar.clone(), honest()]).await;
+        assert!(two.get_dynamic_global_properties().await.is_err());
+        let three = broadcaster(vec![liar, honest(), honest()]).await;
+        let dgp = three.get_dynamic_global_properties().await.unwrap();
+        assert_eq!(dgp.head_block_id, block_id(1000, "ab"));
+    }
+
+    fn accounts_script(hive: &str, hbd: &str, key: &str) -> Script {
+        vec![(
+            "condenser_api.get_accounts",
+            json!([{
+                "name": "alice",
+                "balance": hive,
+                "hbd_balance": hbd,
+                "active": {"weight_threshold": 1, "key_auths": [[key, 1]]},
+            }]),
+        )]
+    }
+
+    #[tokio::test]
+    async fn balances_take_the_lower_of_two_endpoints() {
+        let b = broadcaster(vec![
+            Some(accounts_script("10.000 HIVE", "5.000 HBD", "STMa")),
+            Some(accounts_script("9.000 HIVE", "6.000 HBD", "STMa")),
+        ])
+        .await;
+        assert_eq!(b.get_account_l1_balances("alice").await.unwrap(), (9_000, 5_000));
+    }
+
+    #[tokio::test]
+    async fn balances_need_two_answers_when_two_endpoints_are_configured() {
+        let one_down = broadcaster(vec![Some(accounts_script("10.000 HIVE", "5.000 HBD", "STMa")), None]).await;
+        let err = one_down.get_account_l1_balances("alice").await.unwrap_err();
+        assert!(format!("{err:#}").contains("fewer than 2"), "{err:#}");
+        let single = broadcaster(vec![Some(accounts_script("10.000 HIVE", "5.000 HBD", "STMa"))]).await;
+        assert_eq!(single.get_account_l1_balances("alice").await.unwrap(), (10_000, 5_000));
+    }
+
+    #[tokio::test]
+    async fn a_down_first_node_is_skipped_for_the_next_one() {
+        let b = broadcaster(vec![
+            None,
+            Some(accounts_script("10.000 HIVE", "5.000 HBD", "STMa")),
+            Some(accounts_script("12.000 HIVE", "4.000 HBD", "STMa")),
+        ])
+        .await;
+        assert_eq!(b.get_account_l1_balances("alice").await.unwrap(), (10_000, 4_000));
+    }
+
+    #[tokio::test]
+    async fn authority_needs_two_agreeing_endpoints() {
+        let k = |key| Some(accounts_script("1.000 HIVE", "0.000 HBD", key));
+        let split = broadcaster(vec![k("STMa"), k("STMb")]).await;
+        let err = split.get_account_authorized_pubkeys("alice").await.unwrap_err();
+        assert!(format!("{err:#}").contains("quorum not reached"), "{err:#}");
+        let tie_break = broadcaster(vec![k("STMa"), k("STMb"), k("STMb")]).await;
+        assert_eq!(tie_break.get_account_authorized_pubkeys("alice").await.unwrap(), vec!["STMb".to_string()]);
+        let single = broadcaster(vec![k("STMa")]).await;
+        assert_eq!(single.get_account_authorized_pubkeys("alice").await.unwrap(), vec!["STMa".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn lowest_ask_takes_the_lower_of_two_endpoints() {
+        let t = |ask: &str| Some(vec![("market_history_api.get_ticker", json!({"lowest_ask": ask}))]);
+        let b = broadcaster(vec![t("0.300"), t("0.280")]).await;
+        assert_eq!(b.get_l1_lowest_ask_hbd_per_hive().await.unwrap(), 0.28);
+    }
+
+    fn history_script(head_time: u64, entries: Value) -> Script {
+        let mut s = dgp_script(2000, "ab", head_time);
+        s.push(("condenser_api.get_account_history", entries));
+        s
+    }
+
+    fn transfer_entry(seq: u64, to: &str, memo: &str, trx: &str) -> Value {
+        json!([seq, {
+            "trx_id": trx,
+            "timestamp": "2020-01-01T00:00:00",
+            "op": ["transfer", {"from": "alice", "to": to, "amount": "1.000 HIVE", "memo": memo}],
+        }])
+    }
+
+    #[tokio::test]
+    async fn settle_check_asks_only_nodes_whose_head_is_current_and_past_the_settle_time() {
+        let now = now_unix_secs();
+        let since = now - 1_000;
+        let empty = || json!([[0, {"trx_id": "00", "timestamp": "2020-01-01T00:00:00", "op": ["vote", {}]}]]);
+        // Stale head (500s old) is skipped; the two current nodes show full, empty-of-it history.
+        let b = broadcaster(vec![
+            Some(history_script(now - 500, empty())),
+            Some(history_script(now, empty())),
+            Some(history_script(now, empty())),
+        ])
+        .await;
+        assert_eq!(b.sent_transfer_since("alice", "bob", &["m"], since).await, SentTransfer::Absent);
+
+        // One current node is not enough when two are configured.
+        let b = broadcaster(vec![
+            Some(history_script(now - 500, empty())),
+            Some(history_script(now, empty())),
+        ])
+        .await;
+        assert_eq!(b.sent_transfer_since("alice", "bob", &["m"], since).await, SentTransfer::Unknown);
+
+        // A transfer reported by either qualifying node is Found.
+        let with = json!([[0, {"trx_id": "00", "timestamp": "2020-01-01T00:00:00", "op": ["vote", {}]}], transfer_entry(1, "bob", "m", "abc123")]);
+        let b = broadcaster(vec![Some(history_script(now, empty())), Some(history_script(now, with))]).await;
+        assert_eq!(
+            b.sent_transfer_since("alice", "bob", &["m"], since).await,
+            SentTransfer::Found("abc123".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn sent_transfer_by_memo_is_found_when_either_endpoint_reports_it() {
+        let h = |entries: Value| Some(vec![("condenser_api.get_account_history", entries)]);
+        let b = broadcaster(vec![h(json!([])), h(json!([transfer_entry(5, "bob", "memo-1", "feed01")]))]).await;
+        assert_eq!(
+            b.find_sent_transfer_by_memo("alice", "bob", &["memo-1"], 100).await.unwrap(),
+            Some("feed01".to_string())
+        );
+        let none = broadcaster(vec![h(json!([])), h(json!([]))]).await;
+        assert_eq!(none.find_sent_transfer_by_memo("alice", "bob", &["memo-1"], 100).await.unwrap(), None);
     }
 }

@@ -13,7 +13,7 @@
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use hivedex_protocol::{
@@ -21,7 +21,7 @@ use hivedex_protocol::{
     HiveTransaction, L1Asset, L1DelegateVestsOp, L1LimitOrderCancelOp, L1LimitOrderCreateOp,
     L1TransferOp,
 };
-use futures_util::future::join_all;
+use hive_xylem::quorum::{policy, Answer, CollectOptions, Collected, FailureKind, QuorumClient, QuorumError};
 use reqwest::Client;
 use serde::de::{DeserializeOwned, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -307,12 +307,6 @@ pub async fn fetch_beacon_nodes_with_fallback(beacon_url: &str) -> Vec<String> {
     }
 }
 
-#[derive(Deserialize)]
-struct RpcEnvelope<T> {
-    result: Option<T>,
-    error: Option<Value>,
-}
-
 thread_local! {
     /// Elements the response being decoded on this thread may still add to a [`Capped`] list.
     static SEQ_BUDGET: Cell<usize> = const { Cell::new(MAX_RESPONSE_SEQ_ELEMENTS) };
@@ -365,9 +359,21 @@ impl<'de, T: Deserialize<'de>, const MAX: usize> Deserialize<'de> for Capped<T, 
     }
 }
 
-#[derive(Deserialize)]
 struct BlockRangeResult {
     blocks: Capped<RawBlock, { MAX_BLOCK_BATCH as usize }>,
+}
+
+impl<'de> Deserialize<'de> for BlockRangeResult {
+    /// The element allowance is per response and one response holds exactly one result, so it is
+    /// reset where that result starts decoding (the transport layer no longer does it).
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Inner {
+            blocks: Capped<RawBlock, { MAX_BLOCK_BATCH as usize }>,
+        }
+        reset_seq_budget();
+        Inner::deserialize(d).map(|i| BlockRangeResult { blocks: i.blocks })
+    }
 }
 
 /// Minimal typed view of a `block_api` block. Unused fields (signatures, extensions,
@@ -388,13 +394,6 @@ struct RawTransaction {
     #[serde(default)]
     operations: Capped<Box<RawValue>>,
     transaction_id: Option<String>,
-}
-
-/// One endpoint's failure: message plus whether it was a size-cap / body-decode or 429 failure.
-struct EndpointFailure {
-    msg: String,
-    payload: bool,
-    rate_limited: bool,
 }
 
 /// Why [`read_body_capped`] returned no body.
@@ -423,20 +422,18 @@ pub async fn read_body_capped(
 }
 
 pub struct HiveRpcClient {
-    http: Client,
-    nodes: Vec<String>,
-    quorum: usize,
-    cursor: AtomicUsize,
+    /// Transport, cooldowns and per-endpoint failure handling (`hive-xylem`); the agreement rules
+    /// below are this crate's own.
+    inner: QuorumClient,
     /// `now_ms()` of the last LIB read that asked every ready endpoint (`u64::MAX`: none yet).
     last_full_lib_read_ms: AtomicU64,
     started_at: Instant,
-    cooldown_until_ms: Vec<AtomicU64>,
 }
 
 impl HiveRpcClient {
     /// Client over `nodes` (or the built-in list when empty) with the default quorum,
     /// clamped to the number of distinct endpoints.
-    pub fn new(nodes: Vec<String>) -> Self {
+    pub fn new(nodes: Vec<String>) -> Result<Self, HiveRpcError> {
         let nodes = Self::normalize_nodes(nodes);
         let quorum = DEFAULT_RPC_QUORUM.min(nodes.len()).max(1);
         Self::build(nodes, quorum)
@@ -452,15 +449,15 @@ impl HiveRpcClient {
                 nodes.len()
             )));
         }
-        Ok(Self::build(nodes, quorum))
+        Self::build(nodes, quorum)
     }
 
     pub fn quorum(&self) -> usize {
-        self.quorum
+        self.inner.quorum()
     }
 
     pub fn node_count(&self) -> usize {
-        self.nodes.len()
+        self.inner.nodes().len()
     }
 
     fn normalize_nodes(nodes: Vec<String>) -> Vec<String> {
@@ -480,81 +477,30 @@ impl HiveRpcClient {
         out
     }
 
-    fn build(nodes: Vec<String>, quorum: usize) -> Self {
-        let http = Client::builder()
+    fn build(nodes: Vec<String>, quorum: usize) -> Result<Self, HiveRpcError> {
+        let inner = QuorumClient::builder(nodes)
+            .quorum(quorum)
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none())
             .user_agent("hivedexd/0.1")
+            .max_response_bytes(MAX_RPC_RESPONSE_BYTES)
+            .rate_limit_cooldown(Duration::from_millis(RATE_LIMIT_COOLDOWN_MS))
+            .error_cooldown(Duration::from_millis(ENDPOINT_ERROR_COOLDOWN_MS))
+            .all_ready_timeout(ALL_READY_ANSWER_TIMEOUT)
             .build()
-            .expect("reqwest client");
-        let cooldown_until_ms = (0..nodes.len()).map(|_| AtomicU64::new(0)).collect();
-        Self {
-            http,
-            nodes,
-            quorum,
-            cursor: AtomicUsize::new(0),
+            .map_err(|e| HiveRpcError::Config(e.to_string()))?;
+        Ok(Self {
+            inner,
             last_full_lib_read_ms: AtomicU64::new(u64::MAX),
             started_at: Instant::now(),
-            cooldown_until_ms,
-        }
-    }
-
-    /// POST one JSON-RPC call to one endpoint and deserialize `result` directly into `R`
-    /// (no intermediate `Value` tree, no clone), enforcing the 32 MiB body cap.
-    async fn call_endpoint<R: DeserializeOwned>(
-        &self,
-        url: &str,
-        payload: &Value,
-    ) -> Result<R, EndpointFailure> {
-        let fail = |msg: String, payload: bool, rate_limited: bool| EndpointFailure {
-            msg,
-            payload,
-            rate_limited,
-        };
-        let mut resp = match self.http.post(url).json(payload).send().await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                let status = r.status();
-                return Err(fail(
-                    format!("HTTP {status}"),
-                    false,
-                    status == reqwest::StatusCode::TOO_MANY_REQUESTS,
-                ));
-            }
-            Err(e) => return Err(fail(format!("transport error {e}"), false, false)),
-        };
-        let buf = match read_body_capped(&mut resp, MAX_RPC_RESPONSE_BYTES).await {
-            Ok(buf) => buf,
-            Err(BodyError::TooLarge) => {
-                return Err(fail("response body exceeded 32 MiB cap".into(), true, false))
-            }
-            Err(BodyError::Read(e)) => {
-                return Err(fail(format!("body read error: {e}"), false, false))
-            }
-        };
-        reset_seq_budget();
-        let env: RpcEnvelope<R> = serde_json::from_slice(&buf)
-            .map_err(|e| fail(format!("json decode error: {e}"), true, false))?;
-        drop(buf);
-        if let Some(err) = env.error.filter(|e| !e.is_null()) {
-            return Err(fail(format!("rpc error {err}"), false, false));
-        }
-        env.result
-            .ok_or_else(|| fail("missing result field".into(), false, false))
+        })
     }
 
     fn now_ms(&self) -> u64 {
         u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn set_cooldown(&self, idx: usize, duration_ms: u64) {
-        let until = self.now_ms().saturating_add(duration_ms);
-        self.cooldown_until_ms[idx].store(until, Ordering::Relaxed);
-    }
-
-    /// Query distinct endpoints (starting at the sticky cursor, deprioritizing endpoints currently
-    /// in rate-limit/error cooldown) and collect successfully decoded results until `done` is
+    /// Query distinct endpoints and collect successfully decoded results until `done` is
     /// satisfied or every endpoint has been tried. With `all_ready`, every endpoint that is not
     /// in cooldown is asked at once and all of their answers are collected first.
     async fn collect<R, T, D, S>(
@@ -563,128 +509,41 @@ impl HiveRpcClient {
         params: Value,
         all_ready: bool,
         decode: D,
-        mut done: S,
-    ) -> (Vec<(usize, T)>, Option<EndpointFailure>)
+        done: S,
+    ) -> Collected<T>
     where
         R: DeserializeOwned,
         D: Fn(R) -> Result<T, HiveRpcError>,
-        S: FnMut(&[(usize, T)]) -> bool,
+        S: FnMut(&[Answer<T>]) -> bool,
     {
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": method,
-            "params": params,
-        });
-        let n = self.nodes.len();
-        let start = self.cursor.load(Ordering::Relaxed) % n;
-        let now_ms = self.now_ms();
-        let mut ready: Vec<usize> = Vec::with_capacity(n);
-        let mut cooled: Vec<usize> = Vec::new();
-        for offset in 0..n {
-            let idx = (start + offset) % n;
-            if self.cooldown_until_ms[idx].load(Ordering::Relaxed) <= now_ms {
-                ready.push(idx);
+        // Healthy rounds finish in 1 RTT instead of 2 when the first two endpoints are asked together.
+        let first_wave = if self.quorum() == 2 { 2 } else { 0 };
+        let got = self
+            .inner
+            .collect::<R, T, _, _>(
+                method,
+                params,
+                CollectOptions { all_ready, first_wave },
+                |raw| decode(raw).map_err(|e| e.to_string()),
+                done,
+            )
+            .await;
+        for f in &got.failures {
+            if f.kind == FailureKind::Rejected {
+                warn!(url = %f.url, method, error = %f.message, "hive rpc returned invalid/malformed payload, rotating");
             } else {
-                cooled.push(idx);
+                warn!(url = %f.url, method, error = %f.message, "hive rpc endpoint failed, rotating");
             }
         }
-        let ready_now = ready.len();
-        ready.extend(cooled);
-
-        let mut results: Vec<(usize, T)> = Vec::new();
-        let mut last_fail: Option<EndpointFailure> = None;
-        let mut saw_payload_fail = false;
-
-        let mut handle_outcome = |idx: usize, res: Result<R, EndpointFailure>| -> bool {
-            let url = &self.nodes[idx];
-            match res {
-                Ok(raw) => match decode(raw) {
-                    Ok(val) => {
-                        self.cooldown_until_ms[idx].store(0, Ordering::Relaxed);
-                        results.push((idx, val));
-                        return done(&results);
-                    }
-                    Err(e) => {
-                        warn!(url, method, error = %e, "hive rpc returned invalid/malformed payload, rotating");
-                        last_fail = Some(EndpointFailure {
-                            msg: format!("{url}: {e}"),
-                            payload: false,
-                            rate_limited: false,
-                        });
-                    }
-                },
-                Err(f) => {
-                    if !f.payload {
-                        let cd = if f.rate_limited {
-                            RATE_LIMIT_COOLDOWN_MS
-                        } else {
-                            ENDPOINT_ERROR_COOLDOWN_MS
-                        };
-                        self.set_cooldown(idx, cd);
-                    }
-                    warn!(url, method, error = %f.msg, "hive rpc endpoint failed, rotating");
-                    saw_payload_fail |= f.payload;
-                    last_fail = Some(EndpointFailure {
-                        msg: format!("{url}: {}", f.msg),
-                        payload: f.payload,
-                        rate_limited: f.rate_limited,
-                    });
-                }
-            }
-            false
-        };
-
-        // First wave, concurrently: every ready endpoint when all answers are wanted; otherwise
-        // the top 2 for quorum == 2, so healthy batches finish in 1 RTT instead of 2.
-        let mut start_pos = if all_ready {
-            ready_now
-        } else if self.quorum == 2 && ready.len() >= 2 {
-            2
-        } else {
-            0
-        };
-        let payload_ref = &payload;
-        let wave = join_all(ready[..start_pos].iter().map(|&idx| async move {
-            let call = self.call_endpoint::<R>(&self.nodes[idx], payload_ref);
-            if !all_ready {
-                return call.await;
-            }
-            // Asking everyone must not make the caller wait out one slow endpoint.
-            tokio::time::timeout(ALL_READY_ANSWER_TIMEOUT, call).await.unwrap_or_else(|_| {
-                Err(EndpointFailure {
-                    msg: "no answer in time".into(),
-                    payload: false,
-                    rate_limited: false,
-                })
-            })
-        }))
-        .await;
-        let mut wave_done = false;
-        for (&idx, r) in ready[..start_pos].iter().zip(wave) {
-            wave_done |= handle_outcome(idx, r);
-        }
-        if wave_done {
-            start_pos = ready.len();
-        }
-
-        for &idx in &ready[start_pos..] {
-            let r = self.call_endpoint::<R>(&self.nodes[idx], &payload).await;
-            if handle_outcome(idx, r) {
-                break;
-            }
-        }
-        if let Some(f) = last_fail.as_mut() {
-            f.payload |= saw_payload_fail;
-        }
-        (results, last_fail)
+        got
     }
 
-    fn no_result_error(&self, fail: Option<EndpointFailure>) -> HiveRpcError {
-        match fail {
-            Some(f) if f.payload => HiveRpcError::Payload(f.msg),
-            Some(f) => HiveRpcError::AllNodesFailed(f.msg),
-            None => HiveRpcError::AllNodesFailed("no endpoints configured".into()),
+    fn no_result_error<T>(got: &Collected<T>) -> HiveRpcError {
+        match got.no_answer_error() {
+            QuorumError::Payload(m) => HiveRpcError::Payload(m),
+            QuorumError::AllNodesFailed(m) | QuorumError::NotReached(m) => {
+                HiveRpcError::AllNodesFailed(m)
+            }
         }
     }
 
@@ -697,7 +556,7 @@ impl HiveRpcClient {
     pub async fn get_dynamic_global_properties(
         &self,
     ) -> Result<DynamicGlobalProperties, HiveRpcError> {
-        let quorum = self.quorum;
+        let quorum = self.quorum();
         let now_ms = self.now_ms();
         let last_full = self.last_full_lib_read_ms.load(Ordering::Relaxed);
         let ask_all =
@@ -705,7 +564,7 @@ impl HiveRpcClient {
         if ask_all {
             self.last_full_lib_read_ms.store(now_ms, Ordering::Relaxed);
         }
-        let (results, fail) = self
+        let got = self
             .collect(
                 "condenser_api.get_dynamic_global_properties",
                 json!([]),
@@ -724,13 +583,20 @@ impl HiveRpcClient {
                 |r| dgp_quorum_cluster(r, quorum).is_some(),
             )
             .await;
-        if results.is_empty() {
-            return Err(self.no_result_error(fail));
+        if got.answers.is_empty() {
+            return Err(Self::no_result_error(&got));
         }
+        let results = got.answers;
         let Some(cluster) = dgp_quorum_cluster(&results, quorum) else {
             let detail: Vec<String> = results
                 .iter()
-                .map(|(i, d)| format!("{}=>lib={}", self.nodes[*i], d.last_irreversible_block_num))
+                .map(|a| {
+                    format!(
+                        "{}=>lib={}",
+                        self.inner.nodes()[a.node],
+                        a.value.last_irreversible_block_num
+                    )
+                })
                 .collect();
             warn!(
                 answers = ?detail,
@@ -744,11 +610,11 @@ impl HiveRpcClient {
         };
         // `cluster` is ordered by LIB, lowest first: `quorum` members are at or above this one.
         let base = cluster[cluster.len() - quorum];
-        self.cursor.store(results[base].0, Ordering::Relaxed);
+        self.inner.prefer(results[base].node);
         let mut heads: Vec<u64> =
-            cluster.iter().map(|&pos| results[pos].1.head_block_number).collect();
+            cluster.iter().map(|&pos| results[pos].value.head_block_number).collect();
         heads.sort_unstable();
-        let mut out = results[base].1.clone();
+        let mut out = results[base].value.clone();
         out.head_block_number = heads[heads.len() - quorum];
         Ok(out)
     }
@@ -763,8 +629,8 @@ impl HiveRpcClient {
         count: u32,
     ) -> Result<Vec<HiveBlock>, HiveRpcError> {
         let count = count.clamp(1, MAX_BLOCK_BATCH);
-        let quorum = self.quorum;
-        let (mut results, fail) = self
+        let quorum = self.quorum();
+        let got = self
             .collect(
                 "block_api.get_block_range",
                 json!({
@@ -773,34 +639,39 @@ impl HiveRpcClient {
                 }),
                 false,
                 |res: BlockRangeResult| decode_block_range(starting_block_num, count, res.blocks.0),
-                |r| quorum_group(r, quorum).is_some(),
+                |r| policy::identical_group(r, quorum).is_some(),
             )
             .await;
-        if results.is_empty() {
-            return Err(self.no_result_error(fail));
+        if got.answers.is_empty() {
+            return Err(Self::no_result_error(&got));
         }
+        let mut results = got.answers;
         let end = starting_block_num + u64::from(count) - 1;
         let distinct_answers = {
             let mut reps: Vec<&Vec<HiveBlock>> = Vec::new();
-            for (_, b) in &results {
-                if !reps.contains(&b) {
-                    reps.push(b);
+            for a in &results {
+                if !reps.contains(&&a.value) {
+                    reps.push(&a.value);
                 }
             }
             reps.len()
         };
         // A shorter answer that is a prefix of another is a lagging node, not a conflict.
-        let conflict = results.iter().any(|(_, a)| {
+        let conflict = results.iter().any(|a| {
             results
                 .iter()
-                .any(|(_, b)| !a.starts_with(b) && !b.starts_with(a))
+                .any(|b| !a.value.starts_with(&b.value) && !b.value.starts_with(&a.value))
         });
         if conflict {
             let detail: Vec<String> = results
                 .iter()
-                .map(|(i, b)| {
-                    let last = b.last().map(|x| x.block_id.as_str()).unwrap_or("-");
-                    format!("{}=>{}blocks/last_id={last}", self.nodes[*i], b.len())
+                .map(|a| {
+                    let last = a.value.last().map(|x| x.block_id.as_str()).unwrap_or("-");
+                    format!(
+                        "{}=>{}blocks/last_id={last}",
+                        self.inner.nodes()[a.node],
+                        a.value.len()
+                    )
                 })
                 .collect();
             error!(
@@ -810,14 +681,14 @@ impl HiveRpcClient {
                 "HIVE RPC ENDPOINTS DISAGREE on block contents; refusing to apply any batch without quorum"
             );
         }
-        let Some(winner) = quorum_group(&results, quorum) else {
+        let Some(winner) = policy::identical_group(&results, quorum) else {
             return Err(HiveRpcError::QuorumNotReached(format!(
                 "blocks {starting_block_num}..={end}: {} endpoint(s) answered, {distinct_answers} distinct answer(s), need {quorum} identical",
                 results.len()
             )));
         };
-        let (idx, blocks) = results.swap_remove(winner);
-        self.cursor.store(idx, Ordering::Relaxed);
+        let Answer { node, value: blocks } = results.swap_remove(winner);
+        self.inner.prefer(node);
         debug!(
             starting_block_num,
             count = blocks.len(),
@@ -828,46 +699,20 @@ impl HiveRpcClient {
     }
 }
 
-/// Indices of at least `quorum` DGP results whose `last_irreversible_block_num` values all lie
-/// within `MAX_DGP_SPREAD_BLOCKS` of each other. Picks the highest-LIB agreeing cluster when
-/// multiple exist so a lagging cluster cannot stall sync.
+/// Positions of at least `quorum` DGP answers whose `last_irreversible_block_num` values all lie
+/// within `MAX_DGP_SPREAD_BLOCKS` of each other, lowest LIB first. Picks the highest-LIB agreeing
+/// cluster when multiple exist so a lagging cluster cannot stall sync. (The spread limit is this
+/// crate's consensus rule; the clustering itself is `hive_xylem::quorum::policy`.)
 fn dgp_quorum_cluster(
-    results: &[(usize, DynamicGlobalProperties)],
+    results: &[Answer<DynamicGlobalProperties>],
     quorum: usize,
 ) -> Option<Vec<usize>> {
-    if results.len() < quorum {
-        return None;
-    }
-    let mut ordered: Vec<(u64, usize)> = results
-        .iter()
-        .enumerate()
-        .map(|(pos, (_, d))| (d.last_irreversible_block_num, pos))
-        .collect();
-    ordered.sort_by_key(|(lib, _)| *lib);
-    // Sliding window from highest LIB downward: find the highest cluster of size >= quorum
-    // whose max - min <= MAX_DGP_SPREAD_BLOCKS.
-    let mut best: Option<Vec<usize>> = None;
-    let mut right = ordered.len();
-    while right >= quorum {
-        let hi = ordered[right - 1].0;
-        let mut left = right - 1;
-        while left > 0 && hi.saturating_sub(ordered[left - 1].0) <= MAX_DGP_SPREAD_BLOCKS {
-            left -= 1;
-        }
-        if right - left >= quorum {
-            best = Some(ordered[left..right].iter().map(|(_, pos)| *pos).collect());
-            break;
-        }
-        right -= 1;
-    }
-    best
-}
-
-/// Index of a result whose decoded batch is identical to at least `quorum - 1` others.
-fn quorum_group(results: &[(usize, Vec<HiveBlock>)], quorum: usize) -> Option<usize> {
-    (0..results.len()).find(|&i| {
-        results.iter().filter(|(_, b)| *b == results[i].1).count() >= quorum
-    })
+    policy::highest_cluster_by(
+        results,
+        quorum,
+        |d| d.last_irreversible_block_num,
+        MAX_DGP_SPREAD_BLOCKS,
+    )
 }
 
 fn decode_block_range(
@@ -1184,6 +1029,7 @@ fn parse_str_vec(v: Option<&Value>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     fn mk_id(bn: u32) -> String {
         format!("{bn:08x}{:032x}", 0xabcdefu64)
@@ -1318,7 +1164,7 @@ mod tests {
         assert!(HiveRpcClient::with_quorum(dup.clone(), 2).is_err());
         assert!(HiveRpcClient::with_quorum(dup, 1).is_ok());
         assert!(HiveRpcClient::with_quorum(vec![], 0).is_err());
-        assert_eq!(HiveRpcClient::new(vec![]).quorum(), DEFAULT_RPC_QUORUM);
+        assert_eq!(HiveRpcClient::new(vec![]).unwrap().quorum(), DEFAULT_RPC_QUORUM);
     }
 
     /// Local JSON-RPC endpoint serving a fixed `get_block_range` batch and LIB.
@@ -1721,7 +1567,7 @@ mod tests {
 
     #[tokio::test]
     async fn live_hive_mainnet_block_range_smoke() {
-        let client = HiveRpcClient::new(vec![]);
+        let client = HiveRpcClient::new(vec![]).unwrap();
         let dgp = client.get_dynamic_global_properties().await.unwrap();
         assert!(dgp.last_irreversible_block_num > 80_000_000);
         let start = dgp.last_irreversible_block_num - 10;
