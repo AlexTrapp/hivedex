@@ -2,10 +2,10 @@
 //! The encoder must be byte-identical; signatures must be Hive-canonical and recover to our key.
 
 use crate::hive_tx::{
-    is_canonical_hive_signature, serialize_transaction, sign_tx_bytes, HiveOperation,
+    operation_to_json,    is_canonical_hive_signature, serialize_transaction, sign_tx_bytes, HiveOperation,
     HivePrivateKey, HIVE_MAINNET_CHAIN_ID,
 };
-use hive_xylem::operations::{CustomJson, Transfer};
+use hive_xylem::operations::{CustomJson, LimitOrderCreate, Operation, Transfer};
 use hive_xylem::types::HiveTime;
 use hive_xylem::Transaction;
 use sha2::{Digest, Sha256};
@@ -97,4 +97,39 @@ fn xylem_signature_canonicality_vs_ours() {
     }
     eprintln!("xylem non-canonical signatures: {xylem_bad}/{total}");
     assert_eq!(xylem_bad, 0, "xylem produced {xylem_bad}/{total} non-canonical signatures");
+}
+
+#[test]
+fn limit_order_create_bytes_and_json_match() {
+    for (sell_hbd, recv_hbd, fok) in [(false, true, true), (true, false, false)] {
+        let (sell, recv) = (
+            if sell_hbd { "12.345 HBD" } else { "12.345 HIVE" },
+            if recv_hbd { "3.210 HBD" } else { "3.210 HIVE" },
+        );
+        let ours_op = HiveOperation::LimitOrderCreate {
+            owner: "alice".into(),
+            orderid: 4_000_000_001,
+            amount_to_sell_raw: 12_345,
+            sell_is_hbd: sell_hbd,
+            min_to_receive_raw: 3_210,
+            receive_is_hbd: recv_hbd,
+            fill_or_kill: fok,
+            expiration_unix: EXP,
+        };
+        let x = LimitOrderCreate {
+            owner: "alice".into(),
+            orderid: 4_000_000_001,
+            amount_to_sell: sell.into(),
+            min_to_receive: recv.into(),
+            fill_or_kill: fok,
+            expiration: HiveTime::from_unix_timestamp(EXP as i64).unwrap(),
+        };
+        let ours = serialize_transaction(1, 2, EXP, &[ours_op.clone()]).unwrap();
+        let mut tx = Transaction::new(1, 2, HiveTime::from_unix_timestamp(EXP as i64).unwrap());
+        tx.append_op(Box::new(x.clone()));
+        assert_eq!(hex::encode(ours), hex::encode(tx.to_bytes().unwrap()));
+
+        let (name, body) = x.to_dict();
+        assert_eq!(operation_to_json(&ours_op), serde_json::json!([name, body]));
+    }
 }
