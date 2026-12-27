@@ -59,7 +59,8 @@ impl HivePrivateKey {
     /// a valid secp256k1 secret.
     pub fn from_wif(wif: &str) -> Result<Self> {
         let wif = wif.trim();
-        hive_xylem::wif_to_public_key(wif).map_err(|e| anyhow!("invalid WIF private key: {e}"))?;
+        // Fixed message: the decoder's error can echo bytes derived from the key.
+        hive_xylem::wif_to_public_key(wif).map_err(|_| anyhow!("invalid WIF private key"))?;
         Ok(Self { wif: wif.to_string() })
     }
 
@@ -1055,9 +1056,9 @@ impl HiveBroadcaster {
     /// Build, sign, and synchronously broadcast a Hive L1 transaction containing `operations`.
     /// With `max_head_block`, nothing is signed once the agreed Hive head is past that block.
     /// Returns the Hive transaction ID once a node reports this transaction included; the signed
-    /// transaction is also handed to a second node. A "duplicate transaction" rejection from any
-    /// node counts as success (an earlier node relayed it before failing). Every failure after
-    /// signing returns [`BroadcastOutcomeUnknown`].
+    /// transaction is also handed to a second node. A "duplicate transaction" rejection counts as
+    /// success only when an earlier node was handed the transaction (it relayed it before
+    /// failing). Every failure after signing returns [`BroadcastOutcomeUnknown`].
     pub async fn broadcast_ops_before(
         &self,
         operations: &[HiveOperation],
